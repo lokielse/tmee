@@ -3,7 +3,7 @@ use tmee_model::FolderId;
 
 use crate::{Error, Result};
 
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 const V1: &str = "
 CREATE TABLE folders (
@@ -37,6 +37,17 @@ CREATE TABLE tracks (
 );
 ";
 
+const V2: &str = "
+CREATE TABLE segments (
+    id TEXT PRIMARY KEY,
+    meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    track TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+    text TEXT NOT NULL, translation TEXT);
+CREATE INDEX segments_meeting ON segments(meeting_id, start_ms);
+ALTER TABLE meetings ADD COLUMN language TEXT;
+ALTER TABLE meetings ADD COLUMN translate_to TEXT;
+";
+
 /// Configures the connection, migrates the schema, seeds the Inbox and returns its id.
 pub fn init(conn: &mut Connection) -> Result<FolderId> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -53,6 +64,12 @@ pub fn init(conn: &mut Connection) -> Result<FolderId> {
         let tx = conn.transaction()?;
         tx.execute_batch(V1)?;
         tx.pragma_update(None, "user_version", 1)?;
+        tx.commit()?;
+    }
+    if version < 2 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(V2)?;
+        tx.pragma_update(None, "user_version", 2)?;
         tx.commit()?;
     }
 

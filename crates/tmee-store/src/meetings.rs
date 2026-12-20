@@ -27,6 +27,9 @@ pub struct Meeting {
     pub status: MeetingStatus,
     pub audio_preset: AudioPreset,
     pub has_video: bool,
+    /// Spoken language of the meeting (BCP 47), once known.
+    pub language: Option<String>,
+    pub translate_to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,7 +48,7 @@ struct MeetingFile<'a> {
 }
 
 const MEETING_COLS: &str =
-    "id, folder_id, title, started_at, ended_at, duration_ms, status, audio_preset, video";
+    "id, folder_id, title, started_at, ended_at, duration_ms, status, audio_preset, video, language, translate_to";
 
 fn bad<E: std::fmt::Display>(e: E) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.to_string().into())
@@ -62,6 +65,8 @@ fn row_meeting(r: &Row) -> rusqlite::Result<Meeting> {
         status: r.get::<_, String>(6)?.parse().map_err(bad)?,
         audio_preset: r.get::<_, String>(7)?.parse().map_err(bad)?,
         has_video: r.get::<_, Option<String>>(8)?.is_some(),
+        language: r.get(9)?,
+        translate_to: r.get(10)?,
     })
 }
 
@@ -87,7 +92,7 @@ fn query_tracks(conn: &Connection, id: &MeetingId) -> Result<Vec<TrackRecord>> {
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-fn get_meeting(conn: &Connection, id: &MeetingId) -> Result<Meeting> {
+pub(crate) fn get_meeting(conn: &Connection, id: &MeetingId) -> Result<Meeting> {
     conn.query_row(&format!("SELECT {MEETING_COLS} FROM meetings WHERE id = ?1"), params![id.0], row_meeting)
         .optional()?
         .ok_or_else(|| Error::NotFound(format!("meeting {id}")))
@@ -241,6 +246,14 @@ impl Library {
             &self.conn(),
             &format!("SELECT {MEETING_COLS} FROM meetings WHERE status = ?1 ORDER BY started_at DESC, id DESC"),
             params![s.as_str()],
+        )
+    }
+
+    pub fn set_meeting_languages(&self, id: &MeetingId, language: &str, translate_to: Option<&str>) -> Result<()> {
+        self.update(
+            id,
+            "UPDATE meetings SET language = ?2, translate_to = ?3 WHERE id = ?1",
+            params![id.0, language, translate_to],
         )
     }
 

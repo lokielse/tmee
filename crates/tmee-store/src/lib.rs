@@ -4,6 +4,7 @@ mod folders;
 mod meetings;
 mod paths;
 mod schema;
+mod segments;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
