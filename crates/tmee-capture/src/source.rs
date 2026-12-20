@@ -1,0 +1,132 @@
+//! Capture source traits and a fake audio source for tests.
+
+use std::path::Path;
+
+use tmee_model::{FrameBus, TrackKind};
+
+#[derive(Debug, thiserror::Error)]
+pub enum CaptureError {
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+    #[error("device unavailable: {0}")]
+    DeviceUnavailable(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+/// A live audio producer. Every frame it publishes must match `format()`.
+pub trait AudioSource: Send {
+    fn kind(&self) -> TrackKind;
+    /// Fixed `(sample_rate, channels)` of the frames this source publishes, known before `start`
+    /// so the track file can be created up front.
+    fn format(&self) -> (u32, u16);
+    fn start(&mut self, bus: FrameBus) -> Result<(), CaptureError>;
+    fn stop(&mut self) -> Result<(), CaptureError>;
+}
+
+/// Screen video recorder writing to `out`. Failure must never affect audio.
+pub trait VideoSource: Send {
+    fn start(&mut self, out: &Path) -> Result<(), CaptureError>;
+    fn stop(&mut self) -> Result<(), CaptureError>;
+    /// `Some(reason)` once the source died after starting (window closed, encoder error...).
+    fn failed(&self) -> Option<String>;
+}
+
+#[cfg(any(test, feature = "test-util"))]
+pub use fake::FakeAudioSource;
+
+#[cfg(any(test, feature = "test-util"))]
+mod fake {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    use super::{AudioSource, CaptureError};
+    use tmee_model::{AudioFrame, FrameBus, TrackKind};
+
+    /// Process-wide epoch so every fake source shares one synthetic host clock.
+    fn host_now_ns() -> u64 {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
+
+    /// Publishes a 440 Hz sine, `frames_per_tick` frames every `tick`, from its own thread.
+    /// Host times start at the shared synthetic clock "now" and advance by the audio duration.
+    pub struct FakeAudioSource {
+        kind: TrackKind,
+        sample_rate: u32,
+        channels: u16,
+        frames_per_tick: usize,
+        tick: Duration,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl FakeAudioSource {
+        pub fn new(kind: TrackKind, sample_rate: u32, channels: u16, frames_per_tick: usize, tick: Duration) -> Self {
+            Self { kind, sample_rate, channels, frames_per_tick, tick, stop: Arc::new(AtomicBool::new(false)), thread: None }
+        }
+    }
+
+    impl AudioSource for FakeAudioSource {
+        fn kind(&self) -> TrackKind {
+            self.kind
+        }
+
+        fn format(&self) -> (u32, u16) {
+            (self.sample_rate, self.channels)
+        }
+
+        fn start(&mut self, bus: FrameBus) -> Result<(), CaptureError> {
+            if self.thread.is_some() {
+                return Err(CaptureError::Other("already started".into()));
+            }
+            self.stop.store(false, Ordering::Relaxed);
+            let (kind, rate, ch, n, tick) = (self.kind, self.sample_rate, self.channels, self.frames_per_tick, self.tick);
+            let stop = self.stop.clone();
+            let base = host_now_ns();
+            self.thread = Some(
+                std::thread::Builder::new()
+                    .name("tmee-fake-audio".into())
+                    .spawn(move || {
+                        let t0 = Instant::now();
+                        let mut emitted: u64 = 0;
+                        let mut ticks: u32 = 0;
+                        while !stop.load(Ordering::Relaxed) {
+                            let mut samples = Vec::with_capacity(n * ch as usize);
+                            for i in 0..n as u64 {
+                                let t = (emitted + i) as f32 / rate as f32;
+                                let v = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+                                samples.extend(std::iter::repeat_n(v, ch as usize));
+                            }
+                            bus.publish(AudioFrame {
+                                track: kind,
+                                host_time_ns: base + emitted * 1_000_000_000 / rate as u64,
+                                sample_rate: rate,
+                                channels: ch,
+                                samples: samples.into(),
+                            });
+                            emitted += n as u64;
+                            ticks += 1;
+                            // Absolute deadlines: no drift from per-iteration overhead.
+                            let deadline = t0 + tick * ticks;
+                            if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+                                std::thread::sleep(wait);
+                            }
+                        }
+                    })
+                    .map_err(|e| CaptureError::Other(e.to_string()))?,
+            );
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Result<(), CaptureError> {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = self.thread.take() {
+                t.join().map_err(|_| CaptureError::Other("fake source thread panicked".into()))?;
+            }
+            Ok(())
+        }
+    }
+}

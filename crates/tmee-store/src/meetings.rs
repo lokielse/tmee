@@ -158,6 +158,11 @@ impl Library {
         self.update(id, "UPDATE meetings SET title = ?2 WHERE id = ?1", params![id.0, title])
     }
 
+    /// Marks the meeting as having no video (e.g. the video source failed to start).
+    pub fn clear_video(&self, id: &MeetingId) -> Result<()> {
+        self.update(id, "UPDATE meetings SET video = NULL WHERE id = ?1", params![id.0])
+    }
+
     pub fn move_meeting(&self, id: &MeetingId, folder: &FolderId) -> Result<()> {
         self.update(id, "UPDATE meetings SET folder_id = ?2 WHERE id = ?1", params![id.0, folder.0])
     }

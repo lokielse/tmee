@@ -1,0 +1,383 @@
+//! Recording session: owns the meeting, the sources, one writer per audio track and the pause state.
+//!
+//! Clock rule: the session clock starts at the host time of the first audio frame received from
+//! any track. That track's `start_offset_ms` is 0; other tracks get their first frame's host time
+//! relative to it, clamped to >= 0 (a track whose first frame carries an earlier host time but
+//! arrived later is treated as starting with the session). Tracks that never produced a frame are
+//! registered at stop with offset 0.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
+use tmee_capture::source::{AudioSource, CaptureError, VideoSource};
+use tmee_capture::writer::TrackWriter;
+use tmee_model::bus::FrameBus;
+use tmee_model::{AudioPreset, FolderId, MeetingId, MeetingStatus, TrackKind, VideoTargetKind};
+use tmee_store::{Library, NewMeeting, TrackRecord};
+
+use crate::clock::SessionClock;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("store: {0}")]
+    Store(#[from] tmee_store::Error),
+    #[error("capture: {0}")]
+    Capture(#[from] CaptureError),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    pub folder: FolderId,
+    pub title: String,
+    pub preset: AudioPreset,
+    pub video: Option<VideoTargetKind>,
+}
+
+pub struct Sources {
+    pub audio: Vec<Box<dyn AudioSource>>,
+    pub video: Option<Box<dyn VideoSource>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionEvent {
+    /// The video source failed to start or died later; audio is unaffected.
+    VideoFailed(String),
+    /// The first audio frame of this track arrived.
+    TrackStarted(TrackKind),
+}
+
+/// Writer queue length is 30 s of audio, assuming capture callbacks deliver at least 256 frames
+/// per message (typical Core Audio buffers are 256-1024); smaller messages only make the queue
+/// longer in time terms being shorter, so the estimate errs towards more memory, not less safety.
+/// Never below 64 messages.
+pub fn writer_queue_capacity(sample_rate: u32) -> usize {
+    const ASSUMED_FRAMES_PER_MESSAGE: usize = 256;
+    const SECONDS: usize = 30;
+    (SECONDS * sample_rate as usize / ASSUMED_FRAMES_PER_MESSAGE).max(64)
+}
+
+const VIDEO_POLL: Duration = Duration::from_millis(50);
+
+type SharedVideo = Arc<Mutex<Box<dyn VideoSource>>>;
+
+struct TrackPlan {
+    file_name: &'static str,
+    sample_rate: u32,
+    channels: u16,
+}
+
+struct MonitorResult {
+    registered: Vec<TrackKind>,
+    errors: Vec<tmee_store::Error>,
+}
+
+pub struct RecordingSession {
+    lib: Library,
+    id: MeetingId,
+    bus: FrameBus,
+    events_tx: Sender<SessionEvent>,
+    events_rx: Receiver<SessionEvent>,
+    plans: HashMap<TrackKind, TrackPlan>,
+    writers: Vec<(TrackKind, TrackWriter)>,
+    sources: Vec<Box<dyn AudioSource>>,
+    video: Option<SharedVideo>,
+    monitor_stop: Arc<AtomicBool>,
+    monitor: Option<JoinHandle<MonitorResult>>,
+    started: Instant,
+    paused_total: Duration,
+    paused_since: Option<Instant>,
+    done: bool,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn file_name(kind: TrackKind) -> Option<&'static str> {
+    match kind {
+        TrackKind::System => Some("system.caf"),
+        TrackKind::Mic => Some("mic.caf"),
+        TrackKind::Screen => None,
+    }
+}
+
+impl RecordingSession {
+    pub fn start(lib: &Library, cfg: SessionConfig, sources: Sources) -> Result<RecordingSession> {
+        // Validate before touching the library.
+        let mut plans = HashMap::new();
+        for s in &sources.audio {
+            let kind = s.kind();
+            let file_name = file_name(kind).ok_or_else(|| Error::Invalid(format!("{kind:?} is not an audio track")))?;
+            let (sample_rate, channels) = s.format();
+            if plans.insert(kind, TrackPlan { file_name, sample_rate, channels }).is_some() {
+                return Err(Error::Invalid(format!("duplicate {kind:?} source")));
+            }
+        }
+
+        let video_kind = cfg.video.filter(|_| sources.video.is_some());
+        let meeting = lib.create_meeting(NewMeeting {
+            folder: cfg.folder,
+            title: cfg.title,
+            started_at: now_ms(),
+            audio_preset: cfg.preset,
+            video: video_kind,
+        })?;
+        let id = meeting.id;
+        let dir = lib.meeting_dir(&id);
+        let bus = FrameBus::new();
+        let (events_tx, events_rx) = unbounded();
+
+        let mut s = RecordingSession {
+            lib: lib.clone(),
+            id: id.clone(),
+            bus: bus.clone(),
+            events_tx,
+            events_rx,
+            plans,
+            writers: Vec::new(),
+            sources: Vec::new(),
+            video: None,
+            monitor_stop: Arc::new(AtomicBool::new(false)),
+            monitor: None,
+            started: Instant::now(),
+            paused_total: Duration::ZERO,
+            paused_since: None,
+            done: false,
+        };
+
+        // Any failure from here on tears down what exists and marks the meeting failed.
+        let setup = (|| -> Result<()> {
+            let mut kinds: Vec<_> = s.plans.keys().copied().collect();
+            kinds.sort_by_key(|k| k.as_str());
+            // Subscribers, in order: one writer per track, then the monitor.
+            for kind in &kinds {
+                let p = &s.plans[kind];
+                let rx = bus.subscribe(writer_queue_capacity(p.sample_rate));
+                let w = TrackWriter::start(&dir.join(p.file_name), p.sample_rate, p.channels, rx)?;
+                s.writers.push((*kind, w));
+            }
+            let max_rate = s.plans.values().map(|p| p.sample_rate).max().unwrap_or(48_000);
+            let mon_rx = bus.subscribe(writer_queue_capacity(max_rate));
+            s.video = sources.video.map(|v| Arc::new(Mutex::new(v)));
+            let ctx = MonitorCtx {
+                lib: s.lib.clone(),
+                id: s.id.clone(),
+                rx: mon_rx,
+                events: s.events_tx.clone(),
+                stop: s.monitor_stop.clone(),
+                video: s.video.clone(),
+                plans: s.plans.iter().map(|(k, p)| (*k, (p.file_name, p.sample_rate, p.channels))).collect(),
+            };
+            s.monitor = Some(std::thread::Builder::new().name("tmee-session-monitor".into()).spawn(move || monitor(ctx))?);
+            s.started = Instant::now();
+            for mut src in sources.audio {
+                src.start(bus.clone())?;
+                s.sources.push(src);
+            }
+            Ok(())
+        })();
+        if let Err(e) = setup {
+            let _ = s.teardown();
+            s.done = true;
+            let _ = s.lib.set_status(&s.id, MeetingStatus::Failed);
+            return Err(e);
+        }
+
+        // Video starts last so it can never delay audio; its failure only costs the video.
+        if let Some(v) = s.video.clone() {
+            let res = v.lock().unwrap_or_else(|p| p.into_inner()).start(&dir.join("screen.mp4"));
+            if let Err(e) = res {
+                s.video = None;
+                let _ = s.lib.clear_video(&s.id);
+                let _ = s.events_tx.send(SessionEvent::VideoFailed(e.to_string()));
+            }
+        }
+        Ok(s)
+    }
+
+    pub fn id(&self) -> &MeetingId {
+        &self.id
+    }
+
+    pub fn pause(&mut self) {
+        if self.paused_since.is_none() {
+            self.paused_since = Some(Instant::now());
+            for (_, w) in &self.writers {
+                w.set_paused(true);
+            }
+        }
+    }
+
+    pub fn resume(&mut self) {
+        if let Some(since) = self.paused_since.take() {
+            self.paused_total += since.elapsed();
+            for (_, w) in &self.writers {
+                w.set_paused(false);
+            }
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_since.is_some()
+    }
+
+    /// Recorded time: wall time since start minus time spent paused.
+    pub fn elapsed(&self) -> Duration {
+        let paused = self.paused_total + self.paused_since.map(|s| s.elapsed()).unwrap_or_default();
+        self.started.elapsed().saturating_sub(paused)
+    }
+
+    pub fn bus(&self) -> FrameBus {
+        self.bus.clone()
+    }
+
+    pub fn events(&self) -> Receiver<SessionEvent> {
+        self.events_rx.clone()
+    }
+
+    /// Stops sources, closes the track files and marks the meeting finished.
+    /// An I/O failure in a track writer still finishes everything else, then marks the meeting
+    /// `Failed` and returns the error (the files written so far stay on disk).
+    pub fn stop(mut self) -> Result<MeetingId> {
+        self.shutdown()
+    }
+
+    fn shutdown(&mut self) -> Result<MeetingId> {
+        self.done = true;
+        let duration = self.elapsed();
+        let (writer_err, store_errs) = self.teardown();
+        let ended_at = now_ms();
+        self.lib.finish_meeting(&self.id, ended_at, duration.as_millis() as u64)?;
+        if let Some(e) = writer_err {
+            let _ = self.lib.set_status(&self.id, MeetingStatus::Failed);
+            return Err(e.into());
+        }
+        if let Some(e) = store_errs.into_iter().next() {
+            return Err(e.into());
+        }
+        self.lib.set_status(&self.id, MeetingStatus::Finalizing)?;
+        after_stop(&self.lib, &self.id)?;
+        Ok(self.id.clone())
+    }
+
+    /// Stops everything and registers tracks that never got a frame. Idempotent.
+    fn teardown(&mut self) -> (Option<std::io::Error>, Vec<tmee_store::Error>) {
+        for src in &mut self.sources {
+            let _ = src.stop();
+        }
+        self.sources.clear();
+        if let Some(v) = self.video.take() {
+            let _ = v.lock().unwrap_or_else(|p| p.into_inner()).stop();
+        }
+        self.monitor_stop.store(true, Ordering::Release);
+        let mut res = self.monitor.take().and_then(|h| h.join().ok()).unwrap_or(MonitorResult { registered: vec![], errors: vec![] });
+        let mut writer_err = None;
+        for (_, w) in self.writers.drain(..) {
+            if let Err(e) = w.stop() {
+                writer_err.get_or_insert(e);
+            }
+        }
+        for (kind, p) in &self.plans {
+            if !res.registered.contains(kind) {
+                let r = self.lib.add_track(
+                    &self.id,
+                    TrackRecord { kind: *kind, file_name: p.file_name.into(), start_offset_ms: 0, sample_rate: p.sample_rate, channels: p.channels },
+                );
+                match r {
+                    Ok(()) => res.registered.push(*kind),
+                    Err(e) => res.errors.push(e),
+                }
+            }
+        }
+        (writer_err, res.errors)
+    }
+}
+
+impl Drop for RecordingSession {
+    /// A session dropped without `stop` still closes its files and finishes the meeting.
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.shutdown();
+        }
+    }
+}
+
+/// Seam for Task 8: the finalizer takes over here (transcode, then `Ready`).
+/// Until it exists the `.caf` files are the final media and the meeting is ready immediately.
+fn after_stop(lib: &Library, id: &MeetingId) -> Result<()> {
+    lib.set_status(id, MeetingStatus::Ready)?;
+    Ok(())
+}
+
+struct MonitorCtx {
+    lib: Library,
+    id: MeetingId,
+    rx: Receiver<tmee_model::AudioFrame>,
+    events: Sender<SessionEvent>,
+    stop: Arc<AtomicBool>,
+    video: Option<SharedVideo>,
+    plans: HashMap<TrackKind, (&'static str, u32, u16)>,
+}
+
+/// Watches the bus: fixes the session clock and registers each track on its first frame,
+/// and reports a video source that died after starting.
+fn monitor(ctx: MonitorCtx) -> MonitorResult {
+    let mut out = MonitorResult { registered: vec![], errors: vec![] };
+    let mut clock: Option<SessionClock> = None;
+    let mut video_reported = false;
+    let mut on_frame = |f: tmee_model::AudioFrame, out: &mut MonitorResult| {
+        if out.registered.contains(&f.track) {
+            return;
+        }
+        let Some(&(file_name, sample_rate, channels)) = ctx.plans.get(&f.track) else { return };
+        let clock = *clock.get_or_insert_with(|| SessionClock::new(f.host_time_ns));
+        let rec = TrackRecord {
+            kind: f.track,
+            file_name: file_name.into(),
+            start_offset_ms: clock.offset_ms(f.host_time_ns).max(0),
+            sample_rate,
+            channels,
+        };
+        match ctx.lib.add_track(&ctx.id, rec) {
+            Ok(()) => {
+                out.registered.push(f.track);
+                let _ = ctx.events.send(SessionEvent::TrackStarted(f.track));
+            }
+            Err(e) => out.errors.push(e),
+        }
+    };
+    loop {
+        if ctx.stop.load(Ordering::Acquire) {
+            while let Ok(f) = ctx.rx.try_recv() {
+                on_frame(f, &mut out);
+            }
+            return out;
+        }
+        match ctx.rx.recv_timeout(VIDEO_POLL) {
+            Ok(f) => on_frame(f, &mut out),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return out,
+        }
+        if !video_reported {
+            if let Some(v) = &ctx.video {
+                // try_lock: never wait on a video source stuck in start/stop.
+                if let Ok(g) = v.try_lock() {
+                    if let Some(reason) = g.failed() {
+                        video_reported = true;
+                        let _ = ctx.events.send(SessionEvent::VideoFailed(reason));
+                    }
+                }
+            }
+        }
+    }
+}

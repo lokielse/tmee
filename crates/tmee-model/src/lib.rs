@@ -1,5 +1,8 @@
 //! Shared types: ids and enums. Depends on no other tmee crate.
 
+pub mod bus;
+pub use bus::FrameBus;
+
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;

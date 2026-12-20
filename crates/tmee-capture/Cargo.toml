@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# Exposes FakeAudioSource for tests in other crates.
+test-util = []
+
 [dependencies]
+thiserror = "2"
 crossbeam-channel = "0.5"
 tmee-model = { path = "../tmee-model" }
 
