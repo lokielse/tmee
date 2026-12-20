@@ -213,3 +213,25 @@ fn video_dying_midway_emits_event_and_audio_continues() {
     let id = s.stop().unwrap();
     assert!(read_caf(&l.meeting_dir(&id).join("mic.caf")).unwrap().samples.len() > 5_000);
 }
+
+#[test]
+fn same_format_tracks_do_not_mix() {
+    let (_d, l) = lib();
+    // Same rate and channel count; constant-ish content can't be told apart, so use different pitches.
+    let sys = FakeAudioSource::new(TrackKind::System, 48_000, 2, 480, Duration::from_millis(10)).with_frequency(440.0);
+    let mic = FakeAudioSource::new(TrackKind::Mic, 48_000, 2, 480, Duration::from_millis(10)).with_frequency(1000.0);
+    let s = RecordingSession::start(&l, cfg(&l, None), Sources { audio: vec![Box::new(sys), Box::new(mic)], video: None }).unwrap();
+    sleep(Duration::from_secs(1));
+    let id = s.stop().unwrap();
+    let dir = l.meeting_dir(&id);
+    for (file, hz) in [("system.caf", 440.0f64), ("mic.caf", 1000.0)] {
+        let a = read_caf(&dir.join(file)).unwrap();
+        let frames = a.samples.len() / 2;
+        assert!(within(frames as f64, 48_000.0, 0.10), "{file}: {frames} frames");
+        // Zero crossings of left channel ~ 2 * hz * seconds; a mixed file would show both pitches.
+        let left: Vec<i16> = a.samples.iter().step_by(2).copied().collect();
+        let crossings = left.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count() as f64;
+        let secs = frames as f64 / 48_000.0;
+        assert!((crossings / secs - hz).abs() < hz * 0.05, "{file}: {} Hz", crossings / secs);
+    }
+}

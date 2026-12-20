@@ -57,12 +57,12 @@ pub enum SessionEvent {
     TrackStarted(TrackKind),
 }
 
-/// Writer queue length is 30 s of audio, assuming capture callbacks deliver at least 256 frames
-/// per message (typical Core Audio buffers are 256-1024); smaller messages only make the queue
-/// longer in time terms being shorter, so the estimate errs towards more memory, not less safety.
+/// Writer queue length in messages, sized so that it holds at least 30 s of audio. Capture
+/// callbacks may be as small as 128 frames (Core Audio often uses 128-512), so the capacity
+/// assumes that minimum message size: bigger messages only lengthen the queue beyond 30 s.
 /// Never below 64 messages.
 pub fn writer_queue_capacity(sample_rate: u32) -> usize {
-    const ASSUMED_FRAMES_PER_MESSAGE: usize = 256;
+    const ASSUMED_FRAMES_PER_MESSAGE: usize = 128;
     const SECONDS: usize = 30;
     (SECONDS * sample_rate as usize / ASSUMED_FRAMES_PER_MESSAGE).max(64)
 }
@@ -163,7 +163,7 @@ impl RecordingSession {
             // Subscribers, in order: one writer per track, then the monitor.
             for kind in &kinds {
                 let p = &s.plans[kind];
-                let rx = bus.subscribe(writer_queue_capacity(p.sample_rate));
+                let rx = bus.subscribe_track(writer_queue_capacity(p.sample_rate), *kind);
                 let w = TrackWriter::start(&dir.join(p.file_name), p.sample_rate, p.channels, rx)?;
                 s.writers.push((*kind, w));
             }
@@ -185,7 +185,10 @@ impl RecordingSession {
             s.monitor = Some(std::thread::Builder::new().name("tmee-session-monitor".into()).spawn(move || monitor(ctx))?);
             s.started = Instant::now();
             for mut src in sources.audio {
-                src.start(bus.clone())?;
+                if let Err(e) = src.start(bus.clone()) {
+                    let _ = src.stop(); // release anything a partial start acquired
+                    return Err(e.into());
+                }
                 s.sources.push(src);
             }
             Ok(())
@@ -260,18 +263,29 @@ impl RecordingSession {
         self.done = true;
         let duration = self.elapsed();
         let (writer_err, store_errs) = self.teardown();
-        let ended_at = now_ms();
-        self.lib.finish_meeting(&self.id, ended_at, duration.as_millis() as u64)?;
-        if let Some(e) = writer_err {
-            let _ = self.lib.set_status(&self.id, MeetingStatus::Failed);
-            return Err(e.into());
+        // Keep going after a failure so the meeting is always finished; report the first error.
+        let mut errs: Vec<Error> = writer_err.into_iter().map(Error::Io).collect();
+        errs.extend(store_errs.into_iter().map(Error::from));
+        if let Err(e) = self.lib.finish_meeting(&self.id, now_ms(), duration.as_millis() as u64) {
+            errs.push(e.into());
         }
-        if let Some(e) = store_errs.into_iter().next() {
-            return Err(e.into());
+        if errs.is_empty() {
+            let r = self
+                .lib
+                .set_status(&self.id, MeetingStatus::Finalizing)
+                .map_err(Error::from)
+                .and_then(|_| after_stop(&self.lib, &self.id));
+            if let Err(e) = r {
+                errs.push(e);
+            }
         }
-        self.lib.set_status(&self.id, MeetingStatus::Finalizing)?;
-        after_stop(&self.lib, &self.id)?;
-        Ok(self.id.clone())
+        match errs.into_iter().next() {
+            None => Ok(self.id.clone()),
+            Some(e) => {
+                let _ = self.lib.set_status(&self.id, MeetingStatus::Failed);
+                Err(e)
+            }
+        }
     }
 
     /// Stops everything and registers tracks that never got a frame. Idempotent.
@@ -284,7 +298,19 @@ impl RecordingSession {
             let _ = v.lock().unwrap_or_else(|p| p.into_inner()).stop();
         }
         self.monitor_stop.store(true, Ordering::Release);
-        let mut res = self.monitor.take().and_then(|h| h.join().ok()).unwrap_or(MonitorResult { registered: vec![], errors: vec![] });
+        let mut res = match self.monitor.take().map(|h| h.join()) {
+            Some(Ok(r)) => r,
+            Some(Err(_)) => {
+                eprintln!("tmee: session monitor thread panicked");
+                MonitorResult { registered: vec![], errors: vec![] }
+            }
+            None => MonitorResult { registered: vec![], errors: vec![] },
+        };
+        // The store is the source of truth for what is registered (the monitor may have died midway).
+        match self.lib.tracks(&self.id) {
+            Ok(t) => res.registered.extend(t.into_iter().map(|t| t.kind)),
+            Err(e) => res.errors.push(e),
+        }
         let mut writer_err = None;
         for (_, w) in self.writers.drain(..) {
             if let Err(e) = w.stop() {

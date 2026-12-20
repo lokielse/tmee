@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 
-use crate::AudioFrame;
+use crate::{AudioFrame, TrackKind};
 
 struct Subscriber {
+    /// `Some(k)`: only frames of that track are delivered (others never touch the queue).
+    only: Option<TrackKind>,
     tx: Sender<AudioFrame>,
     dropped: AtomicU64,
 }
@@ -29,8 +31,18 @@ impl FrameBus {
     /// Adds a subscriber with a queue of `capacity` frames (at least 1).
     /// Subscribers are never removed; `dropped()` indexes follow subscription order.
     pub fn subscribe(&self, capacity: usize) -> Receiver<AudioFrame> {
+        self.add(capacity, None)
+    }
+
+    /// Like `subscribe`, but only frames of `track` are delivered; other tracks are skipped
+    /// at the bus and neither occupy the queue nor count as dropped.
+    pub fn subscribe_track(&self, capacity: usize, track: TrackKind) -> Receiver<AudioFrame> {
+        self.add(capacity, Some(track))
+    }
+
+    fn add(&self, capacity: usize, only: Option<TrackKind>) -> Receiver<AudioFrame> {
         let (tx, rx) = bounded(capacity.max(1));
-        self.subs.lock().unwrap_or_else(|p| p.into_inner()).push(Arc::new(Subscriber { tx, dropped: AtomicU64::new(0) }));
+        self.subs.lock().unwrap_or_else(|p| p.into_inner()).push(Arc::new(Subscriber { only, tx, dropped: AtomicU64::new(0) }));
         rx
     }
 
@@ -39,6 +51,9 @@ impl FrameBus {
         // Snapshot so the lock is not held while sending.
         let subs: Vec<Arc<Subscriber>> = self.subs.lock().unwrap_or_else(|p| p.into_inner()).clone();
         for s in &subs {
+            if s.only.is_some_and(|k| k != f.track) {
+                continue;
+            }
             match s.tx.try_send(f.clone()) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => {
@@ -75,6 +90,21 @@ mod tests {
         assert_eq!(bus.dropped(), vec![4, 0]);
         assert_eq!(slow.try_iter().count(), 1);
         assert_eq!(fast.try_iter().count(), 5);
+    }
+
+    #[test]
+    fn track_subscription_filters_at_the_bus() {
+        let bus = FrameBus::new();
+        let mic = bus.subscribe_track(1, TrackKind::Mic);
+        let mut sys = frame();
+        sys.track = TrackKind::System;
+        for _ in 0..3 {
+            bus.publish(sys.clone());
+        }
+        assert_eq!(bus.dropped(), vec![0]);
+        assert_eq!(mic.try_iter().count(), 0);
+        bus.publish(frame());
+        assert_eq!(mic.try_iter().count(), 1);
     }
 
     #[test]

@@ -46,7 +46,7 @@ mod fake {
     use tmee_model::clock::host_time_now_ns;
     use tmee_model::{AudioFrame, FrameBus, TrackKind};
 
-    /// Publishes a 440 Hz sine, `frames_per_tick` frames every `tick`, from its own thread.
+    /// Publishes a sine (440 Hz by default), `frames_per_tick` frames every `tick`, from its own thread.
     /// Host times start at `host_time_now_ns()` when `start` is called and advance by the audio duration.
     pub struct FakeAudioSource {
         kind: TrackKind,
@@ -54,13 +54,28 @@ mod fake {
         channels: u16,
         frames_per_tick: usize,
         tick: Duration,
+        frequency: f32,
         stop: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
     }
 
     impl FakeAudioSource {
         pub fn new(kind: TrackKind, sample_rate: u32, channels: u16, frames_per_tick: usize, tick: Duration) -> Self {
-            Self { kind, sample_rate, channels, frames_per_tick, tick, stop: Arc::new(AtomicBool::new(false)), thread: None }
+            Self { kind, sample_rate, channels, frames_per_tick, tick, frequency: 440.0, stop: Arc::new(AtomicBool::new(false)), thread: None }
+        }
+    }
+
+    impl FakeAudioSource {
+        /// Sine frequency in Hz (default 440), to tell tracks apart in tests.
+        pub fn with_frequency(mut self, hz: f32) -> Self {
+            self.frequency = hz;
+            self
+        }
+    }
+
+    impl Drop for FakeAudioSource {
+        fn drop(&mut self) {
+            let _ = AudioSource::stop(self);
         }
     }
 
@@ -78,7 +93,7 @@ mod fake {
                 return Err(CaptureError::Other("already started".into()));
             }
             self.stop.store(false, Ordering::Relaxed);
-            let (kind, rate, ch, n, tick) = (self.kind, self.sample_rate, self.channels, self.frames_per_tick, self.tick);
+            let (kind, rate, ch, n, tick, hz) = (self.kind, self.sample_rate, self.channels, self.frames_per_tick, self.tick, self.frequency);
             let stop = self.stop.clone();
             let base = host_time_now_ns();
             self.thread = Some(
@@ -92,7 +107,7 @@ mod fake {
                             let mut samples = Vec::with_capacity(n * ch as usize);
                             for i in 0..n as u64 {
                                 let t = (emitted + i) as f32 / rate as f32;
-                                let v = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+                                let v = 0.25 * (2.0 * std::f32::consts::PI * hz * t).sin();
                                 samples.extend(std::iter::repeat_n(v, ch as usize));
                             }
                             bus.publish(AudioFrame {
