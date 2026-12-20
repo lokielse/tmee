@@ -48,20 +48,30 @@ impl CafWriter {
         Ok(CafWriter { out, channels, frames: 0 })
     }
 
-    /// Clamp to [-1, 1] and append as little-endian Int16. `interleaved` should hold whole frames.
-    pub fn write_f32(&mut self, interleaved: &[f32]) -> io::Result<()> {
+    /// Clamp to [-1, 1] and append as little-endian Int16. A trailing partial frame
+    /// (`len % channels != 0`) is dropped so channels never shift. Returns frames written.
+    pub fn write_f32(&mut self, interleaved: &[f32]) -> io::Result<u64> {
+        let whole = interleaved.len() / self.channels as usize * self.channels as usize;
+        let interleaved = &interleaved[..whole];
         let mut buf = Vec::with_capacity(interleaved.len() * 2);
         for &s in interleaved {
             let v = (s.clamp(-1.0, 1.0) * 32768.0).clamp(-32768.0, 32767.0) as i16;
             buf.extend_from_slice(&v.to_le_bytes());
         }
         self.out.write_all(&buf)?;
-        self.frames += (interleaved.len() / self.channels as usize) as u64;
-        Ok(())
+        let n = (interleaved.len() / self.channels as usize) as u64;
+        self.frames += n;
+        Ok(n)
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
         self.out.flush()
+    }
+
+    /// Flush and fsync file data (power-loss durability).
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.out.flush()?;
+        self.out.get_ref().sync_data()
     }
 
     /// Flush and patch the real data chunk size. Returns the number of frames written.
@@ -107,6 +117,9 @@ pub fn read_caf(path: &Path) -> io::Result<CafAudio> {
         let size = i64::from_be_bytes(ch[4..12].try_into().unwrap());
         match &ch[..4] {
             b"desc" => {
+                if size != DESC_CHUNK_SIZE {
+                    return Err(bad("bad desc chunk size"));
+                }
                 let mut d = vec![0u8; size as usize];
                 f.read_exact(&mut d)?;
                 if &d[8..12] != b"lpcm" || u32::from_be_bytes(d[28..32].try_into().unwrap()) != 16 {

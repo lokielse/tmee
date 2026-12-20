@@ -72,3 +72,24 @@ fn clamps_out_of_range() {
     w.finish().unwrap();
     assert_eq!(read_caf(&path).unwrap().samples, vec![32767, -32768]);
 }
+
+#[test]
+fn partial_frame_is_dropped_on_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.caf");
+    let mut w = CafWriter::create(&path, 48_000, 2).unwrap();
+    assert_eq!(w.write_f32(&[0.5, 0.5, 0.5]).unwrap(), 1);
+    assert_eq!(w.write_f32(&[0.1, 0.2]).unwrap(), 1);
+    assert_eq!(w.finish().unwrap(), 2);
+    assert_eq!(read_caf(&path).unwrap().samples.len(), 4);
+}
+
+#[test]
+fn corrupt_desc_size_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.caf");
+    let mut b = b"caff\0\x01\0\0desc".to_vec();
+    b.extend_from_slice(&i64::MAX.to_be_bytes());
+    std::fs::write(&path, b).unwrap();
+    assert!(read_caf(&path).is_err());
+}
