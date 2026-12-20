@@ -239,6 +239,23 @@ fn emits_track_started() {
 }
 
 #[test]
+fn media_clock_follows_pause() {
+    let (_d, l) = lib();
+    let mut s = start_caf(&l, cfg(&l, None), Sources { audio: vec![fake(TrackKind::Mic, 1)], video: None }).unwrap();
+    let clock = s.media_clock();
+    sleep(Duration::from_millis(200));
+    s.pause();
+    assert_eq!(clock.media_ms(host_time_now_ns()), None);
+    sleep(Duration::from_millis(300));
+    s.resume();
+    sleep(Duration::from_millis(200));
+    let media = clock.media_ms(host_time_now_ns()).expect("running");
+    let el = s.elapsed().as_millis() as i64;
+    assert!((media - el).abs() <= 50, "media {media} ms vs elapsed {el} ms");
+    s.stop().unwrap();
+}
+
+#[test]
 fn pause_cuts_time() {
     let (_d, l) = lib();
     let mut s = start_caf(&l, cfg(&l, None), Sources { audio: vec![fake(TrackKind::Mic, 1)], video: None }).unwrap();

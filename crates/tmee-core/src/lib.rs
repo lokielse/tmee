@@ -3,6 +3,7 @@
 pub mod clock;
 pub mod finalize;
 pub mod health;
+pub mod live;
 pub mod reminder;
 pub mod session;
 

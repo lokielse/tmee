@@ -61,7 +61,7 @@ use tmee_model::clock::host_time_now_ns;
 use tmee_model::{AudioPreset, FolderId, MeetingId, MeetingStatus, TrackKind, VideoTargetKind};
 use tmee_store::{Library, NewMeeting, TrackRecord};
 
-use crate::clock::SessionClock;
+use crate::clock::{MediaClock, SessionClock};
 use crate::finalize::{Encoder, Finalizer, default_encoder};
 use crate::health::{HealthConfig, HealthMonitor, HealthWarning};
 
@@ -208,6 +208,8 @@ struct Inner {
     video: Option<SharedVideo>,
     /// Set once the monitor and sources are about to start.
     clock: Option<SessionClock>,
+    /// Same start as `clock`, with pauses cut out; a placeholder until the session starts.
+    media_clock: MediaClock,
     /// Session-clock offset of the video start: the screen offset when no first-frame time is known.
     video_offset_ms: i64,
     monitor_stop: Arc<AtomicBool>,
@@ -285,6 +287,7 @@ impl RecordingSession {
             sources: Vec::new(),
             video: None,
             clock: None,
+            media_clock: MediaClock::new(0),
             video_offset_ms: 0,
             monitor_stop: Arc::new(AtomicBool::new(false)),
             monitor: None,
@@ -315,8 +318,10 @@ impl RecordingSession {
             let mon_rx = bus.subscribe(writer_queue_capacity(max_rate));
             s.video = sources.video.map(|v| Arc::new(Mutex::new(v)));
             // Captured right before the sources start (writers, the slow part, are ready).
-            let clock = SessionClock::new(host_time_now_ns());
+            let start_host_ns = host_time_now_ns();
+            let clock = SessionClock::new(start_host_ns);
             s.clock = Some(clock);
+            s.media_clock = MediaClock::new(start_host_ns);
             s.started = Instant::now();
             let mut failed = Vec::new();
             for mut src in sources.audio {
@@ -411,6 +416,11 @@ impl RecordingSession {
         self.inner().elapsed()
     }
 
+    /// The session's media clock (session time with paused time cut out); clones share state.
+    pub fn media_clock(&self) -> MediaClock {
+        self.inner().media_clock.clone()
+    }
+
     pub fn bus(&self) -> FrameBus {
         self.bus.clone()
     }
@@ -445,6 +455,7 @@ impl Inner {
             self.paused_since = Some(Instant::now());
             self.paused_flag.store(true, Ordering::Release);
             let now = host_time_now_ns();
+            self.media_clock.pause_at(now);
             for (_, w) in &self.writers {
                 w.pause_at(now);
             }
@@ -460,6 +471,7 @@ impl Inner {
             self.paused_flag.store(false, Ordering::Release);
             self.paused_total += since.elapsed();
             let now = host_time_now_ns();
+            self.media_clock.resume_at(now);
             for (_, w) in &self.writers {
                 w.resume_at(now);
             }
