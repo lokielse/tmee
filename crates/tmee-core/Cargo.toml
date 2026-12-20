@@ -16,3 +16,4 @@ tmee-capture = { path = "../tmee-capture" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"
 tmee-capture = { path = "../tmee-capture", features = ["test-util"] }
+tmee-model = { path = "../tmee-model", features = ["test-util"] }

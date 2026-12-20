@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crossbeam_channel::{Receiver, Sender};
 
@@ -15,6 +15,7 @@ pub struct FakeStt {
     script: Vec<SttUpdate>,
     file_result: Vec<SttUpdate>,
     pushed: Arc<AtomicU64>,
+    die_after_script: bool,
 }
 
 impl FakeStt {
@@ -30,6 +31,13 @@ impl FakeStt {
     /// Updates emitted one per pushed 100 ms of audio.
     pub fn script(mut self, updates: Vec<SttUpdate>) -> Self {
         self.script = updates;
+        self
+    }
+
+    /// Streams behave like a dead analyzer once their script is spent: `updates` disconnects
+    /// and `finish` fails.
+    pub fn die_after_script(mut self) -> Self {
+        self.die_after_script = true;
         self
     }
 
@@ -56,13 +64,15 @@ impl SttEngine for FakeStt {
     fn start(&self, _locale: &str, sample_rate: u32, channels: u16) -> Result<Box<dyn SttStream>, String> {
         let (tx, rx) = crossbeam_channel::unbounded();
         Ok(Box::new(FakeStream {
-            tx,
+            tx: Some(tx),
+            die_after_script: self.die_after_script,
             rx,
             script: self.script.iter().cloned().collect(),
             pushed: self.pushed.clone(),
             frames_per_step: (sample_rate as u64 / 10).max(1),
             channels: channels.max(1) as u64,
             carry: 0,
+            tail: None,
         }))
     }
 
@@ -72,13 +82,17 @@ impl SttEngine for FakeStt {
 }
 
 struct FakeStream {
-    tx: Sender<SttUpdate>,
+    /// `None` once the stream died.
+    tx: Option<Sender<SttUpdate>>,
+    die_after_script: bool,
     rx: Receiver<SttUpdate>,
     script: VecDeque<SttUpdate>,
     pushed: Arc<AtomicU64>,
     frames_per_step: u64,
     channels: u64,
     carry: u64,
+    /// The last emitted update while it is volatile; `finish` sends it again as a final.
+    tail: Option<SttUpdate>,
 }
 
 impl SttStream for FakeStream {
@@ -89,7 +103,13 @@ impl SttStream for FakeStream {
         while self.carry >= self.frames_per_step {
             self.carry -= self.frames_per_step;
             if let Some(u) = self.script.pop_front() {
-                let _ = self.tx.send(u);
+                self.tail = (!u.is_final).then(|| u.clone());
+                if let Some(tx) = &self.tx {
+                    let _ = tx.send(u);
+                }
+            }
+            if self.die_after_script && self.script.is_empty() {
+                self.tx = None;
             }
         }
     }
@@ -98,22 +118,34 @@ impl SttStream for FakeStream {
         self.rx.clone()
     }
 
+    /// Like the real engine, a trailing volatile result becomes a final.
     fn finish(self: Box<Self>) -> Result<(), String> {
+        let Some(tx) = self.tx else { return Err("speech analyzer died".into()) };
+        if let Some(u) = self.tail {
+            let _ = tx.send(SttUpdate { is_final: true, ..u });
+        }
         Ok(())
     }
 }
 
 pub struct FakeTranslator {
-    fail: bool,
+    /// Calls that fail before the translator starts working (`usize::MAX` = always).
+    fail_first: usize,
+    calls: AtomicUsize,
 }
 
 impl FakeTranslator {
     pub fn new() -> Self {
-        Self { fail: false }
+        Self::failing_first(0)
     }
 
     pub fn failing() -> Self {
-        Self { fail: true }
+        Self::failing_first(usize::MAX)
+    }
+
+    /// Fails the first `n` calls, then translates.
+    pub fn failing_first(n: usize) -> Self {
+        Self { fail_first: n, calls: AtomicUsize::new(0) }
     }
 }
 
@@ -125,7 +157,7 @@ impl Default for FakeTranslator {
 
 impl Translator for FakeTranslator {
     fn translate(&self, text: &str) -> Result<String, String> {
-        if self.fail { Err("translation unavailable".into()) } else { Ok(format!("[zh] {text}")) }
+        if self.calls.fetch_add(1, Ordering::SeqCst) < self.fail_first { Err("translation unavailable".into()) } else { Ok(format!("[zh] {text}")) }
     }
 }
 
@@ -144,5 +176,19 @@ mod tests {
         assert_eq!(stt.pushed_frames(), 250);
         assert_eq!(FakeTranslator::new().translate("hi").unwrap(), "[zh] hi");
         assert!(FakeTranslator::failing().translate("hi").is_err());
+        let t = FakeTranslator::failing_first(1);
+        assert!(t.translate("hi").is_err());
+        assert!(t.translate("hi").is_ok());
+    }
+
+    #[test]
+    fn finish_turns_a_trailing_volatile_into_a_final() {
+        let v = SttUpdate { is_final: false, text: "tail".into(), start_s: 0.0, end_s: 1.0 };
+        let stt = FakeStt::new().script(vec![v.clone()]);
+        let mut s = stt.start("en-US", 1000, 1).unwrap();
+        let rx = s.updates();
+        s.push(&[0.0; 100]);
+        s.finish().unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![v.clone(), SttUpdate { is_final: true, ..v }]);
     }
 }
