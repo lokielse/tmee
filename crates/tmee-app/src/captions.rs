@@ -21,7 +21,7 @@ use tmee_capture::macos::translate::TRANSLATION_SETTINGS_URL;
 use tmee_model::MeetingId;
 
 use crate::library_window::transcript_list::{LineStyle, caption_lines, line_turn, speaker_color};
-use crate::transcript::{LiveStatus, TranscriptModel};
+use crate::transcript::{LineKey, LiveStatus, TranscriptModel};
 
 /// Finals shown while not hovered (partials come on top of these).
 const TURNS: usize = 3;
@@ -48,6 +48,8 @@ fn line_style() -> LineStyle {
         primary_color: WHITE,
         secondary_size: px(13.0),
         secondary_color: WHITE.opacity(0.6),
+        // The approved mockup's partial color.
+        partial_color: WHITE.opacity(0.42),
         dark: true,
     }
 }
@@ -58,9 +60,9 @@ type OnShowMain = Rc<dyn Fn(&mut App)>;
 
 enum Slot {
     Closed,
-    /// `open_window` was called and has not finished yet; `ended` was set and `close` called
-    /// meanwhile.
-    Opening { ended: Option<MeetingId>, closed: bool },
+    /// `open_window` was called and has not finished yet. Set meanwhile: `ended`, a later
+    /// `open`'s model and callbacks (`latest`), and `close`.
+    Opening { ended: Option<MeetingId>, latest: Option<(Entity<TranscriptModel>, Callbacks)>, closed: bool },
     Open(AnyWindowHandle, WeakEntity<CaptionsView>),
 }
 
@@ -88,21 +90,24 @@ pub fn open(
     on_show_main: impl Fn(&mut App) + 'static,
     cx: &mut App,
 ) {
+    let callbacks = Callbacks { on_bounds: Rc::new(on_bounds), on_open_meeting: Rc::new(on_open_meeting), on_show_main: Rc::new(on_show_main) };
     if let Some((_, view)) = open_view() {
-        view.update(cx, |v, cx| v.set_model(model, cx));
+        view.update(cx, |v, cx| v.set_model(model, callbacks, cx));
         return;
     }
-    // Set the guard before opening, so a second request meanwhile does not open a second panel.
-    let opening = PANEL.with(|p| {
+    // Set the guard before opening, so a second request meanwhile does not open a second panel;
+    // that request's model and callbacks are applied once the panel is open.
+    let pending = PANEL.with(|p| {
         let mut p = p.borrow_mut();
-        if let Slot::Opening { closed, .. } = &mut *p {
+        if let Slot::Opening { latest, closed, .. } = &mut *p {
+            *latest = Some((model.clone(), callbacks.clone()));
             *closed = false;
             return true;
         }
-        *p = Slot::Opening { ended: None, closed: false };
+        *p = Slot::Opening { ended: None, latest: None, closed: false };
         false
     });
-    if opening {
+    if pending {
         return;
     }
     let options = WindowOptions {
@@ -117,7 +122,6 @@ pub fn open(
         window_background: WindowBackgroundAppearance::Blurred,
         ..Default::default()
     };
-    let callbacks = Callbacks { on_bounds: Rc::new(on_bounds), on_open_meeting: Rc::new(on_open_meeting), on_show_main: Rc::new(on_show_main) };
     // A plain window, not `gpui_kit::open_window`: its root paints the opaque theme background.
     let task = cx.open_window(options, move |window, cx| {
         style_native_panel(window);
@@ -126,22 +130,29 @@ pub fn open(
     cx.spawn(async move |cx| match task.await {
         Ok(handle) => {
             let view = handle.update(cx, |_, _, cx| cx.entity()).ok();
-            let (ended, closed) = PANEL.with(|p| {
+            let (ended, latest, closed) = PANEL.with(|p| {
                 let mut p = p.borrow_mut();
-                let (ended, closed) = match &mut *p {
-                    Slot::Opening { ended, closed } => (ended.take(), *closed),
-                    _ => (None, true),
+                let (ended, latest, closed) = match &mut *p {
+                    Slot::Opening { ended, latest, closed } => (ended.take(), latest.take(), *closed),
+                    _ => (None, None, true),
                 };
                 *p = match &view {
                     Some(v) if !closed => Slot::Open(handle.into(), v.downgrade()),
                     _ => Slot::Closed,
                 };
-                (ended, closed)
+                (ended, latest, closed)
             });
-            if closed {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            } else if let (Some(v), Some(id)) = (view, ended) {
-                v.update(cx, |v, cx| v.set_ended(Some(id), cx));
+            match view {
+                _ if closed => cx.update(|cx| remove_panel(handle.into(), cx)),
+                Some(v) => v.update(cx, |v, cx| {
+                    if let Some((model, callbacks)) = latest {
+                        v.set_model(model, callbacks, cx);
+                    }
+                    if ended.is_some() {
+                        v.set_ended(ended, cx);
+                    }
+                }),
+                None => {}
             }
         }
         Err(e) => {
@@ -164,8 +175,16 @@ pub fn close(cx: &mut App) {
         }
     });
     if let Some((handle, _)) = open {
-        let _ = handle.update(cx, |_, window, _| window.remove_window());
+        remove_panel(handle, cx);
     }
+}
+
+/// Removes the panel's window. Deferred: while GPUI dispatches an event to a window (the × button
+/// calls `close`), that window is out of `cx.windows` and updating it fails.
+fn remove_panel(handle: AnyWindowHandle, cx: &mut App) {
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    });
 }
 
 /// The panel is open (or opening).
@@ -227,6 +246,7 @@ fn style_native_panel(window: &mut Window) {
     }
 }
 
+#[derive(Clone)]
 struct Callbacks {
     on_bounds: OnBounds,
     on_open_meeting: OnOpenMeeting,
@@ -240,9 +260,10 @@ pub struct CaptionsView {
     /// Hovered: the controls show and every line scrolls (`list`); otherwise the latest lines.
     hovered: bool,
     list: ListState,
-    /// The model's line and final counts the list was last told about.
+    /// The model's line and final counts and first line the list was last told about.
     list_len: usize,
     list_finals: usize,
+    list_first: Option<LineKey>,
     bounds_report: Option<Task<()>>,
     _model_sub: Subscription,
     _bounds_sub: Subscription,
@@ -260,11 +281,13 @@ impl CaptionsView {
             list: ListState::new(0, ListAlignment::Bottom, px(200.0)),
             list_len: 0,
             list_finals: 0,
+            list_first: None,
             bounds_report: None,
         }
     }
 
-    fn set_model(&mut self, model: Entity<TranscriptModel>, cx: &mut Context<Self>) {
+    fn set_model(&mut self, model: Entity<TranscriptModel>, callbacks: Callbacks, cx: &mut Context<Self>) {
+        self.callbacks = callbacks;
         if model != self.model {
             self._model_sub = cx.observe(&model, |v, _, cx| v.model_changed(cx));
             self.model = model;
@@ -278,28 +301,30 @@ impl CaptionsView {
         cx.notify();
     }
 
-    fn counts(&self, cx: &App) -> (usize, usize) {
+    /// Line count, final count and the first line's key.
+    fn counts(&self, cx: &App) -> (usize, usize, Option<LineKey>) {
         let lines = self.model.read(cx).lines();
-        (lines.len(), lines.iter().rposition(|l| !l.partial).map_or(0, |i| i + 1))
+        (lines.len(), lines.iter().rposition(|l| !l.partial).map_or(0, |i| i + 1), lines.first().map(|l| l.key.clone()))
     }
 
-    /// Shows the latest lines at the bottom.
+    /// Forgets every measured row and shows the latest lines at the bottom.
     fn reset_list(&mut self, cx: &App) {
-        (self.list_len, self.list_finals) = self.counts(cx);
+        (self.list_len, self.list_finals, self.list_first) = self.counts(cx);
         self.list.reset(self.list_len);
     }
 
     fn model_changed(&mut self, cx: &mut Context<Self>) {
         if self.hovered {
-            let (len, finals) = self.counts(cx);
-            if finals < self.list_finals {
-                // A different transcript: start over.
+            let (len, finals, first) = self.counts(cx);
+            if finals < self.list_finals || (self.list_finals > 0 && first != self.list_first) {
+                // The transcript was replaced in place (or a line sorted in before the first):
+                // older rows' measured heights no longer match, so start over.
                 self.reset_list(cx);
             } else {
                 // Keeps the scroll position when the user is reading further back.
                 let start = self.list_finals.saturating_sub(REMEASURE_TAIL);
                 self.list.splice(start..self.list_len, len - start);
-                (self.list_len, self.list_finals) = (len, finals);
+                (self.list_len, self.list_finals, self.list_first) = (len, finals, first);
             }
         }
         cx.notify();

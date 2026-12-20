@@ -19,7 +19,7 @@ pub enum LineText<'a> {
     Bilingual { primary: &'a str, secondary: &'a str },
     /// A final without translation: the original in the primary style.
     Original(&'a str),
-    /// Volatile text: the original in the secondary style at 50% opacity.
+    /// Volatile text: the original in the secondary size, faded (`LineStyle::partial_color`).
     Partial(&'a str),
 }
 
@@ -70,6 +70,9 @@ mod render {
         pub primary_color: Hsla,
         pub secondary_size: Pixels,
         pub secondary_color: Hsla,
+        /// Partial (volatile) text, in the secondary size: captions white at 42%, windows the
+        /// secondary color at 60% of its opacity.
+        pub partial_color: Hsla,
         /// The surface is dark (speaker colors are used as is).
         pub dark: bool,
     }
@@ -105,7 +108,7 @@ mod render {
         match line_text(line) {
             LineText::Bilingual { primary: p, secondary: s } => body.child(primary(p)).child(secondary(s).mt(px(1.0))),
             LineText::Original(t) => body.child(primary(t)),
-            LineText::Partial(t) => body.child(secondary(t).opacity(0.5)),
+            LineText::Partial(t) => body.child(secondary(t).text_color(style.partial_color)),
         }
     }
 
