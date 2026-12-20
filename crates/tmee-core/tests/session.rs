@@ -79,15 +79,51 @@ fn records_two_tracks() {
     let mic_t = tracks.iter().find(|t| t.kind == TrackKind::Mic).unwrap();
     assert_eq!((sys_t.file_name.as_str(), sys_t.sample_rate, sys_t.channels), ("system.caf", 48_000, 2));
     assert_eq!((mic_t.file_name.as_str(), mic_t.sample_rate, mic_t.channels), ("mic.caf", 48_000, 1));
-    assert!(sys_t.start_offset_ms >= 0 && sys_t.start_offset_ms < 500);
-    assert!(mic_t.start_offset_ms >= 0 && mic_t.start_offset_ms < 500);
-    assert!(sys_t.start_offset_ms == 0 || mic_t.start_offset_ms == 0, "clock starts at the first frame");
+    for t in [sys_t, mic_t] {
+        assert!((-50..500).contains(&t.start_offset_ms), "offset {}", t.start_offset_ms);
+    }
 
     let m = l.meeting(&id).unwrap();
     assert_eq!(m.status, MeetingStatus::Ready);
     assert!(m.ended_at.is_some());
     assert!(within(m.duration_ms.unwrap() as f64, 1000.0, 0.2));
     assert!(!m.has_video);
+}
+
+/// Delays `start` of the wrapped source, simulating a track that begins later.
+struct DelayedStart(Box<dyn AudioSource>, Duration);
+impl AudioSource for DelayedStart {
+    fn kind(&self) -> TrackKind {
+        self.0.kind()
+    }
+    fn format(&self) -> (u32, u16) {
+        self.0.format()
+    }
+    fn start(&mut self, bus: tmee_model::bus::FrameBus) -> Result<(), CaptureError> {
+        sleep(self.1);
+        self.0.start(bus)
+    }
+    fn stop(&mut self) -> Result<(), CaptureError> {
+        self.0.stop()
+    }
+}
+
+#[test]
+fn start_offsets_reflect_real_start_gap() {
+    let (_d, l) = lib();
+    let s = RecordingSession::start(
+        &l,
+        cfg(&l, None),
+        Sources { audio: vec![fake(TrackKind::System, 2), Box::new(DelayedStart(fake(TrackKind::Mic, 1), Duration::from_millis(200)))], video: None },
+    )
+    .unwrap();
+    sleep(Duration::from_millis(500));
+    let id = s.stop().unwrap();
+    let tracks = l.tracks(&id).unwrap();
+    let sys = tracks.iter().find(|t| t.kind == TrackKind::System).unwrap().start_offset_ms;
+    let mic = tracks.iter().find(|t| t.kind == TrackKind::Mic).unwrap().start_offset_ms;
+    assert!((-50..100).contains(&sys), "system offset {sys}");
+    assert!((mic - sys - 200).abs() <= 100, "mic {mic} vs system {sys}");
 }
 
 #[test]

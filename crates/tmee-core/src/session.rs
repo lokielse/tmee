@@ -1,10 +1,10 @@
 //! Recording session: owns the meeting, the sources, one writer per audio track and the pause state.
 //!
-//! Clock rule: the session clock starts at the host time of the first audio frame received from
-//! any track. That track's `start_offset_ms` is 0; other tracks get their first frame's host time
-//! relative to it, clamped to >= 0 (a track whose first frame carries an earlier host time but
-//! arrived later is treated as starting with the session). Tracks that never produced a frame are
-//! registered at stop with offset 0.
+//! Clock rule: the session clock starts at `host_time_now_ns()` captured in `start` immediately
+//! before the audio sources are started (the same host clock capture stamps frames with), so it
+//! does not depend on which track's frame arrives first. A track's `start_offset_ms` is its first
+//! frame's host time relative to that instant; a small negative value is allowed. Tracks that never
+//! produced a frame are registered at stop with offset 0.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +16,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use tmee_capture::source::{AudioSource, CaptureError, VideoSource};
 use tmee_capture::writer::TrackWriter;
 use tmee_model::bus::FrameBus;
+use tmee_model::clock::host_time_now_ns;
 use tmee_model::{AudioPreset, FolderId, MeetingId, MeetingStatus, TrackKind, VideoTargetKind};
 use tmee_store::{Library, NewMeeting, TrackRecord};
 
@@ -169,7 +170,10 @@ impl RecordingSession {
             let max_rate = s.plans.values().map(|p| p.sample_rate).max().unwrap_or(48_000);
             let mon_rx = bus.subscribe(writer_queue_capacity(max_rate));
             s.video = sources.video.map(|v| Arc::new(Mutex::new(v)));
+            // Captured right before the monitor and sources start (writers, the slow part, are ready).
+            let clock = SessionClock::new(host_time_now_ns());
             let ctx = MonitorCtx {
+                clock,
                 lib: s.lib.clone(),
                 id: s.id.clone(),
                 rx: mon_rx,
@@ -320,6 +324,7 @@ fn after_stop(lib: &Library, id: &MeetingId) -> Result<()> {
 }
 
 struct MonitorCtx {
+    clock: SessionClock,
     lib: Library,
     id: MeetingId,
     rx: Receiver<tmee_model::AudioFrame>,
@@ -329,22 +334,20 @@ struct MonitorCtx {
     plans: HashMap<TrackKind, (&'static str, u32, u16)>,
 }
 
-/// Watches the bus: fixes the session clock and registers each track on its first frame,
+/// Watches the bus: registers each track on its first frame,
 /// and reports a video source that died after starting.
 fn monitor(ctx: MonitorCtx) -> MonitorResult {
     let mut out = MonitorResult { registered: vec![], errors: vec![] };
-    let mut clock: Option<SessionClock> = None;
     let mut video_reported = false;
-    let mut on_frame = |f: tmee_model::AudioFrame, out: &mut MonitorResult| {
+    let on_frame = |f: tmee_model::AudioFrame, out: &mut MonitorResult| {
         if out.registered.contains(&f.track) {
             return;
         }
         let Some(&(file_name, sample_rate, channels)) = ctx.plans.get(&f.track) else { return };
-        let clock = *clock.get_or_insert_with(|| SessionClock::new(f.host_time_ns));
         let rec = TrackRecord {
             kind: f.track,
             file_name: file_name.into(),
-            start_offset_ms: clock.offset_ms(f.host_time_ns).max(0),
+            start_offset_ms: ctx.clock.offset_ms(f.host_time_ns),
             sample_rate,
             channels,
         };

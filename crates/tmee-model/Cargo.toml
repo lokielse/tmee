@@ -7,4 +7,5 @@ publish.workspace = true
 [dependencies]
 crossbeam-channel = "0.5"
 serde = { version = "1", features = ["derive"] }
+libc = "0.2"
 uuid = { version = "1", features = ["v7"] }

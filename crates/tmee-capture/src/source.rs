@@ -38,21 +38,16 @@ pub use fake::FakeAudioSource;
 #[cfg(any(test, feature = "test-util"))]
 mod fake {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     use super::{AudioSource, CaptureError};
+    use tmee_model::clock::host_time_now_ns;
     use tmee_model::{AudioFrame, FrameBus, TrackKind};
 
-    /// Process-wide epoch so every fake source shares one synthetic host clock.
-    fn host_now_ns() -> u64 {
-        static EPOCH: OnceLock<Instant> = OnceLock::new();
-        EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
-    }
-
     /// Publishes a 440 Hz sine, `frames_per_tick` frames every `tick`, from its own thread.
-    /// Host times start at the shared synthetic clock "now" and advance by the audio duration.
+    /// Host times start at `host_time_now_ns()` when `start` is called and advance by the audio duration.
     pub struct FakeAudioSource {
         kind: TrackKind,
         sample_rate: u32,
@@ -85,7 +80,7 @@ mod fake {
             self.stop.store(false, Ordering::Relaxed);
             let (kind, rate, ch, n, tick) = (self.kind, self.sample_rate, self.channels, self.frames_per_tick, self.tick);
             let stop = self.stop.clone();
-            let base = host_now_ns();
+            let base = host_time_now_ns();
             self.thread = Some(
                 std::thread::Builder::new()
                     .name("tmee-fake-audio".into())
