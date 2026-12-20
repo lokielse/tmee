@@ -89,4 +89,23 @@ int64_t tmee_media_duration_ms(const char *path);
 // call it off the main thread. TMEE_OK on success; otherwise TMEE_ERR_OTHER and no file at `dst_m4a`.
 int32_t tmee_encode_aac(const char *src_caf, const char *dst_m4a, uint32_t bitrate);
 
+// ---- Notifications ----
+
+// Receives the user's choice of a notification action button: the notification id and the
+// action id given to tmee_notify. Not called for a plain click (that opens `open_url`) or a
+// dismissal. May be called on any thread; the strings are only valid during the call.
+typedef void (*tmee_notify_action_cb)(void *ctx, const char *notification_id, const char *action_id);
+
+// Sets up notifications (asks for authorization once) and registers the action callback
+// (`cb` may be NULL). Returns 1 when notifications are available, 0 when the process is not
+// running from an app bundle (UNUserNotificationCenter needs one); then nothing is set up.
+int32_t tmee_notify_init(tmee_notify_action_cb cb, void *ctx);
+
+// Posts a notification right away; a later one with the same `id` replaces it.
+// `open_url` (nullable): opened when the user clicks the notification.
+// `action_id`/`action_title` (nullable): one action button; choosing it calls the init callback.
+// Returns 1 when posted, 0 when unavailable (not bundled) or `id` is NULL.
+int32_t tmee_notify(const char *id, const char *title, const char *body, const char *open_url,
+                    const char *action_id, const char *action_title);
+
 #endif

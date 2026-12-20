@@ -16,6 +16,8 @@ pub type TmeeAudioCb =
 
 pub type TmeeHandle = *mut c_void;
 
+pub type TmeeNotifyActionCb = unsafe extern "C" fn(ctx: *mut c_void, notification_id: *const c_char, action_id: *const c_char);
+
 unsafe extern "C" {
     pub fn tmee_kit_abi_version() -> u32;
 
@@ -34,4 +36,14 @@ unsafe extern "C" {
     pub fn tmee_media_duration_ms(path: *const c_char) -> i64;
 
     pub fn tmee_encode_aac(src_caf: *const c_char, dst_m4a: *const c_char, bitrate: u32) -> i32;
+
+    pub fn tmee_notify_init(cb: Option<TmeeNotifyActionCb>, ctx: *mut c_void) -> i32;
+    pub fn tmee_notify(
+        id: *const c_char,
+        title: *const c_char,
+        body: *const c_char,
+        open_url: *const c_char,
+        action_id: *const c_char,
+        action_title: *const c_char,
+    ) -> i32;
 }

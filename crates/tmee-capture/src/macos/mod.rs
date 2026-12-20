@@ -2,6 +2,7 @@ pub mod devices;
 pub mod encode;
 pub mod ffi;
 pub mod mic;
+pub mod notify;
 pub mod system_audio;
 pub mod video;
 
