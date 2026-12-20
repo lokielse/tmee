@@ -82,6 +82,13 @@ uint64_t tmee_video_first_frame_host_ns(tmee_handle h);
 // Playable duration of a media file in milliseconds, -1 if missing or unreadable.
 int64_t tmee_media_duration_ms(const char *path);
 
+// ---- Disk ----
+
+// Bytes available for important writes on the volume holding `path` (an existing file or
+// directory), purgeable space included (URLResourceValues.volumeAvailableCapacityForImportantUsage;
+// statvfs's f_bavail leaves APFS purgeable space out). -1 on error.
+int64_t tmee_volume_available_bytes(const char *path);
+
 // ---- Mic usage ----
 
 // JSON array of the bundle IDs (deduplicated) of other processes with an active audio input

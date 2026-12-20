@@ -1,4 +1,5 @@
 pub mod devices;
+pub mod disk;
 pub mod encode;
 pub mod ffi;
 pub mod mic;
@@ -8,6 +9,7 @@ pub mod system_audio;
 pub mod video;
 
 pub use devices::{InputDevice, list_input_devices};
+pub use disk::volume_available_bytes;
 pub use encode::{aac_bitrate, encode_aac};
 pub use mic::MicCapture;
 pub use mic_usage::processes_using_mic;

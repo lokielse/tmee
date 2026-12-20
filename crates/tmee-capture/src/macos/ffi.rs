@@ -36,6 +36,8 @@ unsafe extern "C" {
     pub fn tmee_video_first_frame_host_ns(h: TmeeHandle) -> u64;
     pub fn tmee_media_duration_ms(path: *const c_char) -> i64;
 
+    pub fn tmee_volume_available_bytes(path: *const c_char) -> i64;
+
     pub fn tmee_encode_aac(src_caf: *const c_char, dst_m4a: *const c_char, bitrate: u32) -> i32;
 
     pub fn tmee_notify_init(cb: Option<TmeeNotifyActionCb>, ctx: *mut c_void) -> i32;

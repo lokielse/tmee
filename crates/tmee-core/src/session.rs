@@ -123,8 +123,19 @@ pub struct SessionDeps {
 
 impl Default for SessionDeps {
     fn default() -> Self {
-        Self { disk_free: Box::new(statvfs_free), health: HealthConfig::default(), encoder: default_encoder() }
+        Self { disk_free: Box::new(disk_free), health: HealthConfig::default(), encoder: default_encoder() }
     }
+}
+
+/// Free space for the disk rules. On macOS the space available for important writes, which counts
+/// APFS purgeable space (the system frees it on demand) unlike `statvfs`; `statvfs` when that
+/// cannot be read and on other platforms.
+pub fn disk_free(path: &Path) -> u64 {
+    #[cfg(target_os = "macos")]
+    if let Some(n) = tmee_capture::macos::volume_available_bytes(path) {
+        return n;
+    }
+    statvfs_free(path)
 }
 
 /// Free space available to unprivileged users; `u64::MAX` when it cannot be read (never a false alarm).

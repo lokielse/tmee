@@ -919,3 +919,10 @@ fn screen_track_is_registered_at_its_first_frame() {
     let screens = l.tracks(&id).unwrap().into_iter().filter(|t| t.kind == TrackKind::Screen).count();
     assert_eq!(screens, 1);
 }
+
+#[test]
+fn default_disk_probe_reads_the_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let free = tmee_core::session::disk_free(dir.path());
+    assert!(free > 0 && free < u64::MAX, "{free}");
+}
