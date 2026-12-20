@@ -36,7 +36,8 @@ tmee_handle tmee_system_audio_start(tmee_audio_cb cb, void *ctx, int32_t *err);
 tmee_handle tmee_mic_start(const char *device_uid, bool voice_processing,
                            tmee_audio_cb cb, void *ctx, int32_t *err);
 
-// Stops audio, then releases the handle and all OS resources (aggregate device, tap, engine).
+// Stops a capture (audio or video), then releases the handle and all OS resources (aggregate
+// device, tap, engine, stream). Video: finishes the MP4 file before returning.
 // Idempotent: stopping an already stopped (or NULL) handle is a no-op.
 void tmee_capture_stop(tmee_handle h);
 
@@ -46,5 +47,30 @@ void tmee_capture_stop(tmee_handle h);
 // Free with tmee_string_free.
 char *tmee_list_input_devices(void);
 void tmee_string_free(char *s);
+
+// ---- Video ----
+
+// Target kinds for tmee_video_start.
+#define TMEE_TARGET_DISPLAY 0
+#define TMEE_TARGET_WINDOW 1
+
+// JSON array of {"kind":"display"|"window","id":u32,"title":str,"app":str}. Displays (CGDirectDisplayID)
+// are always listed; windows (CGWindowID) only with Screen Recording permission.
+// Free with tmee_string_free.
+char *tmee_list_capture_targets(void);
+
+// Records a display (Tmee's own windows excluded) or a single window to an H.264 MP4 at `out_path`
+// (overwritten): 15 fps, cursor shown, no audio, movie fragments every 2 s so the file stays
+// playable if the process dies. NULL on failure with `*err` set (TMEE_ERR_PERMISSION when Screen
+// Recording is not granted, TMEE_ERR_DEVICE_UNAVAILABLE when the target does not exist).
+// Stop with tmee_capture_stop.
+tmee_handle tmee_video_start(uint8_t kind, uint32_t id, const char *out_path, int32_t *err);
+
+// 0 while recording; otherwise the error code of the failure that ended it (stream stopped,
+// encoder error). Also TMEE_ERR_OTHER for an unknown or stopped handle.
+int32_t tmee_video_status(tmee_handle h);
+
+// Playable duration of a media file in milliseconds, -1 if missing or unreadable.
+int64_t tmee_media_duration_ms(const char *path);
 
 #endif

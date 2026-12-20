@@ -8,6 +8,9 @@ pub const TMEE_ERR_PERMISSION: i32 = 1;
 pub const TMEE_ERR_DEVICE_UNAVAILABLE: i32 = 2;
 pub const TMEE_ERR_OTHER: i32 = 3;
 
+pub const TMEE_TARGET_DISPLAY: u8 = 0;
+pub const TMEE_TARGET_WINDOW: u8 = 1;
+
 pub type TmeeAudioCb =
     unsafe extern "C" fn(ctx: *mut c_void, host_time_ns: u64, interleaved: *const f32, frames: u32, channels: u32, sample_rate: u32);
 
@@ -22,4 +25,9 @@ unsafe extern "C" {
 
     pub fn tmee_list_input_devices() -> *mut c_char;
     pub fn tmee_string_free(s: *mut c_char);
+
+    pub fn tmee_list_capture_targets() -> *mut c_char;
+    pub fn tmee_video_start(kind: u8, id: u32, out_path: *const c_char, err: *mut i32) -> TmeeHandle;
+    pub fn tmee_video_status(h: TmeeHandle) -> i32;
+    pub fn tmee_media_duration_ms(path: *const c_char) -> i64;
 }

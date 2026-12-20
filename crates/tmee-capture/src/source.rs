@@ -30,6 +30,11 @@ pub trait VideoSource: Send {
     fn stop(&mut self) -> Result<(), CaptureError>;
     /// `Some(reason)` once the source died after starting (window closed, encoder error...).
     fn failed(&self) -> Option<String>;
+    /// Playable duration of what this source wrote to `out`, `None` if missing or unreadable.
+    /// The session calls it after `stop` to decide whether the video is kept. It lives on the
+    /// trait (instead of the session calling `media_duration_ms` directly) so the session stays
+    /// platform-agnostic and tests can fake a recording without a real mp4.
+    fn recorded_duration_ms(&self, out: &Path) -> Option<u64>;
 }
 
 #[cfg(any(test, feature = "test-util"))]

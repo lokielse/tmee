@@ -40,6 +40,9 @@ impl VideoSource for FailingVideo {
     fn failed(&self) -> Option<String> {
         None
     }
+    fn recorded_duration_ms(&self, _out: &Path) -> Option<u64> {
+        None
+    }
 }
 
 struct DyingVideo(Arc<AtomicBool>);
@@ -53,6 +56,41 @@ impl VideoSource for DyingVideo {
     fn failed(&self) -> Option<String> {
         self.0.load(Ordering::Relaxed).then(|| "window closed".to_string())
     }
+    fn recorded_duration_ms(&self, _out: &Path) -> Option<u64> {
+        None
+    }
+}
+
+/// Creates `out` on start (with content when `write`, empty otherwise) and can die on demand.
+/// Its "duration" is 1500 ms for a non-empty file, so no real mp4 is needed.
+struct FileVideo {
+    write: bool,
+    dead: Arc<AtomicBool>,
+}
+impl VideoSource for FileVideo {
+    fn start(&mut self, out: &Path) -> Result<(), CaptureError> {
+        let bytes: &[u8] = if self.write { b"fake video" } else { b"" };
+        std::fs::write(out, bytes).map_err(|e| CaptureError::Other(e.to_string()))
+    }
+    fn stop(&mut self) -> Result<(), CaptureError> {
+        Ok(())
+    }
+    fn failed(&self) -> Option<String> {
+        self.dead.load(Ordering::Relaxed).then(|| "stream stopped".to_string())
+    }
+    fn recorded_duration_ms(&self, out: &Path) -> Option<u64> {
+        std::fs::metadata(out).ok().filter(|m| m.len() > 0).map(|_| 1500)
+    }
+}
+
+fn wait_video_failed(s: &RecordingSession) {
+    for _ in 0..50 {
+        if s.events().try_iter().any(|e| matches!(e, SessionEvent::VideoFailed(_))) {
+            return;
+        }
+        sleep(Duration::from_millis(100));
+    }
+    panic!("VideoFailed not emitted");
 }
 
 #[test]
@@ -234,4 +272,75 @@ fn same_format_tracks_do_not_mix() {
         let secs = frames as f64 / 48_000.0;
         assert!((crossings / secs - hz).abs() < hz * 0.05, "{file}: {} Hz", crossings / secs);
     }
+}
+
+#[test]
+fn video_registers_screen_track_at_stop() {
+    let (_d, l) = lib();
+    let video = FileVideo { write: true, dead: Arc::new(AtomicBool::new(false)) };
+    let s = RecordingSession::start(
+        &l,
+        cfg(&l, Some(VideoTargetKind::Display)),
+        Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(video)) },
+    )
+    .unwrap();
+    assert!(l.tracks(s.id()).unwrap().iter().all(|t| t.kind != TrackKind::Screen), "registered before stop");
+    sleep(Duration::from_millis(300));
+    let id = s.stop().unwrap();
+    let m = l.meeting(&id).unwrap();
+    assert!(m.has_video);
+    assert_eq!(m.status, MeetingStatus::Ready);
+    let tracks = l.tracks(&id).unwrap();
+    let screen = tracks.iter().find(|t| t.kind == TrackKind::Screen).expect("screen track");
+    assert_eq!((screen.file_name.as_str(), screen.sample_rate, screen.channels), ("screen.mp4", 0, 0));
+    assert!((-50..500).contains(&screen.start_offset_ms), "offset {}", screen.start_offset_ms);
+    assert!(l.meeting_dir(&id).join("screen.mp4").exists());
+}
+
+#[test]
+fn video_dying_midway_keeps_what_was_recorded() {
+    let (_d, l) = lib();
+    let dead = Arc::new(AtomicBool::new(false));
+    let video = FileVideo { write: true, dead: dead.clone() };
+    let s = RecordingSession::start(
+        &l,
+        cfg(&l, Some(VideoTargetKind::Window)),
+        Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(video)) },
+    )
+    .unwrap();
+    sleep(Duration::from_millis(200));
+    dead.store(true, Ordering::Relaxed);
+    wait_video_failed(&s);
+    sleep(Duration::from_millis(200)); // audio keeps recording after the video died
+    let id = s.stop().unwrap();
+    let m = l.meeting(&id).unwrap();
+    assert!(m.has_video, "a non-empty screen.mp4 must be kept");
+    assert_eq!(m.status, MeetingStatus::Ready);
+    let tracks = l.tracks(&id).unwrap();
+    assert!(tracks.iter().any(|t| t.kind == TrackKind::Screen && t.file_name == "screen.mp4"), "{tracks:?}");
+    assert!(l.meeting_dir(&id).join("screen.mp4").exists());
+    assert!(read_caf(&l.meeting_dir(&id).join("mic.caf")).unwrap().samples.len() > 15_000);
+}
+
+#[test]
+fn video_dying_midway_without_media_drops_video() {
+    let (_d, l) = lib();
+    let dead = Arc::new(AtomicBool::new(false));
+    let video = FileVideo { write: false, dead: dead.clone() };
+    let s = RecordingSession::start(
+        &l,
+        cfg(&l, Some(VideoTargetKind::Display)),
+        Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(video)) },
+    )
+    .unwrap();
+    sleep(Duration::from_millis(200));
+    dead.store(true, Ordering::Relaxed);
+    wait_video_failed(&s);
+    let id = s.stop().unwrap();
+    let m = l.meeting(&id).unwrap();
+    assert!(!m.has_video);
+    assert_eq!(m.status, MeetingStatus::Ready);
+    assert!(l.tracks(&id).unwrap().iter().all(|t| t.kind != TrackKind::Screen));
+    assert!(!l.meeting_dir(&id).join("screen.mp4").exists(), "empty screen.mp4 must be deleted");
+    assert!(read_caf(&l.meeting_dir(&id).join("mic.caf")).unwrap().samples.len() > 5_000);
 }

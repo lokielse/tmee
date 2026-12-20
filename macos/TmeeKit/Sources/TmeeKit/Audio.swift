@@ -138,6 +138,14 @@ enum CaptureRegistry {
         return UnsafeMutableRawPointer(bitPattern: id)
     }
 
+    /// The live capture for `h` without removing it; nil once stopped.
+    static func get(_ h: UnsafeMutableRawPointer?) -> TmeeCapture? {
+        guard let h else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return live[UInt(bitPattern: h)]
+    }
+
     static func remove(_ h: UnsafeMutableRawPointer?) -> TmeeCapture? {
         guard let h else { return nil }
         lock.lock()

@@ -5,6 +5,11 @@
 //! does not depend on which track's frame arrives first. A track's `start_offset_ms` is its first
 //! frame's host time relative to that instant; a small negative value is allowed. Tracks that never
 //! produced a frame are registered at stop with offset 0.
+//!
+//! Video rule: the screen track is registered at stop, with `start_offset_ms` taken from the session
+//! clock right before the video source starts. A video that failed midway is still kept if it has a
+//! playable duration (`VideoSource::recorded_duration_ms` > 0); otherwise its file is deleted and
+//! the meeting is marked as having no video. A video failure never stops audio.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +73,7 @@ pub fn writer_queue_capacity(sample_rate: u32) -> usize {
 }
 
 const VIDEO_POLL: Duration = Duration::from_millis(50);
+const SCREEN_FILE: &str = "screen.mp4";
 
 type SharedVideo = Arc<Mutex<Box<dyn VideoSource>>>;
 
@@ -92,6 +98,8 @@ pub struct RecordingSession {
     writers: Vec<(TrackKind, TrackWriter)>,
     sources: Vec<Box<dyn AudioSource>>,
     video: Option<SharedVideo>,
+    /// Session-clock offset of the video start; set when the video source started.
+    video_offset_ms: i64,
     monitor_stop: Arc<AtomicBool>,
     monitor: Option<JoinHandle<MonitorResult>>,
     started: Instant,
@@ -148,6 +156,7 @@ impl RecordingSession {
             writers: Vec::new(),
             sources: Vec::new(),
             video: None,
+            video_offset_ms: 0,
             monitor_stop: Arc::new(AtomicBool::new(false)),
             monitor: None,
             started: Instant::now(),
@@ -157,6 +166,7 @@ impl RecordingSession {
         };
 
         // Any failure from here on tears down what exists and marks the meeting failed.
+        let mut session_clock = None;
         let setup = (|| -> Result<()> {
             let mut kinds: Vec<_> = s.plans.keys().copied().collect();
             kinds.sort_by_key(|k| k.as_str());
@@ -172,6 +182,7 @@ impl RecordingSession {
             s.video = sources.video.map(|v| Arc::new(Mutex::new(v)));
             // Captured right before the monitor and sources start (writers, the slow part, are ready).
             let clock = SessionClock::new(host_time_now_ns());
+            session_clock = Some(clock);
             let ctx = MonitorCtx {
                 clock,
                 lib: s.lib.clone(),
@@ -202,9 +213,14 @@ impl RecordingSession {
 
         // Video starts last so it can never delay audio; its failure only costs the video.
         if let Some(v) = s.video.clone() {
-            let res = v.lock().unwrap_or_else(|p| p.into_inner()).start(&dir.join("screen.mp4"));
+            let out = dir.join(SCREEN_FILE);
+            if let Some(clock) = session_clock {
+                s.video_offset_ms = clock.offset_ms(host_time_now_ns());
+            }
+            let res = v.lock().unwrap_or_else(|p| p.into_inner()).start(&out);
             if let Err(e) = res {
                 s.video = None;
+                let _ = std::fs::remove_file(&out); // whatever a partial start left behind
                 let _ = s.lib.clear_video(&s.id);
                 let _ = s.events_tx.send(SessionEvent::VideoFailed(e.to_string()));
             }
@@ -288,15 +304,20 @@ impl RecordingSession {
         }
     }
 
-    /// Stops everything and registers tracks that never got a frame. Idempotent.
+    /// Stops everything, registers tracks that never got a frame and keeps or drops the video.
+    /// Idempotent.
     fn teardown(&mut self) -> (Option<std::io::Error>, Vec<tmee_store::Error>) {
         for src in &mut self.sources {
             let _ = src.stop();
         }
         self.sources.clear();
-        if let Some(v) = self.video.take() {
-            let _ = v.lock().unwrap_or_else(|p| p.into_inner()).stop();
-        }
+        // Stopped video: the playable duration of its file, or `None` to drop it.
+        let video = self.video.take().map(|v| {
+            let mut g = v.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = g.stop();
+            let out = self.lib.meeting_dir(&self.id).join(SCREEN_FILE);
+            g.recorded_duration_ms(&out).filter(|&d| d > 0 && out.exists())
+        });
         self.monitor_stop.store(true, Ordering::Release);
         let mut res = match self.monitor.take().map(|h| h.join()) {
             Some(Ok(r)) => r,
@@ -328,6 +349,27 @@ impl RecordingSession {
                     Err(e) => res.errors.push(e),
                 }
             }
+        }
+        match video {
+            Some(Some(_)) if !res.registered.contains(&TrackKind::Screen) => {
+                let rec = TrackRecord {
+                    kind: TrackKind::Screen,
+                    file_name: SCREEN_FILE.into(),
+                    start_offset_ms: self.video_offset_ms,
+                    sample_rate: 0,
+                    channels: 0,
+                };
+                if let Err(e) = self.lib.add_track(&self.id, rec) {
+                    res.errors.push(e);
+                }
+            }
+            Some(None) => {
+                let _ = std::fs::remove_file(self.lib.meeting_dir(&self.id).join(SCREEN_FILE));
+                if let Err(e) = self.lib.clear_video(&self.id) {
+                    res.errors.push(e);
+                }
+            }
+            _ => {}
         }
         (writer_err, res.errors)
     }

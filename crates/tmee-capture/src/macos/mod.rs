@@ -2,10 +2,12 @@ pub mod devices;
 pub mod ffi;
 pub mod mic;
 pub mod system_audio;
+pub mod video;
 
 pub use devices::{InputDevice, list_input_devices};
 pub use mic::MicCapture;
 pub use system_audio::SystemAudioCapture;
+pub use video::{CaptureTarget, ScreenRecorder, list_capture_targets, media_duration_ms};
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
