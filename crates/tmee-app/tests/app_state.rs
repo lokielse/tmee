@@ -235,3 +235,13 @@ fn stop_waits_for_finalized_before_finishing_clears() {
     assert!(!app.is_finishing());
     assert_eq!(finalized, Some((id, true)));
 }
+
+#[test]
+fn elapsed_format_switches_to_hours() {
+    use tmee_app::app_state::format_elapsed;
+    assert_eq!(format_elapsed(Duration::from_secs(0)), "00:00");
+    assert_eq!(format_elapsed(Duration::from_millis(83_900)), "01:23");
+    assert_eq!(format_elapsed(Duration::from_secs(3599)), "59:59");
+    assert_eq!(format_elapsed(Duration::from_secs(3600)), "1:00:00");
+    assert_eq!(format_elapsed(Duration::from_secs(4 * 3600 + 5 * 60 + 6)), "4:05:06");
+}

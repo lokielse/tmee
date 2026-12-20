@@ -327,3 +327,9 @@ impl SourceFactory for MacSourceFactory {
         Ok(Box::new(ScreenRecorder::new(target)))
     }
 }
+
+/// Status item time: `mm:ss`, or `h:mm:ss` from one hour on.
+pub fn format_elapsed(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{:02}:{:02}", s / 60, s % 60) }
+}

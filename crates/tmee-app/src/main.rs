@@ -1,1 +1,395 @@
-fn main() {}
+//! Tmee menu bar app (mode 1): status item, menu, global hotkey, notifications and the
+//! permissions window around a UI-agnostic `AppState`.
+
+#[cfg(target_os = "macos")]
+mod hotkey;
+#[cfg(target_os = "macos")]
+mod menu;
+#[cfg(target_os = "macos")]
+mod permissions;
+#[cfg(target_os = "macos")]
+mod status_item;
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("Tmee currently runs on macOS only");
+    std::process::exit(1);
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    app::run();
+}
+
+#[cfg(target_os = "macos")]
+mod app {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crossbeam_channel::{Receiver, TryRecvError, bounded, unbounded};
+    use gpui_kit::*;
+    use objc2::MainThreadMarker;
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSMenu;
+    use tmee_app::app_state::{AppDeps, AppEvent, AppState, MacSourceFactory, RecorderStatus};
+    use tmee_app::settings::default_settings_path;
+    use tmee_capture::macos::notify::{self, notify};
+    use tmee_capture::macos::{list_capture_targets, list_input_devices};
+    use tmee_core::finalize::{Finalizer, default_encoder, recover_interrupted};
+    use tmee_core::health::{HealthConfig, HealthWarning};
+    use tmee_core::session::SessionDeps;
+    use tmee_model::TrackKind;
+    use tmee_store::Library;
+
+    use crate::hotkey::Hotkey;
+    use crate::menu::{Lists, MenuAction, MenuModel, MenuTarget};
+    use crate::permissions::{self, AUDIO_CAPTURE_URL, MICROPHONE_URL, SCREEN_CAPTURE_URL};
+    use crate::status_item::{Look, StatusItem};
+
+    const TICK: Duration = Duration::from_millis(100);
+
+    pub fn run() {
+        let lib = match Library::open_default() {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("tmee: cannot open the library: {e}");
+                std::process::exit(1);
+            }
+        };
+        let Some(settings_path) = default_settings_path() else {
+            eprintln!("tmee: HOME is not set");
+            std::process::exit(1);
+        };
+
+        gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+            gpui_kit::init(cx);
+            // No Dock icon while only the status item is shown (also LSUIElement in Info.plist).
+            cx.set_activation_policy(ActivationPolicy::Accessory);
+            // Action buttons arrive with the meeting reminder (Task 11).
+            notify::init(|id, action| eprintln!("tmee: notification {id}: action {action}"));
+
+            let mtm = MainThreadMarker::new().expect("gpui runs on the main thread");
+            let state = cx.new(|_| {
+                AppState::new(AppDeps {
+                    library: lib.clone(),
+                    settings_path,
+                    sources: Box::new(MacSourceFactory),
+                    session_deps: Box::new(SessionDeps::default),
+                })
+            });
+            let settings = state.read(cx).settings().clone();
+            let lists = Arc::new(Mutex::new(Lists::default()));
+            let model = Rc::new(RefCell::new(MenuModel {
+                status: RecorderStatus::Idle,
+                quitting: false,
+                warnings: Vec::new(),
+                target_folder: state.read(cx).target_folder(),
+                settings: settings.clone(),
+                screen_granted: permissions::screen_capture_granted(),
+                lib: lib.clone(),
+                lists: lists.clone(),
+            }));
+            let (tx, actions) = unbounded();
+            let target = MenuTarget::new(mtm, model.clone(), tx);
+            let menu = target.root_menu(mtm);
+            let status = StatusItem::new(mtm, &menu);
+            let hotkey = match Hotkey::register(&settings.hotkey) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    eprintln!("tmee: global shortcut unavailable: {e}");
+                    None
+                }
+            };
+
+            let mut ui = Ui {
+                state: state.clone(),
+                status,
+                _target: target,
+                _menu: menu,
+                model,
+                actions,
+                hotkey,
+                lists,
+                refreshing: Arc::new(AtomicBool::new(false)),
+                recovery: Some(start_recovery(lib.clone())),
+                start_after_recovery: false,
+                quitting: false,
+            };
+            ui.refresh_lists();
+
+            if !settings.permissions_explained {
+                permissions::open(settings.video.is_some(), cx);
+                if let Err(e) = state.update(cx, |s, _| s.mark_permissions_explained()) {
+                    eprintln!("tmee: {e}");
+                }
+            }
+
+            // Quit from outside the menu (logout, Apple Event): there is no time to wait for
+            // finalization, but stopping closes the track files cleanly; launch recovery then
+            // finishes the meeting.
+            let quit_state = state.clone();
+            cx.on_app_quit(move |cx| {
+                if quit_state.read(cx).status() != RecorderStatus::Idle
+                    && let Err(e) = quit_state.update(cx, |s, _| s.stop())
+                {
+                    eprintln!("tmee: stop on quit failed: {e}");
+                }
+                async {}
+            })
+            .detach();
+
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(TICK).await;
+                    cx.update(|cx| ui.tick(cx));
+                }
+            })
+            .detach();
+        });
+    }
+
+    /// Recovers interrupted meetings off the main thread; sends how many were recovered.
+    fn start_recovery(lib: Library) -> Receiver<usize> {
+        let (tx, rx) = bounded(1);
+        std::thread::Builder::new()
+            .name("tmee-recovery".into())
+            .spawn(move || {
+                let n = match default_encoder() {
+                    Some(enc) => recover_interrupted(&lib, &Finalizer::new(lib.clone(), enc)).map(|v| v.len()).unwrap_or_else(|e| {
+                        eprintln!("tmee: recovery failed: {e}");
+                        0
+                    }),
+                    None => 0,
+                };
+                let _ = tx.send(n);
+            })
+            .expect("spawn recovery thread");
+        rx
+    }
+
+    struct Ui {
+        state: Entity<AppState>,
+        status: StatusItem,
+        _target: Retained<MenuTarget>,
+        _menu: Retained<NSMenu>,
+        model: Rc<RefCell<MenuModel>>,
+        actions: Receiver<MenuAction>,
+        hotkey: Option<Hotkey>,
+        lists: Arc<Mutex<Lists>>,
+        refreshing: Arc<AtomicBool>,
+        /// `Some` until launch recovery is done; no recording may start before (recovery would
+        /// otherwise pick up the new meeting).
+        recovery: Option<Receiver<usize>>,
+        start_after_recovery: bool,
+        /// Quit was chosen: quit once nothing is recording or finishing.
+        quitting: bool,
+    }
+
+    impl Ui {
+        fn tick(&mut self, cx: &mut App) {
+            if let Some(rx) = &self.recovery {
+                match rx.try_recv() {
+                    Ok(n) => {
+                        self.recovery = None;
+                        if n > 0 {
+                            let s = if n == 1 { "" } else { "s" };
+                            notify("recovered", "Tmee", &format!("Recovered {n} interrupted recording{s}"), None, None);
+                        }
+                        if std::mem::take(&mut self.start_after_recovery) && !self.quitting {
+                            self.start(cx);
+                        }
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => self.recovery = None,
+                }
+            }
+
+            while let Ok(a) = self.actions.try_recv() {
+                self.handle(a, cx);
+            }
+            if self.hotkey.as_ref().is_some_and(|h| h.take_pressed()) && !self.quitting {
+                let idle = self.state.read(cx).status() == RecorderStatus::Idle;
+                self.handle(if idle { MenuAction::Start } else { MenuAction::Stop }, cx);
+            }
+
+            for ev in self.state.update(cx, |s, _| s.poll()) {
+                show_event(&ev);
+            }
+
+            let s = self.state.read(cx);
+            let status = s.status();
+            let finishing = s.is_finishing();
+            if self.quitting && status == RecorderStatus::Idle && !finishing && self.recovery.is_none() {
+                cx.quit();
+                return;
+            }
+            self.status.show(match status {
+                _ if self.quitting => Look::Finishing,
+                RecorderStatus::Idle => Look::Idle,
+                RecorderStatus::Recording { elapsed } => Look::Recording(elapsed),
+                RecorderStatus::Paused { elapsed } => Look::Paused(elapsed),
+            });
+            let mut m = self.model.borrow_mut();
+            m.status = status;
+            m.quitting = self.quitting;
+            m.warnings = s.warnings().iter().map(warning_line).collect();
+            if m.settings != *s.settings() {
+                m.settings = s.settings().clone();
+            }
+            m.target_folder = s.target_folder();
+        }
+
+        fn handle(&mut self, action: MenuAction, cx: &mut App) {
+            let r = match action {
+                MenuAction::Start => {
+                    self.start(cx);
+                    Ok(())
+                }
+                MenuAction::Pause => Ok(self.state.update(cx, |s, _| s.pause())),
+                MenuAction::Resume => Ok(self.state.update(cx, |s, _| s.resume())),
+                MenuAction::Stop => self.stop(cx),
+                MenuAction::SetPreset(p) => self.state.update(cx, |s, _| s.set_preset(p)),
+                MenuAction::SetMic(uid) => self.state.update(cx, |s, _| s.set_mic_device(uid)),
+                MenuAction::SetVideo(t) => {
+                    if t.is_some() && !permissions::screen_capture_granted() {
+                        // Shows the system prompt once; the window explains where to turn it on.
+                        permissions::request_screen_capture();
+                        permissions::open(true, cx);
+                    }
+                    self.state.update(cx, |s, _| s.set_video(t))
+                }
+                MenuAction::SetFolder(f) => self.state.update(cx, |s, _| s.set_folder(f)),
+                MenuAction::ShowPermissions => {
+                    let video = self.state.read(cx).settings().video.is_some();
+                    permissions::open(video, cx);
+                    Ok(())
+                }
+                MenuAction::Quit => {
+                    // Stop and wait for finalization so the meeting does not come back as Recovered.
+                    self.quitting = true;
+                    self.start_after_recovery = false;
+                    self.stop(cx).or_else(|e| match e {
+                        tmee_app::app_state::Error::NotRecording => Ok(()),
+                        e => Err(e),
+                    })
+                }
+                MenuAction::Opened => {
+                    self.refresh_lists();
+                    self.model.borrow_mut().screen_granted = permissions::screen_capture_granted();
+                    Ok(())
+                }
+            };
+            if let Err(e) = r {
+                eprintln!("tmee: {e}");
+            }
+        }
+
+        fn start(&mut self, cx: &mut App) {
+            if self.recovery.is_some() {
+                self.start_after_recovery = true;
+                return;
+            }
+            if self.state.read(cx).settings().video.is_some() && !permissions::screen_capture_granted() {
+                // Audio still records; the session reports the video failure.
+                permissions::open(true, cx);
+            }
+            if let Err(e) = self.state.update(cx, |s, _| s.start_recording()) {
+                eprintln!("tmee: cannot start recording: {e}");
+                notify("start-failed", "Tmee couldn't start recording", &e.to_string(), None, None);
+                if matches!(e, tmee_app::app_state::Error::Session(tmee_core::Error::Capture(tmee_capture::source::CaptureError::PermissionDenied(_)))) {
+                    permissions::open(false, cx);
+                }
+            }
+        }
+
+        fn stop(&mut self, cx: &mut App) -> tmee_app::app_state::Result<()> {
+            self.state.update(cx, |s, _| s.stop()).map(|_| ())
+        }
+
+        /// Refreshes device and capture-target lists on a background thread (listing windows
+        /// waits on ScreenCaptureKit). The menu shows the new lists the next time it opens.
+        fn refresh_lists(&self) {
+            if self.refreshing.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let (lists, refreshing) = (self.lists.clone(), self.refreshing.clone());
+            let spawned = std::thread::Builder::new().name("tmee-lists".into()).spawn(move || {
+                let (devices, targets) = (list_input_devices(), list_capture_targets());
+                *lists.lock().unwrap_or_else(|p| p.into_inner()) = Lists { devices, targets };
+                refreshing.store(false, Ordering::Release);
+            });
+            if spawned.is_err() {
+                self.refreshing.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn track_name(k: TrackKind) -> &'static str {
+        match k {
+            TrackKind::System => "System audio",
+            TrackKind::Mic => "Microphone",
+            TrackKind::Screen => "Screen",
+        }
+    }
+
+    /// One-line warning shown at the top of the menu while recording.
+    fn warning_line(w: &HealthWarning) -> String {
+        match w {
+            HealthWarning::NoFrames(TrackKind::System) => "No system audio. Check Screen & System Audio Recording".into(),
+            HealthWarning::NoFrames(k) => format!("No {} input", track_name(*k).to_lowercase()),
+            HealthWarning::Silent(k) => format!("{} has been silent for a while", track_name(*k)),
+            HealthWarning::DiskLow { .. } => "Disk space is low".into(),
+            HealthWarning::DiskCritical { .. } => "Disk is full. Recording stopped".into(),
+        }
+    }
+
+    fn show_event(ev: &AppEvent) {
+        match ev {
+            AppEvent::Health(w) => {
+                let (id, body, url): (&str, String, Option<&str>) = match w {
+                    HealthWarning::NoFrames(TrackKind::System) => (
+                        "health.no-system",
+                        "Tmee isn't receiving system audio. Allow Tmee under Privacy & Security → Screen & System Audio Recording.".into(),
+                        Some(AUDIO_CAPTURE_URL),
+                    ),
+                    HealthWarning::NoFrames(_) => (
+                        "health.no-mic",
+                        "Tmee isn't receiving microphone audio. Check the input device, or allow Tmee under Privacy & Security → Microphone.".into(),
+                        Some(MICROPHONE_URL),
+                    ),
+                    HealthWarning::Silent(k) => {
+                        let mins = HealthConfig::default().silence_after.as_secs() / 60;
+                        ("health.silent", format!("{} has been silent for {mins} minutes while the other track is active.", track_name(*k)), None)
+                    }
+                    HealthWarning::DiskLow { .. } => (
+                        "health.disk-low",
+                        "Less than 2 GB of disk space left. Tmee stops the recording at 500 MB to keep the files intact.".into(),
+                        None,
+                    ),
+                    HealthWarning::DiskCritical { .. } => {
+                        ("health.disk-critical", "Your disk is almost full, so Tmee stopped the recording and saved it.".into(), None)
+                    }
+                };
+                notify(id, "Tmee", &body, url, None);
+            }
+            AppEvent::VideoFailed(reason) => {
+                let url = (!permissions::screen_capture_granted()).then_some(SCREEN_CAPTURE_URL);
+                notify("video-failed", "Tmee", &format!("Screen recording stopped; audio keeps recording. {reason}"), url, None);
+            }
+            AppEvent::AutoStopped(_) => {}
+            AppEvent::Finalized { ok: false, .. } => {
+                notify(
+                    "finalize-failed",
+                    "Tmee",
+                    "The recording is saved, but Tmee couldn't finish processing it. It will try again at the next launch.",
+                    None,
+                    None,
+                );
+            }
+            AppEvent::Finalized { ok: true, .. } => {}
+        }
+    }
+}
