@@ -382,8 +382,9 @@ impl Inner {
         if self.paused_since.is_none() && !self.done {
             self.paused_since = Some(Instant::now());
             self.paused_flag.store(true, Ordering::Release);
+            let now = host_time_now_ns();
             for (_, w) in &self.writers {
-                w.set_paused(true);
+                w.pause_at(now);
             }
             self.set_video_paused(true);
         }
@@ -396,8 +397,9 @@ impl Inner {
         if let Some(since) = self.paused_since.take() {
             self.paused_flag.store(false, Ordering::Release);
             self.paused_total += since.elapsed();
+            let now = host_time_now_ns();
             for (_, w) in &self.writers {
-                w.set_paused(false);
+                w.resume_at(now);
             }
             self.set_video_paused(false);
         }

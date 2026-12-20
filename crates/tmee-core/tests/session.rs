@@ -687,3 +687,75 @@ fn first_frame_registration_failure_is_retried_at_stop() {
     // The retry keeps the first frame's offset (~300 ms), not the 0 used for silent tracks.
     assert!((250..600).contains(&t[0].start_offset_ms), "offset {}", t[0].start_offset_ms);
 }
+
+/// Real-time 10 ms frames stamped with the current host time, except that it publishes nothing
+/// for `gap` after `gap_after` (a capture restart or Bluetooth profile switch).
+struct GapSource {
+    gap_after: Duration,
+    gap: Duration,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl GapSource {
+    fn new(gap_after: Duration, gap: Duration) -> Self {
+        Self { gap_after, gap, stop: Arc::default(), thread: None }
+    }
+}
+impl AudioSource for GapSource {
+    fn kind(&self) -> TrackKind {
+        TrackKind::Mic
+    }
+    fn format(&self) -> (u32, u16) {
+        (48_000, 1)
+    }
+    fn start(&mut self, bus: tmee_model::bus::FrameBus) -> Result<(), CaptureError> {
+        let (stop, gap_after, gap) = (self.stop.clone(), self.gap_after, self.gap);
+        self.thread = Some(std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let mut gapped = false;
+            let mut ticks = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                if !gapped && t0.elapsed() >= gap_after {
+                    gapped = true;
+                    sleep(gap);
+                    ticks += (gap.as_millis() / 10) as u32;
+                }
+                bus.publish(tmee_model::AudioFrame {
+                    track: TrackKind::Mic,
+                    host_time_ns: host_time_now_ns(),
+                    sample_rate: 48_000,
+                    channels: 1,
+                    samples: vec![0.25f32; 480].into(),
+                });
+                // Absolute deadlines, so the source runs at the real-time rate.
+                ticks += 1;
+                if let Some(wait) = (t0 + Duration::from_millis(10) * ticks).checked_duration_since(std::time::Instant::now()) {
+                    sleep(wait);
+                }
+            }
+        }));
+        Ok(())
+    }
+    fn stop(&mut self) -> Result<(), CaptureError> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn capture_gap_is_filled_with_silence_so_the_track_matches_wall_time() {
+    let (_d, l) = lib();
+    let src = GapSource::new(Duration::from_millis(300), Duration::from_secs(1));
+    let s = start_caf(&l, cfg(&l, None), Sources { audio: vec![Box::new(src)], video: None }).unwrap();
+    sleep(Duration::from_millis(1_800));
+    let elapsed = s.elapsed().as_secs_f64();
+    let id = s.stop().unwrap();
+    let mic = read_caf(&l.meeting_dir(&id).join("mic.caf")).unwrap();
+    let secs = mic.samples.len() as f64 / 48_000.0;
+    assert!((secs - elapsed).abs() <= 0.15, "track {secs} s vs wall time {elapsed} s");
+    let zeros = mic.samples.iter().filter(|&&v| v == 0).count() as f64 / 48_000.0;
+    assert!((zeros - 1.0).abs() <= 0.1, "{zeros} s of silence, expected ~1 s");
+}
