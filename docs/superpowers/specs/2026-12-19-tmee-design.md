@@ -103,7 +103,9 @@ given employer's recording policy is the user's responsibility and out of scope 
   with one-click start. Can be turned off.
 - Pause, resume, stop from the menu bar menu, the main window, or the hotkey.
 - **Health warnings (added):** notify if a track has been silent for a configurable time while the
-  other is active, if a capture device disappears, or if disk space is low.
+  other is active, if system audio is blocked (only digital silence while the mic is active, see
+  §6.2), if a capture device disappears or fails to start (recording continues with the other
+  track), if a track can no longer be saved, or if disk space is low.
 
 ### 5.2 Modes during recording
 
@@ -202,7 +204,10 @@ C ABI) and whether objc2 bindings cover the rest.
 ### 6.2 Capture (isolated from everything else)
 
 - **System audio:** Core Audio process tap (macOS 14.2+) on the default output, excluding Tmee's
-  own audio. Requires the system-audio recording permission.
+  own audio. Requires the system-audio recording permission. Without it the tap does not fail and
+  still delivers frames, but only digital silence (exact zeros); Tmee detects zeros on the system
+  track while the mic picks up speech and points the user to the setting (the private TCC API is
+  not used).
 - **Microphone:** separate track from the selected input device. When the system track is also
   recorded, the mic is captured with macOS voice processing (acoustic echo cancellation) so remote
   voices played on speakers do not leak into the "Me" track; as a safety net, near-duplicate
