@@ -2,9 +2,10 @@
 //! Settings deep links used by the window and by health-warning notifications.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Sizable, Theme};
+use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
+use tmee_app::library_window::sync_theme;
 
 pub const MICROPHONE_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
 pub const AUDIO_CAPTURE_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture";
@@ -164,8 +165,8 @@ pub fn open(show_screen: bool, cx: &mut App) {
     };
     cx.activate(true);
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
-        Theme::sync_system_appearance(Some(window), cx);
-        let appearance = window.observe_window_appearance(|window, cx| Theme::sync_system_appearance(Some(window), cx));
+        sync_theme(window, cx);
+        let appearance = window.observe_window_appearance(|window, cx| sync_theme(window, cx));
         cx.new(|_| PermissionsView { show_screen, _appearance: appearance })
     });
     cx.spawn(async move |_| {

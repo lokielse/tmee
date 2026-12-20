@@ -1,5 +1,5 @@
 //! Tmee menu bar app (mode 1): status item, menu, global hotkey, notifications and the
-//! permissions window around a UI-agnostic `AppState`.
+//! permissions and library windows around a UI-agnostic `AppState`.
 
 #[cfg(target_os = "macos")]
 mod hotkey;
@@ -34,6 +34,7 @@ mod app {
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2_app_kit::NSMenu;
+    use tmee_app::library_window;
     use tmee_app::app_state::{AppDeps, AppEvent, AppState, MacSourceFactory, RecorderStatus, quit_ready};
     use tmee_app::settings::default_settings_path;
     use tmee_capture::macos::notify::{self, notify};
@@ -45,7 +46,7 @@ mod app {
     use tmee_store::Library;
 
     use crate::hotkey::Hotkey;
-    use crate::menu::{Lists, MenuAction, MenuModel, MenuTarget};
+    use crate::menu::{Lists, MenuAction, MenuModel, MenuTarget, shortcut_symbols};
     use crate::permissions::{self, AUDIO_CAPTURE_URL, MICROPHONE_URL, SCREEN_CAPTURE_URL};
     use crate::status_item::{Look, StatusItem};
 
@@ -68,6 +69,7 @@ mod app {
             gpui_kit::init(cx);
             // No Dock icon while only the status item is shown (also LSUIElement in Info.plist).
             cx.set_activation_policy(ActivationPolicy::Accessory);
+            library_window::install(cx);
             // Action buttons arrive with the meeting reminder (Task 11).
             notify::init(|id, action| eprintln!("tmee: notification {id}: action {action}"));
 
@@ -196,6 +198,7 @@ mod app {
                     Ok(n) => {
                         self.recovery = None;
                         if n > 0 {
+                            library_window::reload(cx);
                             let s = if n == 1 { "" } else { "s" };
                             notify("recovered", "Tmee", &format!("Recovered {n} interrupted recording{s}"), None, None);
                         }
@@ -217,6 +220,9 @@ mod app {
             }
 
             for ev in self.state.update(cx, |s, _| s.poll()) {
+                if matches!(ev, AppEvent::Finalized { .. } | AppEvent::AutoStopped(_)) {
+                    library_window::reload(cx);
+                }
                 show_event(&ev);
             }
 
@@ -275,6 +281,12 @@ mod app {
                     self.state.update(cx, |s, _| s.set_video(t))
                 }
                 MenuAction::SetFolder(f) => self.state.update(cx, |s, _| s.set_folder(f)),
+                MenuAction::OpenLibrary => {
+                    let shortcut = shortcut_symbols(&self.state.read(cx).settings().hotkey);
+                    let lib = self.model.borrow().lib.clone();
+                    library_window::open(lib, shortcut, cx);
+                    Ok(())
+                }
                 MenuAction::ShowPermissions => {
                     let video = self.state.read(cx).settings().video.is_some();
                     permissions::open(video, cx);
@@ -318,7 +330,10 @@ mod app {
                 // Audio still records; the session reports the video failure.
                 permissions::open(true, cx);
             }
-            if let Err(e) = self.state.update(cx, |s, _| s.start_recording()) {
+            let started = self.state.update(cx, |s, _| s.start_recording());
+            // The new meeting shows in the library as recording.
+            library_window::reload(cx);
+            if let Err(e) = started {
                 eprintln!("tmee: cannot start recording: {e}");
                 notify("start-failed", "Tmee couldn't start recording", &e.to_string(), None, None);
                 if matches!(e, tmee_app::app_state::Error::Session(tmee_core::Error::Capture(tmee_capture::source::CaptureError::PermissionDenied(_)))) {
@@ -328,7 +343,9 @@ mod app {
         }
 
         fn stop(&mut self, cx: &mut App) -> tmee_app::app_state::Result<()> {
-            self.state.update(cx, |s, _| s.stop()).map(|_| ())
+            let r = self.state.update(cx, |s, _| s.stop()).map(|_| ());
+            library_window::reload(cx);
+            r
         }
 
         /// Refreshes device and capture-target lists on a background thread (listing windows

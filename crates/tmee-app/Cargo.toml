@@ -29,7 +29,7 @@ gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
 global-hotkey = "0.11"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSAttributedString", "NSDictionary", "NSURL", "NSArray", "NSObject", "NSGeometry"] }
-objc2-app-kit = { version = "0.3.2", features = ["NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSButtonCell", "NSCell", "NSControl", "NSView", "NSResponder", "NSMenu", "NSMenuItem", "NSImage", "NSFont", "NSColor", "NSAttributedString", "NSApplication", "NSFontDescriptor", "NSWorkspace", "NSText", "NSEvent", "NSAccessibilityProtocols"] }
+objc2-app-kit = { version = "0.3.2", features = ["NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSButtonCell", "NSCell", "NSControl", "NSView", "NSResponder", "NSMenu", "NSMenuItem", "NSImage", "NSFont", "NSColor", "NSColorSpace", "NSAttributedString", "NSApplication", "NSFontDescriptor", "NSWorkspace", "NSText", "NSEvent", "NSAccessibilityProtocols"] }
 
 [dev-dependencies]
 tempfile = "3"

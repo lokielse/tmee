@@ -32,6 +32,7 @@ pub enum MenuAction {
     /// `None`: the Inbox.
     SetFolder(Option<FolderId>),
     ShowPermissions,
+    OpenLibrary,
     Quit,
     /// Quit without waiting for finalization (offered while waiting).
     QuitNow,
@@ -207,8 +208,7 @@ impl MenuTarget {
         menu.addItem(&self.submenu("Save to", idle, self.folder_items(&m)));
         menu.addItem(&sep());
 
-        // The library window arrives with Task 10.
-        menu.addItem(&self.note("Open library…", None));
+        menu.addItem(&self.item("Open library…", MenuAction::OpenLibrary, true, false));
         menu.addItem(&self.item("Permissions…", MenuAction::ShowPermissions, true, false));
         menu.addItem(&sep());
         let quit = self.item("Quit Tmee", MenuAction::Quit, true, false);
@@ -294,7 +294,7 @@ impl MenuTarget {
 }
 
 /// `Ctrl+Alt+Cmd+R` → `⌃⌥⌘R`.
-fn shortcut_symbols(spec: &str) -> String {
+pub fn shortcut_symbols(spec: &str) -> String {
     spec.split('+')
         .map(|part| match part.trim().to_ascii_lowercase().as_str() {
             "ctrl" | "control" => "⌃".to_owned(),
