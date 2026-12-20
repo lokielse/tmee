@@ -7,7 +7,7 @@ use std::time::Duration;
 use common::{CopyEncoder, FailEncoder, ShortEncoder};
 use tmee_capture::caf::{CafWriter, read_caf, read_caf_info};
 use tmee_capture::writer::TrackWriter;
-use tmee_core::finalize::{Encoder, Finalizer, recover_interrupted};
+use tmee_core::finalize::{Encoder, Finalizer, recover_interrupted, scan_interrupted};
 use tmee_model::{AudioFrame, AudioPreset, MeetingId, MeetingStatus, TrackKind, VideoTargetKind};
 use tmee_store::{Library, NewMeeting, TrackRecord};
 
@@ -124,7 +124,8 @@ fn recover_interrupted_marks_recovered() {
     l.set_status(&done, MeetingStatus::Ready).unwrap();
 
     let recovered = recover_interrupted(&l, &Finalizer::new(l.clone(), Arc::new(CopyEncoder))).unwrap();
-    assert_eq!(recovered, vec![id.clone()]);
+    assert_eq!(recovered.recovered, vec![id.clone()]);
+    assert!(recovered.unfinished.is_empty());
 
     let m = l.meeting(&id).unwrap();
     assert_eq!(m.status, MeetingStatus::Recovered);
@@ -151,9 +152,9 @@ fn recovery_keeps_registered_offsets_and_handles_video() {
     l.set_status(&id, MeetingStatus::Finalizing).unwrap();
 
     let recovered = recover_interrupted(&l, &Finalizer::new(l.clone(), Arc::new(FailEncoder))).unwrap();
-    assert_eq!(recovered, vec![id.clone()]);
+    assert_eq!(recovered.unfinished, vec![id.clone()]);
     let m = l.meeting(&id).unwrap();
-    assert_eq!(m.status, MeetingStatus::Recovered);
+    assert_eq!(m.status, MeetingStatus::Ready, "stopped cleanly: finished, not Recovered");
     assert!((1_490..=1_510).contains(&m.duration_ms.unwrap()));
     assert!(!m.has_video, "an unplayable screen.mp4 clears the video flag");
     assert!(dir.join("screen.mp4").exists(), "recovery never deletes user data");
@@ -283,9 +284,10 @@ fn recover_interrupted_is_idempotent() {
     let id = meeting(&l, None);
     write_caf(&l.meeting_dir(&id).join("mic.caf"), 1.0, 1);
     let f = Finalizer::new(l.clone(), Arc::new(FailEncoder));
-    assert_eq!(recover_interrupted(&l, &f).unwrap(), vec![id.clone()]);
+    assert_eq!(recover_interrupted(&l, &f).unwrap().recovered, vec![id.clone()]);
     let (m1, t1) = (l.meeting(&id).unwrap(), l.tracks(&id).unwrap());
-    assert!(recover_interrupted(&l, &f).unwrap().is_empty());
+    let again = recover_interrupted(&l, &f).unwrap();
+    assert!(again.recovered.is_empty() && again.unfinished.is_empty());
     assert_eq!((l.meeting(&id).unwrap(), l.tracks(&id).unwrap()), (m1, t1));
 }
 
@@ -296,5 +298,48 @@ fn recovery_keeps_duration_of_a_finished_meeting() {
     l.finish_meeting(&id, 2_000, 1_050).unwrap();
     recover_interrupted(&l, &Finalizer::new(l.clone(), Arc::new(FailEncoder))).unwrap();
     let m = l.meeting(&id).unwrap();
-    assert_eq!((m.status, m.duration_ms, m.ended_at), (MeetingStatus::Recovered, Some(1_050), Some(2_000)));
+    assert_eq!((m.status, m.duration_ms, m.ended_at), (MeetingStatus::Ready, Some(1_050), Some(2_000)));
+}
+
+#[test]
+fn scan_marks_recovered_without_encoding_and_finish_encodes() {
+    let (_d, l) = lib();
+    let id = meeting(&l, None);
+    let dir = l.meeting_dir(&id);
+    write_caf(&dir.join("mic.caf"), 1.0, 1);
+    let f = Finalizer::new(l.clone(), Arc::new(CopyEncoder));
+
+    // Phase 1: everything a new recording must not race with; no encoding yet.
+    let r = scan_interrupted(&l, &f).unwrap();
+    assert_eq!(r.recovered, vec![id.clone()]);
+    let m = l.meeting(&id).unwrap();
+    assert_eq!(m.status, MeetingStatus::Recovered);
+    assert!((990..=1_010).contains(&m.duration_ms.unwrap()));
+    assert_eq!(file_of(&l, &id, TrackKind::Mic), "mic.caf");
+    assert!(!dir.join("mic.m4a").exists(), "not encoded in phase 1");
+
+    // A recording started in between is not touched by phase 2.
+    let new = meeting(&l, None);
+    // Phase 2.
+    r.finish(&f);
+    assert_eq!(file_of(&l, &id, TrackKind::Mic), "mic.m4a");
+    assert!(!dir.join("mic.caf").exists());
+    assert_eq!(l.meeting(&id).unwrap().status, MeetingStatus::Recovered);
+    assert_eq!(l.meeting(&new).unwrap().status, MeetingStatus::Recording);
+}
+
+#[test]
+fn finalizing_meeting_is_finished_to_ready_not_recovered() {
+    let (_d, l) = lib();
+    let id = finished_meeting(&l); // stopped cleanly, app quit before encoding
+    let f = Finalizer::new(l.clone(), Arc::new(CopyEncoder));
+    let r = scan_interrupted(&l, &f).unwrap();
+    assert!(r.recovered.is_empty());
+    assert_eq!(r.unfinished, vec![id.clone()]);
+    assert_eq!(l.meeting(&id).unwrap().status, MeetingStatus::Finalizing, "phase 1 leaves it for phase 2");
+    r.finish(&f);
+    let m = l.meeting(&id).unwrap();
+    assert_eq!((m.status, m.duration_ms), (MeetingStatus::Ready, Some(1_000)));
+    assert_eq!(file_of(&l, &id, TrackKind::Mic), "mic.m4a");
+    assert_eq!(file_of(&l, &id, TrackKind::System), "system.m4a");
 }

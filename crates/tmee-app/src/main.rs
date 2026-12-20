@@ -39,7 +39,7 @@ mod app {
     use tmee_app::settings::default_settings_path;
     use tmee_capture::macos::notify::{self, NotifyAction, notify};
     use tmee_capture::macos::{list_capture_targets, list_input_devices, processes_using_mic};
-    use tmee_core::finalize::{Finalizer, default_encoder, recover_interrupted};
+    use tmee_core::finalize::{Finalizer, default_encoder, scan_interrupted};
     use tmee_core::health::{HealthConfig, HealthWarning};
     use tmee_core::reminder::{ReminderPolicy, app_name};
     use tmee_core::session::SessionDeps;
@@ -180,20 +180,29 @@ mod app {
         });
     }
 
-    /// Recovers interrupted meetings off the main thread; sends how many were recovered.
+    /// Recovers interrupted meetings off the main thread. Sends how many were recovered as soon as
+    /// phase 1 (scan and register, which gates recording) is done, then encodes them (phase 2) on
+    /// the same thread without holding up a new recording.
     fn start_recovery(lib: Library) -> Receiver<usize> {
         let (tx, rx) = bounded(1);
         std::thread::Builder::new()
             .name("tmee-recovery".into())
             .spawn(move || {
-                let n = match default_encoder() {
-                    Some(enc) => recover_interrupted(&lib, &Finalizer::new(lib.clone(), enc)).map(|v| v.len()).unwrap_or_else(|e| {
-                        eprintln!("tmee: recovery failed: {e}");
-                        0
-                    }),
-                    None => 0,
+                let Some(enc) = default_encoder() else {
+                    let _ = tx.send(0);
+                    return;
                 };
-                let _ = tx.send(n);
+                let f = Finalizer::new(lib.clone(), enc);
+                match scan_interrupted(&lib, &f) {
+                    Ok(r) => {
+                        let _ = tx.send(r.recovered.len());
+                        r.finish(&f);
+                    }
+                    Err(e) => {
+                        eprintln!("tmee: recovery failed: {e}");
+                        let _ = tx.send(0);
+                    }
+                }
             })
             .expect("spawn recovery thread");
         rx
@@ -209,8 +218,8 @@ mod app {
         hotkey: Option<Hotkey>,
         lists: Arc<Mutex<Lists>>,
         refreshing: Arc<AtomicBool>,
-        /// `Some` until launch recovery is done; no recording may start before (recovery would
-        /// otherwise pick up the new meeting).
+        /// `Some` until phase 1 of launch recovery is done; no recording may start before (it would
+        /// otherwise pick up the new meeting). Encoding (phase 2) does not block recording.
         recovery: Option<Receiver<usize>>,
         start_after_recovery: bool,
         /// When Quit was chosen: quit once nothing is recording or finishing, or at the deadline.

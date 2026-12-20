@@ -11,13 +11,20 @@
 //! (error or wrong duration) keeps the CAF as the track's file (it is playable), deletes the bad
 //! `.m4a` and is logged; it never fails the meeting. An empty CAF is kept as is.
 //!
-//! Recovery rule: at launch, before any recording starts, meetings still `Recording` or
-//! `Finalizing` were interrupted (crash, power loss). For each: CAFs on disk but missing from the
-//! store are registered with offset 0 and the format from their header (tracks registered at their
-//! first frame keep their real offset); a `screen.mp4` is registered if playable, otherwise the
-//! meeting is marked as having no video (the file is kept: recovery never deletes user data). The
-//! duration is the longest audio track (CAF header + file size). The meeting is finished, marked
-//! `Recovered`, then encoded like above; the status stays `Recovered`.
+//! Recovery rule: at launch meetings still `Recording` (crash, power loss) or `Finalizing` (stopped
+//! cleanly, but the app quit or crashed before encoding finished) were interrupted. Recovery runs in
+//! two phases so recording never waits for encoding:
+//! - Phase 1 (`scan_interrupted`, must finish before any recording starts, since a new meeting is
+//!   `Recording` too): for each meeting, CAFs on disk but missing from the store are registered with
+//!   offset 0 and the format from their header (tracks registered at their first frame keep their
+//!   real offset); a `screen.mp4` is registered if playable and not registered yet, otherwise the
+//!   meeting is marked as having no video (the file is kept: recovery never deletes user data). The
+//!   duration is the one measured at stop, else the longest audio track (CAF header + file size).
+//!   The meeting is finished; one that was `Recording` is marked `Recovered`, one that was
+//!   `Finalizing` keeps that status.
+//! - Phase 2 (`Recovery::finish`, may run while recording): the meetings found in phase 1, and only
+//!   those, are encoded like above. A `Recovered` one keeps its status; a `Finalizing` one is
+//!   finalized to `Ready`, as if the app had never quit.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -207,21 +214,60 @@ fn remove_if_exists(p: &Path) {
     }
 }
 
-/// Recovers meetings interrupted by a crash (see the module docs). Call once at launch, before any
-/// recording starts. Returns the recovered meetings; one that fails is logged and skipped.
-pub fn recover_interrupted(lib: &Library, f: &Finalizer) -> Result<Vec<MeetingId>> {
-    let mut meetings = lib.meetings_with_status(MeetingStatus::Recording)?;
-    meetings.extend(lib.meetings_with_status(MeetingStatus::Finalizing)?);
-    let mut out = Vec::new();
-    for m in meetings {
+/// Meetings found by phase 1 of the recovery (see the module docs).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recovery {
+    /// Interrupted while recording; now `Recovered`.
+    pub recovered: Vec<MeetingId>,
+    /// Stopped cleanly but not finalized; still `Finalizing` until `finish` makes them `Ready`.
+    pub unfinished: Vec<MeetingId>,
+}
+
+impl Recovery {
+    /// Phase 2: encodes the meetings found in phase 1. Slow; run it on a background thread. It may
+    /// run while a new recording is going on. Failures are logged.
+    pub fn finish(&self, f: &Finalizer) {
+        for id in &self.recovered {
+            // Recovered and playable already; an encoding problem only leaves CAFs behind.
+            if let Err(e) = f.encode_tracks(id, &[]) {
+                eprintln!("tmee: recovered meeting {id} was not encoded: {e}");
+            }
+        }
+        for id in &self.unfinished {
+            if let Err(e) = f.finalize(id) {
+                eprintln!("tmee: cannot finish meeting {id}: {e}");
+            }
+        }
+    }
+}
+
+/// Phase 1 of the recovery (see the module docs): fast, no encoding. Call once at launch and let it
+/// finish before any recording starts. A meeting that fails is logged and skipped.
+pub fn scan_interrupted(lib: &Library, f: &Finalizer) -> Result<Recovery> {
+    let mut out = Recovery::default();
+    for m in lib.meetings_with_status(MeetingStatus::Recording)? {
         match recover_one(lib, f, &m) {
-            Ok(()) => out.push(m.id),
+            Ok(()) => out.recovered.push(m.id),
+            Err(e) => eprintln!("tmee: cannot recover meeting {}: {e}", m.id),
+        }
+    }
+    for m in lib.meetings_with_status(MeetingStatus::Finalizing)? {
+        match recover_one(lib, f, &m) {
+            Ok(()) => out.unfinished.push(m.id),
             Err(e) => eprintln!("tmee: cannot recover meeting {}: {e}", m.id),
         }
     }
     Ok(out)
 }
 
+/// Both recovery phases in one call (tests, tools). The app runs them separately.
+pub fn recover_interrupted(lib: &Library, f: &Finalizer) -> Result<Recovery> {
+    let r = scan_interrupted(lib, f)?;
+    r.finish(f);
+    Ok(r)
+}
+
+/// Phase 1 for one meeting: registers what is on disk and finishes it.
 fn recover_one(lib: &Library, f: &Finalizer, m: &tmee_store::Meeting) -> Result<()> {
     let dir = lib.meeting_dir(&m.id);
     let tracks = lib.tracks(&m.id)?;
@@ -265,10 +311,8 @@ fn recover_one(lib: &Library, f: &Finalizer, m: &tmee_store::Meeting) -> Result<
     let duration_ms = m.duration_ms.unwrap_or(duration_ms);
     let ended_at = m.ended_at.unwrap_or(m.started_at + duration_ms as i64);
     lib.finish_meeting(&m.id, ended_at, duration_ms)?;
-    lib.set_status(&m.id, MeetingStatus::Recovered)?;
-    // Recovered and playable from here on; an encoding problem only leaves CAFs behind.
-    if let Err(e) = f.encode_tracks(&m.id, &[]) {
-        eprintln!("tmee: recovered meeting {} was not encoded: {e}", m.id);
+    if m.status == MeetingStatus::Recording {
+        lib.set_status(&m.id, MeetingStatus::Recovered)?;
     }
     Ok(())
 }
