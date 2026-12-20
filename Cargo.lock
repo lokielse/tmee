@@ -6815,6 +6815,7 @@ dependencies = [
  "crossbeam-channel",
  "libc",
  "serde",
+ "serde_json",
  "uuid",
 ]
 
