@@ -1,6 +1,25 @@
 //! `extern "C"` declarations mirroring `macos/TmeeKit/Sources/TmeeKit/include/tmeekit.h`.
 //! Keep both files in sync.
 
+use std::ffi::{c_char, c_void};
+
+pub const TMEE_OK: i32 = 0;
+pub const TMEE_ERR_PERMISSION: i32 = 1;
+pub const TMEE_ERR_DEVICE_UNAVAILABLE: i32 = 2;
+pub const TMEE_ERR_OTHER: i32 = 3;
+
+pub type TmeeAudioCb =
+    unsafe extern "C" fn(ctx: *mut c_void, host_time_ns: u64, interleaved: *const f32, frames: u32, channels: u32, sample_rate: u32);
+
+pub type TmeeHandle = *mut c_void;
+
 unsafe extern "C" {
     pub fn tmee_kit_abi_version() -> u32;
+
+    pub fn tmee_system_audio_start(cb: TmeeAudioCb, ctx: *mut c_void, err: *mut i32) -> TmeeHandle;
+    pub fn tmee_mic_start(device_uid: *const c_char, voice_processing: bool, cb: TmeeAudioCb, ctx: *mut c_void, err: *mut i32) -> TmeeHandle;
+    pub fn tmee_capture_stop(h: TmeeHandle);
+
+    pub fn tmee_list_input_devices() -> *mut c_char;
+    pub fn tmee_string_free(s: *mut c_char);
 }

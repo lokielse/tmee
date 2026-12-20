@@ -3,9 +3,48 @@
 #ifndef TMEEKIT_H
 #define TMEEKIT_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 // Returns the ABI version of the linked TmeeKit (currently 1).
 uint32_t tmee_kit_abi_version(void);
+
+// ---- Audio capture ----
+
+// Error codes written to `*err` by the start functions.
+#define TMEE_OK 0
+#define TMEE_ERR_PERMISSION 1
+#define TMEE_ERR_DEVICE_UNAVAILABLE 2
+#define TMEE_ERR_OTHER 3
+
+// Receives converted audio: float32 interleaved, `frames` frames of `channels` samples.
+// `sample_rate`/`channels` always equal the capture's fixed format (system: 48000 Hz stereo,
+// mic: 48000 Hz mono). `host_time_ns` is on the CLOCK_UPTIME_RAW nanosecond timeline.
+// Invoked from a non-realtime thread, never concurrently for one capture, and never after
+// `tmee_capture_stop` for that capture has returned. `interleaved` is only valid during the call.
+typedef void (*tmee_audio_cb)(void *ctx, uint64_t host_time_ns, const float *interleaved,
+                              uint32_t frames, uint32_t channels, uint32_t sample_rate);
+
+// Opaque capture handle; NULL on failure.
+typedef void *tmee_handle;
+
+// System audio via a global process tap (excluding this process) on a tap-only aggregate device.
+tmee_handle tmee_system_audio_start(tmee_audio_cb cb, void *ctx, int32_t *err);
+
+// Microphone via AVAudioEngine. `device_uid` NULL = system default input.
+// `voice_processing` enables echo cancellation (other-audio ducking at minimum).
+tmee_handle tmee_mic_start(const char *device_uid, bool voice_processing,
+                           tmee_audio_cb cb, void *ctx, int32_t *err);
+
+// Stops audio, then releases the handle and all OS resources (aggregate device, tap, engine).
+// Idempotent: stopping an already stopped (or NULL) handle is a no-op.
+void tmee_capture_stop(tmee_handle h);
+
+// ---- Devices ----
+
+// JSON array of {"uid","name","is_bluetooth","is_default"} for every input device.
+// Free with tmee_string_free.
+char *tmee_list_input_devices(void);
+void tmee_string_free(char *s);
 
 #endif
