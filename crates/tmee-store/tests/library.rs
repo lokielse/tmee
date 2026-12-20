@@ -1,0 +1,146 @@
+use tempfile::TempDir;
+use tmee_model::{AudioPreset, FolderId, MeetingStatus, TrackKind, VideoTargetKind};
+use tmee_store::{Library, Meeting, NewMeeting, TrackRecord};
+
+fn lib() -> (TempDir, Library) {
+    let d = tempfile::tempdir().unwrap();
+    let l = Library::open(&d.path().join("tmee.sqlite"), &d.path().join("Library")).unwrap();
+    (d, l)
+}
+
+fn new_meeting(l: &Library, folder: FolderId, title: &str, at: i64) -> Meeting {
+    l.create_meeting(NewMeeting {
+        folder,
+        title: title.into(),
+        started_at: at,
+        audio_preset: AudioPreset::SystemAndMic,
+        video: None,
+    })
+    .unwrap()
+}
+
+#[test]
+fn inbox_exists_and_is_first() {
+    let (_d, l) = lib();
+    l.create_folder("Alpha").unwrap();
+    let f = l.list_folders().unwrap();
+    assert_eq!(f[0].name, "Inbox");
+    assert_eq!(f[0].id, l.inbox());
+    assert_eq!(f[1].name, "Alpha");
+}
+
+#[test]
+fn delete_folder_moves_meetings_to_inbox() {
+    let (_d, l) = lib();
+    let f = l.create_folder("Work").unwrap();
+    let m = new_meeting(&l, f.clone(), "m", 1);
+    l.delete_folder(&f).unwrap();
+    assert_eq!(l.list_folders().unwrap().len(), 1);
+    let got = l.list_meetings(Some(&l.inbox())).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].id, m.id);
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(l.meeting_dir(&m.id).join("meeting.json")).unwrap()).unwrap();
+    assert_eq!(json["meeting"]["folder"], l.inbox().to_string());
+}
+
+#[test]
+fn inbox_cannot_be_deleted_or_renamed() {
+    let (_d, l) = lib();
+    assert!(l.delete_folder(&l.inbox()).is_err());
+    assert!(l.rename_folder(&l.inbox(), "X").is_err());
+    assert_eq!(l.list_folders().unwrap()[0].name, "Inbox");
+}
+
+#[test]
+fn create_meeting_creates_dir_and_json() {
+    let (_d, l) = lib();
+    let m = l
+        .create_meeting(NewMeeting {
+            folder: l.inbox(),
+            title: "Standup".into(),
+            started_at: 1000,
+            audio_preset: AudioPreset::MicOnly,
+            video: Some(VideoTargetKind::Window),
+        })
+        .unwrap();
+    assert_eq!(m.status, MeetingStatus::Recording);
+    assert!(m.has_video);
+    let dir = l.meeting_dir(&m.id);
+    assert!(dir.is_dir());
+    assert!(dir.ends_with(format!("meetings/{}", m.id)));
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("meeting.json")).unwrap()).unwrap();
+    assert_eq!(json["meeting"]["status"], "Recording");
+    assert_eq!(json["meeting"]["title"], "Standup");
+    assert!(json["tracks"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn tracks_and_mutations_rewrite_json() {
+    let (_d, l) = lib();
+    let m = new_meeting(&l, l.inbox(), "a", 1);
+    l.add_track(
+        &m.id,
+        TrackRecord { kind: TrackKind::System, file_name: "system.caf".into(), start_offset_ms: 5, sample_rate: 48000, channels: 2 },
+    )
+    .unwrap();
+    l.rename_meeting(&m.id, "b").unwrap();
+    l.finish_meeting(&m.id, 5000, 4000).unwrap();
+    l.set_status(&m.id, MeetingStatus::Ready).unwrap();
+    let t = l.tracks(&m.id).unwrap();
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].kind, TrackKind::System);
+    let got = &l.meetings_with_status(MeetingStatus::Ready).unwrap()[0];
+    assert_eq!((got.title.as_str(), got.ended_at, got.duration_ms), ("b", Some(5000), Some(4000)));
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(l.meeting_dir(&m.id).join("meeting.json")).unwrap()).unwrap();
+    assert_eq!(json["meeting"]["title"], "b");
+    assert_eq!(json["tracks"][0]["file_name"], "system.caf");
+}
+
+#[test]
+fn delete_meeting_removes_dir_and_rows() {
+    let (_d, l) = lib();
+    let m = new_meeting(&l, l.inbox(), "a", 1);
+    l.add_track(
+        &m.id,
+        TrackRecord { kind: TrackKind::Mic, file_name: "mic.caf".into(), start_offset_ms: 0, sample_rate: 48000, channels: 1 },
+    )
+    .unwrap();
+    l.delete_meeting(&m.id).unwrap();
+    assert!(!l.meeting_dir(&m.id).exists());
+    assert!(l.list_meetings(None).unwrap().is_empty());
+    assert!(l.tracks(&m.id).unwrap().is_empty());
+}
+
+#[test]
+fn reopen_preserves_data() {
+    let d = tempfile::tempdir().unwrap();
+    let (db, root) = (d.path().join("t.sqlite"), d.path().join("Library"));
+    let (inbox, f, m) = {
+        let l = Library::open(&db, &root).unwrap();
+        let f = l.create_folder("Keep").unwrap();
+        let m = new_meeting(&l, f.clone(), "x", 7);
+        (l.inbox(), f, m)
+    };
+    let l = Library::open(&db, &root).unwrap();
+    assert_eq!(l.inbox(), inbox);
+    assert_eq!(l.list_folders().unwrap().len(), 2);
+    assert_eq!(l.list_meetings(Some(&f)).unwrap(), vec![m]);
+}
+
+#[test]
+fn list_meetings_newest_first() {
+    let (_d, l) = lib();
+    let a = new_meeting(&l, l.inbox(), "old", 100);
+    let b = new_meeting(&l, l.inbox(), "new", 200);
+    let ids: Vec<_> = l.list_meetings(None).unwrap().into_iter().map(|m| m.id).collect();
+    assert_eq!(ids, vec![b.id, a.id]);
+}
+
+#[test]
+fn library_is_clone_send_sync() {
+    fn check<T: Clone + Send + Sync>() {}
+    check::<Library>();
+}

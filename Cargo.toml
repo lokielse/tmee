@@ -5,4 +5,4 @@ members = ["crates/tmee-model", "crates/tmee-store", "crates/tmee-capture", "cra
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+publish = false
