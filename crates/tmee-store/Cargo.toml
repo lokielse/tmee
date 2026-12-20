@@ -1,0 +1,7 @@
+[package]
+name = "tmee-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
