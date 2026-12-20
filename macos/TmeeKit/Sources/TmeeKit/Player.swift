@@ -1,0 +1,232 @@
+// Meeting playback: the recorded tracks mixed by an AVMutableComposition and played by AVPlayer.
+// AVPlayer readies its item, advances playback and completes seeks through the main queue, so the
+// main thread must be running its run loop. Opening loads the files and waits for the item: it
+// blocks and must never run on the main thread. The controls never wait and may run on any thread,
+// main included.
+
+import AVFoundation
+import Foundation
+
+/// Longest `tmee_player_open` waits for the files to load and the item to become ready.
+private let openTimeout: DispatchTimeInterval = .seconds(10)
+
+/// One open player. AVPlayer itself is safe to drive from any thread; `lock` guards the rest.
+private final class Player: @unchecked Sendable {
+    let player: AVPlayer
+    let durationMs: Int64
+    private let lock = NSLock()
+    /// Rate `play` uses; applied at once while playing.
+    private var rate: Float = 1
+    /// Target of the latest seek until it completes: AVPlayer's currentTime lags behind a seek, and
+    /// the UI must not see the old position in between.
+    private var pendingSeekMs: Int64?
+    /// Bumped per seek, so only the latest seek's completion clears `pendingSeekMs`.
+    private var seekSeq: UInt64 = 0
+
+    init(player: AVPlayer, durationMs: Int64) {
+        self.player = player
+        self.durationMs = durationMs
+    }
+
+    var positionMs: Int64 {
+        lock.lock()
+        let pending = pendingSeekMs
+        lock.unlock()
+        if let pending { return pending }
+        let t = player.currentTime()
+        guard t.isNumeric else { return 0 }
+        return min(max(Int64((t.seconds * 1000).rounded()), 0), durationMs)
+    }
+
+    var isPlaying: Bool { player.rate != 0 }
+
+    func play() {
+        // At the end (or past it), start over instead of doing nothing.
+        if positionMs >= durationMs { seek(0) }
+        lock.lock()
+        let r = rate
+        lock.unlock()
+        player.rate = r
+    }
+
+    func pause() { player.pause() }
+
+    func seek(_ ms: Int64) {
+        let target = min(max(ms, 0), durationMs)
+        lock.lock()
+        seekSeq += 1
+        let seq = seekSeq
+        pendingSeekMs = target
+        lock.unlock()
+        player.seek(to: CMTime(value: target, timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            if self.seekSeq == seq { self.pendingSeekMs = nil }
+            self.lock.unlock()
+        }
+    }
+
+    func setRate(_ r: Float) {
+        guard r.isFinite, r > 0 else { return }
+        lock.lock()
+        rate = r
+        lock.unlock()
+        if player.rate != 0 { player.rate = r }
+    }
+
+    func close() {
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+    }
+}
+
+/// Players by handle; like SpeechRegistry, ids are never reused.
+private enum PlayerRegistry {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var next: UInt = 1
+    nonisolated(unsafe) private static var live: [UInt: Player] = [:]
+
+    static func insert(_ p: Player) -> UnsafeMutableRawPointer? {
+        lock.lock()
+        defer { lock.unlock() }
+        let id = next
+        next += 1
+        live[id] = p
+        return UnsafeMutableRawPointer(bitPattern: id)
+    }
+
+    static func get(_ h: UnsafeMutableRawPointer?) -> Player? {
+        guard let h else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return live[UInt(bitPattern: h)]
+    }
+
+    static func remove(_ h: UnsafeMutableRawPointer?) -> Player? {
+        guard let h else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return live.removeValue(forKey: UInt(bitPattern: h))
+    }
+}
+
+/// A composition with each file's first audio track inserted at its offset (negative → 0).
+private func compose(_ files: [(URL, Int64)]) async throws -> AVMutableComposition {
+    let composition = AVMutableComposition()
+    for (url, offsetMs) in files {
+        let asset = AVURLAsset(url: url)
+        guard let source = try await asset.loadTracks(withMediaType: .audio).first else {
+            throw CaptureFailure(code: tmeeErrOther, message: "no audio track in \(url.path)")
+        }
+        let range = try await source.load(.timeRange)
+        guard let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw CaptureFailure(code: tmeeErrOther, message: "cannot add a composition track")
+        }
+        try track.insertTimeRange(range, of: source, at: CMTime(value: max(offsetMs, 0), timescale: 1000))
+    }
+    return composition
+}
+
+/// Waits (blocking) until `item` is ready to play; false if it failed or `deadline` passed.
+private func waitUntilReady(_ item: AVPlayerItem, deadline: DispatchTime) -> Bool {
+    let settled = DispatchSemaphore(value: 0)
+    let observation = item.observe(\.status, options: [.initial, .new]) { item, _ in
+        if item.status != .unknown { settled.signal() }
+    }
+    defer { observation.invalidate() }
+    guard settled.wait(timeout: deadline) == .success else { return false }
+    return item.status == .readyToPlay
+}
+
+@_cdecl("tmee_player_open")
+public func tmeePlayerOpen(_ paths: UnsafePointer<UnsafePointer<CChar>?>?, _ offsets: UnsafePointer<Int64>?,
+                           _ n: UInt32, _ err: UnsafeMutablePointer<Int32>?) -> UnsafeMutableRawPointer? {
+    guard let paths, let offsets, n > 0 else {
+        err?.pointee = tmeeErrOther
+        return nil
+    }
+    var files: [(URL, Int64)] = []
+    for i in 0..<Int(n) {
+        guard let p = paths[i] else {
+            err?.pointee = tmeeErrOther
+            return nil
+        }
+        let url = URL(fileURLWithPath: String(cString: p))
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            NSLog("TmeeKit player: missing %@", url.path)
+            err?.pointee = tmeeErrOther
+            return nil
+        }
+        files.append((url, offsets[i]))
+    }
+    let deadline = DispatchTime.now() + openTimeout
+    let composed = blocking(timeout: deadline) { () async -> Result<AVMutableComposition, Error> in
+        do { return .success(try await compose(files)) } catch { return .failure(error) }
+    }
+    let composition: AVMutableComposition
+    switch composed {
+    case .success(let c)?: composition = c
+    case .failure(let e)?:
+        NSLog("TmeeKit player: %@", "\(e)")
+        err?.pointee = tmeeErrOther
+        return nil
+    case nil:
+        NSLog("TmeeKit player: loading timed out")
+        err?.pointee = tmeeErrOther
+        return nil
+    }
+    let item = AVPlayerItem(asset: composition)
+    item.audioTimePitchAlgorithm = .timeDomain // suited to speech at other rates
+    let player = AVPlayer(playerItem: item)
+    player.automaticallyWaitsToMinimizeStalling = false // local files: start at once
+    player.actionAtItemEnd = .pause
+    guard waitUntilReady(item, deadline: deadline) else {
+        NSLog("TmeeKit player: item not ready: %@", "\(item.error.map { "\($0)" } ?? "timed out")")
+        err?.pointee = tmeeErrOther
+        return nil
+    }
+    let d = composition.duration
+    let durationMs = d.isNumeric ? Int64((d.seconds * 1000).rounded()) : 0
+    err?.pointee = tmeeOK
+    return PlayerRegistry.insert(Player(player: player, durationMs: durationMs))
+}
+
+@_cdecl("tmee_player_play")
+public func tmeePlayerPlay(_ h: UnsafeMutableRawPointer?) {
+    PlayerRegistry.get(h)?.play()
+}
+
+@_cdecl("tmee_player_pause")
+public func tmeePlayerPause(_ h: UnsafeMutableRawPointer?) {
+    PlayerRegistry.get(h)?.pause()
+}
+
+@_cdecl("tmee_player_seek")
+public func tmeePlayerSeek(_ h: UnsafeMutableRawPointer?, _ ms: Int64) {
+    PlayerRegistry.get(h)?.seek(ms)
+}
+
+@_cdecl("tmee_player_position_ms")
+public func tmeePlayerPositionMs(_ h: UnsafeMutableRawPointer?) -> Int64 {
+    PlayerRegistry.get(h)?.positionMs ?? 0
+}
+
+@_cdecl("tmee_player_duration_ms")
+public func tmeePlayerDurationMs(_ h: UnsafeMutableRawPointer?) -> Int64 {
+    PlayerRegistry.get(h)?.durationMs ?? 0
+}
+
+@_cdecl("tmee_player_is_playing")
+public func tmeePlayerIsPlaying(_ h: UnsafeMutableRawPointer?) -> Bool {
+    PlayerRegistry.get(h)?.isPlaying ?? false
+}
+
+@_cdecl("tmee_player_set_rate")
+public func tmeePlayerSetRate(_ h: UnsafeMutableRawPointer?, _ rate: Float) {
+    PlayerRegistry.get(h)?.setRate(rate)
+}
+
+@_cdecl("tmee_player_close")
+public func tmeePlayerClose(_ h: UnsafeMutableRawPointer?) {
+    PlayerRegistry.remove(h)?.close()
+}

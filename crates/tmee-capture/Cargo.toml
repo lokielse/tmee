@@ -24,3 +24,9 @@ hound = "3"
 [[test]]
 name = "macos_translate"
 harness = false
+
+# AVPlayer readies items, plays and completes seeks through the main queue; like macos_translate,
+# this test runs its own harness that services it.
+[[test]]
+name = "macos_player"
+harness = false

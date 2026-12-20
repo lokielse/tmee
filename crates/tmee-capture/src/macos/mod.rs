@@ -5,6 +5,7 @@ pub mod ffi;
 pub mod mic;
 pub mod mic_usage;
 pub mod notify;
+pub mod player;
 pub mod speech;
 pub mod system_audio;
 pub mod translate;

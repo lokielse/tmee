@@ -201,4 +201,40 @@ char *tmee_translate(tmee_handle h, const char *text, int32_t *err);
 // Releases a translator. No-op for NULL or an unknown handle.
 void tmee_translator_free(tmee_handle h);
 
+// ---- Playback (AVPlayer over an AVMutableComposition) ----
+// AVPlayer readies the item, advances playback and completes seeks through the main queue, so the
+// main thread must be running its run loop (an app's always is). tmee_player_open blocks until the
+// item is ready: never call it on the main thread (or inside Swift concurrency). The other
+// functions never wait and may be called from any thread, main included; they are no-ops (or
+// return 0/false) for an unknown or closed handle.
+
+// Opens `n` audio files (.caf, .m4a, ...) mixed into one timeline: file i's first audio track
+// starts at max(offsets_ms[i], 0). Paused at 0, rate 1. NULL on failure (a missing or unreadable
+// file, no audio track, n == 0, or not ready within 10 s) with `*err` set to TMEE_ERR_OTHER.
+tmee_handle tmee_player_open(const char *const *paths, const int64_t *offsets_ms, uint32_t n, int32_t *err);
+
+// Plays at the current rate; from 0 when at the end.
+void tmee_player_play(tmee_handle h);
+void tmee_player_pause(tmee_handle h);
+
+// Seeks exactly (zero tolerance) to `ms`, clamped to [0, duration]. tmee_player_position_ms
+// reports the target at once, even before the seek completes.
+void tmee_player_seek(tmee_handle h, int64_t ms);
+
+// Current position in ms, in [0, duration].
+int64_t tmee_player_position_ms(tmee_handle h);
+
+// Length of the mixed timeline in ms (the latest track end).
+int64_t tmee_player_duration_ms(tmee_handle h);
+
+// True while playing; false when paused or stopped at the end.
+bool tmee_player_is_playing(tmee_handle h);
+
+// Playback rate (1 = normal; non-positive or non-finite values are ignored). Takes effect now if
+// playing, else on the next play. Pitch is preserved.
+void tmee_player_set_rate(tmee_handle h, float rate);
+
+// Stops playback and releases the handle. No-op for NULL or an unknown handle.
+void tmee_player_close(tmee_handle h);
+
 #endif

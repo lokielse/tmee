@@ -68,4 +68,14 @@ unsafe extern "C" {
     pub fn tmee_translator_new(source: *const c_char, target: *const c_char, err: *mut i32) -> TmeeHandle;
     pub fn tmee_translate(h: TmeeHandle, text: *const c_char, err: *mut i32) -> *mut c_char;
     pub fn tmee_translator_free(h: TmeeHandle);
+
+    pub fn tmee_player_open(paths: *const *const c_char, offsets_ms: *const i64, n: u32, err: *mut i32) -> TmeeHandle;
+    pub fn tmee_player_play(h: TmeeHandle);
+    pub fn tmee_player_pause(h: TmeeHandle);
+    pub fn tmee_player_seek(h: TmeeHandle, ms: i64);
+    pub fn tmee_player_position_ms(h: TmeeHandle) -> i64;
+    pub fn tmee_player_duration_ms(h: TmeeHandle) -> i64;
+    pub fn tmee_player_is_playing(h: TmeeHandle) -> bool;
+    pub fn tmee_player_set_rate(h: TmeeHandle, rate: f32);
+    pub fn tmee_player_close(h: TmeeHandle);
 }
