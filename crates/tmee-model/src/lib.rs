@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +76,16 @@ str_enum!(MeetingStatus {
 });
 str_enum!(AudioPreset { SystemAndMic => "system_and_mic", MicOnly => "mic_only" });
 str_enum!(VideoTargetKind { Display => "display", Window => "window" });
+
+/// One block of captured audio: interleaved f32 samples with a host-clock timestamp.
+#[derive(Debug, Clone)]
+pub struct AudioFrame {
+    pub track: TrackKind,
+    pub host_time_ns: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples: Arc<[f32]>,
+}
 
 #[cfg(test)]
 mod tests {
