@@ -76,18 +76,30 @@ pub fn duration_label(duration_ms: Option<u64>) -> String {
 
 /// Unix milliseconds as local time: "Dec 18, 10:02".
 pub fn started_at_label(unix_ms: i64) -> String {
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let secs = unix_ms.div_euclid(1000) as libc::time_t;
     // SAFETY: `localtime_r` writes only into `tm`, which outlives the call.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
-        return String::new();
-    }
-    let month = MONTHS.get(tm.tm_mon as usize).copied().unwrap_or("?");
-    format!("{month} {}, {:02}:{:02}", tm.tm_mday, tm.tm_hour, tm.tm_min)
+    let offset = if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() { 0 } else { tm.tm_gmtoff };
+    started_at_label_at_offset(unix_ms, offset)
+}
+
+/// Unix milliseconds at a fixed offset from UTC (seconds east): "Dec 18, 10:02".
+pub fn started_at_label_at_offset(unix_ms: i64, utc_offset_secs: i64) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let secs = unix_ms.div_euclid(1000) + utc_offset_secs;
+    let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's `civil_from_days`).
+    let z = days + 719_468;
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{} {day}, {:02}:{:02}", MONTHS[(month - 1) as usize], sod / 3600, sod % 3600 / 60)
 }
 
 #[cfg(target_os = "macos")]
 mod view;
 #[cfg(target_os = "macos")]
-pub use view::{install, open, reload, sync_theme};
+pub use view::{CloseWindow, install, open, reload, sync_theme};

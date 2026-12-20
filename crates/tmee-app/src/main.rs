@@ -52,6 +52,11 @@ mod app {
 
     const TICK: Duration = Duration::from_millis(100);
 
+    actions!(tmee, [
+        /// Tmee → Quit Tmee (Cmd-Q): the same finalize-waiting quit as the status item's Quit.
+        QuitTmee
+    ]);
+
     pub fn run() {
         let lib = match Library::open_default() {
             Ok(l) => l,
@@ -95,6 +100,16 @@ mod app {
                 lists: lists.clone(),
             }));
             let (tx, actions) = unbounded();
+            // The app menu shows while a window is open (activation policy Regular).
+            let quit_tx = tx.clone();
+            cx.on_action(move |_: &QuitTmee, _| {
+                let _ = quit_tx.send(MenuAction::Quit);
+            });
+            cx.bind_keys([KeyBinding::new("cmd-q", QuitTmee, None)]);
+            cx.set_menus([
+                Menu { name: "Tmee".into(), items: vec![MenuItem::action("Quit Tmee", QuitTmee)], disabled: false },
+                Menu { name: "File".into(), items: vec![MenuItem::action("Close Window", library_window::CloseWindow)], disabled: false },
+            ]);
             let target = MenuTarget::new(mtm, model.clone(), tx);
             let menu = target.root_menu(mtm);
             let status = StatusItem::new(mtm, &menu);

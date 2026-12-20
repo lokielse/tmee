@@ -17,13 +17,15 @@ use gpui_kit::*;
 use objc2_app_kit::{NSColor, NSColorSpace, NSWorkspace};
 use objc2_foundation::{NSArray, NSString, NSURL};
 use tmee_model::{FolderId, MeetingId, MeetingStatus};
+use tmee_capture::macos::notify::notify;
 use tmee_store::Library;
 
 use super::{FolderSection, LibraryModel, MeetingRow};
 
-actions!(tmee_library, [CloseWindow]);
-
-const KEY_CONTEXT: &str = "TmeeLibrary";
+actions!(tmee_library, [
+    /// Closes the key window (File → Close Window, Cmd-W).
+    CloseWindow
+]);
 
 enum Slot {
     Closed,
@@ -36,10 +38,15 @@ thread_local! {
     static WINDOW: RefCell<Slot> = const { RefCell::new(Slot::Closed) };
 }
 
-/// Call once at launch: Cmd-W closes the library window, and closing the last window hides the
+/// Call once at launch: Cmd-W closes the key window, and closing the last window hides the
 /// Dock icon again (the permissions window counts too).
 pub fn install(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("cmd-w", CloseWindow, Some(KEY_CONTEXT))]);
+    cx.bind_keys([KeyBinding::new("cmd-w", CloseWindow, None)]);
+    cx.on_action(|_: &CloseWindow, cx| {
+        if let Some(w) = cx.active_window() {
+            let _ = w.update(cx, |_, window, _| window.remove_window());
+        }
+    });
     cx.on_window_closed(|cx, id| {
         let opening = WINDOW.with(|w| {
             let mut w = w.borrow_mut();
@@ -69,13 +76,16 @@ pub fn open(lib: Library, shortcut: String, cx: &mut App) {
                 None
             }
             Slot::Opening => Some(None),
-            Slot::Open(h, _) => Some(Some(*h)),
+            Slot::Open(h, v) => Some(Some((*h, v.clone()))),
         }
     });
     match previous {
-        Some(Some(handle)) => {
+        Some(Some((handle, view))) => {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
-            reload(cx);
+            let _ = view.update(cx, |v, cx| {
+                v.set_shortcut(&shortcut);
+                v.reload(cx);
+            });
             return;
         }
         Some(None) => return,
@@ -99,7 +109,7 @@ pub fn open(lib: Library, shortcut: String, cx: &mut App) {
         let slot = match task.await {
             Ok((handle, view)) => Slot::Open(handle, view.downgrade()),
             Err(e) => {
-                eprintln!("tmee: cannot open the library window: {e}");
+                notify("library-failed", "Tmee couldn't open the library", &e.to_string(), None, None);
                 Slot::Closed
             }
         };
@@ -150,6 +160,10 @@ fn system_accent() -> Option<Hsla> {
     Some(Rgba { r: c.redComponent() as f32, g: c.greenComponent() as f32, b: c.blueComponent() as f32, a: 1.0 }.into())
 }
 
+fn empty_copy(shortcut: &str) -> SharedString {
+    format!("No recordings yet. Start one from the menu bar or press {shortcut}.").into()
+}
+
 fn reveal_in_finder(dir: &Path) -> Result<(), String> {
     if !dir.is_dir() {
         return Err("Its folder is missing on disk.".into());
@@ -163,16 +177,36 @@ type Submit = Rc<dyn Fn(&mut LibraryView, String, &mut Context<LibraryView>) -> 
 
 /// The open "New folder" / "Rename" dialog.
 struct NameDialog {
-    input: Entity<InputState>,
+    field: Entity<NameField>,
     submit: Submit,
     _enter: Subscription,
+}
+
+/// The dialog's input and the error of the last attempt; its own view so it re-renders when the
+/// error changes.
+struct NameField {
+    input: Entity<InputState>,
+    error: Option<SharedString>,
+}
+
+impl Render for NameField {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let danger = cx.theme().danger;
+        v_flex()
+            .gap_1p5()
+            .child(Input::new(&self.input))
+            .when_some(self.error.clone(), |d, e| d.child(div().text_xs().text_color(danger).child(e)))
+    }
 }
 
 pub struct LibraryView {
     lib: Library,
     model: LibraryModel,
     selected: FolderId,
+    /// The last change that failed.
     error: Option<SharedString>,
+    /// The library could not be read; `model` is the last good snapshot (empty at first).
+    load_error: Option<SharedString>,
     empty_copy: SharedString,
     focus: FocusHandle,
     dialog: Option<NameDialog>,
@@ -195,13 +229,18 @@ impl LibraryView {
             lib,
             model: LibraryModel::default(),
             error: None,
-            empty_copy: format!("No recordings yet. Start one from the menu bar or press {shortcut}.").into(),
+            load_error: None,
+            empty_copy: empty_copy(&shortcut),
             focus: cx.focus_handle(),
             dialog: None,
             _subs: subs,
         };
         v.reload(cx);
         v
+    }
+
+    fn set_shortcut(&mut self, shortcut: &str) {
+        self.empty_copy = empty_copy(shortcut);
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -211,18 +250,23 @@ impl LibraryView {
                     self.selected = self.lib.inbox();
                 }
                 self.model = m;
+                self.load_error = None;
             }
-            Err(e) => self.error = Some(format!("Couldn't read the library: {e}").into()),
+            Err(e) => self.load_error = Some(format!("Couldn't read the library: {e}").into()),
         }
         cx.notify();
     }
 
-    /// Runs a library change, then reloads; a failure is shown in the window.
-    fn apply(&mut self, what: &str, r: tmee_store::Result<()>, cx: &mut Context<Self>) -> Result<(), String> {
-        let r = r.map_err(|e| format!("Couldn't {what}: {e}"));
-        self.error = r.as_ref().err().map(|e| e.clone().into());
+    /// Reloads after a library change; returns the change's error as user-facing text.
+    fn changed(&mut self, what: &str, r: tmee_store::Result<()>, cx: &mut Context<Self>) -> Result<(), String> {
         self.reload(cx);
-        r
+        r.map_err(|e| format!("Couldn't {what}: {e}"))
+    }
+
+    /// Shows the outcome of a change in the window's banner.
+    fn report(&mut self, r: Result<(), String>, cx: &mut Context<Self>) {
+        self.error = r.err().map(Into::into);
+        cx.notify();
     }
 
     fn section(&self) -> Option<&FolderSection> {
@@ -243,7 +287,8 @@ impl LibraryView {
                 v.submit_name(window, cx);
             }
         });
-        self.dialog = Some(NameDialog { input: input.clone(), submit, _enter: enter });
+        let field = cx.new(|_| NameField { input: input.clone(), error: None });
+        self.dialog = Some(NameDialog { field: field.clone(), submit, _enter: enter });
         let this = cx.entity().downgrade();
         let first = Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -252,7 +297,7 @@ impl LibraryView {
                 input.update(cx, |s, cx| s.select_all(window, cx));
             }
             let this = this.clone();
-            dialog.title(title).w(px(360.0)).child(Input::new(&input)).footer(
+            dialog.title(title).w(px(360.0)).child(field.clone()).footer(
                 DialogFooter::new()
                     .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
                     .child(Button::new("ok").primary().label(ok).on_click(move |_, window, cx| {
@@ -264,14 +309,24 @@ impl LibraryView {
 
     fn submit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = &self.dialog else { return };
-        let name = d.input.read(cx).value().trim().to_owned();
+        let field = d.field.clone();
+        let name = field.read(cx).input.read(cx).value().trim().to_owned();
         if name.is_empty() {
             return;
         }
         let submit = d.submit.clone();
-        self.dialog = None;
-        window.close_dialog(cx);
-        let _ = submit(self, name, cx);
+        match submit(self, name, cx) {
+            Ok(()) => {
+                self.dialog = None;
+                self.error = None;
+                window.close_dialog(cx);
+            }
+            // Keep the dialog and the typed text; say what went wrong inside it.
+            Err(e) => field.update(cx, |f, cx| {
+                f.error = Some(e.into());
+                cx.notify();
+            }),
+        }
     }
 
     fn confirm_delete(&self, title: String, description: &'static str, on_ok: impl Fn(&mut Self, &mut Context<Self>) + 'static, window: &mut Window, cx: &mut Context<Self>) {
@@ -300,7 +355,7 @@ impl LibraryView {
         let submit: Submit = Rc::new(|v, name, cx| {
             let r = v.lib.create_folder(&name);
             let id = r.as_ref().ok().cloned();
-            v.apply("create the folder", r.map(|_| ()), cx)?;
+            v.changed("create the folder", r.map(|_| ()), cx)?;
             if let Some(id) = id {
                 v.select(id, cx);
             }
@@ -312,7 +367,7 @@ impl LibraryView {
     fn rename_folder(&mut self, id: FolderId, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let submit: Submit = Rc::new(move |v, name, cx| {
             let r = v.lib.rename_folder(&id, &name);
-            v.apply("rename the folder", r, cx)
+            v.changed("rename the folder", r, cx)
         });
         self.open_name_dialog("Rename folder", "Rename", name, submit, window, cx);
     }
@@ -323,7 +378,8 @@ impl LibraryView {
             "Its meetings move to Inbox.",
             move |v, cx| {
                 let r = v.lib.delete_folder(&id);
-                let _ = v.apply("delete the folder", r, cx);
+                let r = v.changed("delete the folder", r, cx);
+                v.report(r, cx);
             },
             window,
             cx,
@@ -333,14 +389,15 @@ impl LibraryView {
     fn rename_meeting(&mut self, id: MeetingId, title: String, window: &mut Window, cx: &mut Context<Self>) {
         let submit: Submit = Rc::new(move |v, title, cx| {
             let r = v.lib.rename_meeting(&id, &title);
-            v.apply("rename the meeting", r, cx)
+            v.changed("rename the meeting", r, cx)
         });
         self.open_name_dialog("Rename meeting", "Rename", title, submit, window, cx);
     }
 
     fn move_meeting(&mut self, id: MeetingId, folder: FolderId, cx: &mut Context<Self>) {
         let r = self.lib.move_meeting(&id, &folder);
-        let _ = self.apply("move the meeting", r, cx);
+        let r = self.changed("move the meeting", r, cx);
+        self.report(r, cx);
     }
 
     fn delete_meeting(&mut self, id: MeetingId, title: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -349,7 +406,8 @@ impl LibraryView {
             "Its recordings are removed from this Mac.",
             move |v, cx| {
                 let r = v.lib.delete_meeting(&id);
-                let _ = v.apply("delete the meeting", r, cx);
+                let r = v.changed("delete the meeting", r, cx);
+                v.report(r, cx);
             },
             window,
             cx,
@@ -357,8 +415,8 @@ impl LibraryView {
     }
 
     fn reveal(&mut self, id: MeetingId, cx: &mut Context<Self>) {
-        self.error = reveal_in_finder(&self.lib.meeting_dir(&id)).err().map(|e| format!("Couldn't show the meeting in Finder. {e}").into());
-        cx.notify();
+        let r = reveal_in_finder(&self.lib.meeting_dir(&id)).map_err(|e| format!("Couldn't show the meeting in Finder. {e}"));
+        self.report(r, cx);
     }
 
     // ---- rendering ----
@@ -493,7 +551,18 @@ impl LibraryView {
     fn render_main(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme().clone();
         let Some(section) = self.section().cloned() else {
-            return v_flex().flex_1().into_any_element();
+            // Nothing could be read yet (e.g. the database is locked or damaged).
+            let msg = self.load_error.clone().unwrap_or_else(|| "The library is empty.".into());
+            return v_flex()
+                .flex_1()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .px_8()
+                .child(div().max_w(px(360.0)).text_center().text_sm().text_color(t.muted_foreground).child(msg))
+                .child(Button::new("retry").outline().small().label("Try again").on_click(cx.listener(|v, _, _, cx| v.reload(cx))))
+                .into_any_element();
         };
         let is_inbox = section.folder.id == self.lib.inbox();
         let count = match section.meetings.len() {
@@ -520,7 +589,7 @@ impl LibraryView {
                         .dropdown_menu(move |menu, _, _| folder_menu(menu, &this, &fid, &fname)),
                 )
             });
-        let error = self.error.clone().map(|e| {
+        let banner = |id: &'static str, e: SharedString, dismiss: bool, cx: &mut Context<Self>| {
             h_flex()
                 .mx_5()
                 .mb_2()
@@ -533,18 +602,22 @@ impl LibraryView {
                 .border_color(t.danger.alpha(0.3))
                 .text_sm()
                 .child(div().flex_1().child(e))
-                .child(
-                    Button::new("dismiss-error")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .tooltip("Dismiss")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.error = None;
-                            cx.notify();
-                        })),
-                )
-        });
+                .child(if dismiss {
+                    Button::new(id).ghost().xsmall().icon(IconName::Close).tooltip("Dismiss").on_click(cx.listener(|v, _, _, cx| {
+                        v.error = None;
+                        cx.notify();
+                    }))
+                } else {
+                    Button::new(id).ghost().xsmall().label("Try again").on_click(cx.listener(|v, _, _, cx| v.reload(cx)))
+                })
+        };
+        let mut banners = Vec::new();
+        if let Some(e) = self.load_error.clone() {
+            banners.push(banner("retry-load", e, false, cx));
+        }
+        if let Some(e) = self.error.clone() {
+            banners.push(banner("dismiss-error", e, true, cx));
+        }
         let body = if section.meetings.is_empty() {
             let copy: SharedString = if self.model.is_empty() { self.empty_copy.clone() } else { "No meetings in this folder.".into() };
             div()
@@ -560,7 +633,7 @@ impl LibraryView {
             let rows: Vec<_> = section.meetings.iter().enumerate().map(|(ix, m)| self.render_meeting(ix, m, cx)).collect();
             div().id("meetings").flex_1().min_h_0().px_2().pb_2().overflow_y_scrollbar().child(v_flex().gap_0p5().children(rows)).into_any_element()
         };
-        v_flex().flex_1().min_w_0().h_full().child(header).children(error).child(body).into_any_element()
+        v_flex().flex_1().min_w_0().h_full().child(header).children(banners).child(body).into_any_element()
     }
 }
 
@@ -583,8 +656,11 @@ fn meeting_menu(menu: PopupMenu, m: &Rc<MeetingMenu>, window: &mut Window, cx: &
         })
     };
     let targets = m.clone();
-    menu.item(item("Rename", |v, m, w, cx| v.rename_meeting(m.id.clone(), m.title.clone(), w, cx)))
-        .submenu("Move to", window, cx, move |mut sub, _, _| {
+    let menu = menu.item(item("Rename", |v, m, w, cx| v.rename_meeting(m.id.clone(), m.title.clone(), w, cx)));
+    let menu = if m.folders.is_empty() {
+        menu
+    } else {
+        menu.submenu("Move to", window, cx, move |mut sub, _, _| {
             for (fid, name) in &targets.folders {
                 let (m, fid) = (targets.clone(), fid.clone());
                 sub = sub.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| {
@@ -593,7 +669,8 @@ fn meeting_menu(menu: PopupMenu, m: &Rc<MeetingMenu>, window: &mut Window, cx: &
             }
             sub
         })
-        .item(item("Reveal in Finder", |v, m, _, cx| v.reveal(m.id.clone(), cx)))
+    };
+    menu.item(item("Reveal in Finder", |v, m, _, cx| v.reveal(m.id.clone(), cx)))
         .separator()
         .item(item("Delete", |v, m, w, cx| v.delete_meeting(m.id.clone(), m.title.clone(), w, cx)).danger().disabled(m.busy))
 }
@@ -615,9 +692,7 @@ impl Render for LibraryView {
         let t = cx.theme();
         let (bg, fg) = (t.background, t.foreground);
         h_flex()
-            .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
-            .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
             .size_full()
             .items_start()
             .bg(bg)
