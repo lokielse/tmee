@@ -5,5 +5,6 @@ pub mod app_state;
 #[cfg(target_os = "macos")]
 pub mod captions;
 pub mod library_window;
+pub mod menu_action;
 pub mod settings;
 pub mod transcript;

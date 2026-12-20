@@ -20,8 +20,8 @@ use tmee_capture::macos::notify::notify;
 use tmee_capture::macos::translate::TRANSLATION_SETTINGS_URL;
 use tmee_model::MeetingId;
 
-use crate::library_window::transcript_list::{LineStyle, caption_lines, line_turn, speaker_color};
-use crate::transcript::{LineKey, LiveStatus, TranscriptModel};
+use crate::library_window::transcript_list::{LineStyle, ListSync, caption_lines, line_turn, speaker_color};
+use crate::transcript::{LiveStatus, TranscriptModel};
 
 /// Finals shown while not hovered (partials come on top of these).
 const TURNS: usize = 3;
@@ -30,9 +30,6 @@ const MIN_SIZE: Size<Pixels> = size(px(360.0), px(96.0));
 /// Distance of the default panel's bottom edge above the bottom of the main display.
 const BOTTOM_MARGIN: Pixels = px(80.0);
 const BOUNDS_DEBOUNCE: Duration = Duration::from_millis(500);
-/// While hovered, a model change remeasures this many trailing finals: new finals usually land
-/// at the end, but one may sort in a little earlier, and translations arrive for recent lines.
-const REMEASURE_TAIL: usize = 8;
 
 const WHITE: Hsla = Hsla { h: 0.0, s: 0.0, l: 1.0, a: 1.0 };
 const LINK: u32 = 0x64D2FF;
@@ -259,11 +256,7 @@ pub struct CaptionsView {
     ended: Option<MeetingId>,
     /// Hovered: the controls show and every line scrolls (`list`); otherwise the latest lines.
     hovered: bool,
-    list: ListState,
-    /// The model's line and final counts and first line the list was last told about.
-    list_len: usize,
-    list_finals: usize,
-    list_first: Option<LineKey>,
+    list: ListSync,
     bounds_report: Option<Task<()>>,
     _model_sub: Subscription,
     _bounds_sub: Subscription,
@@ -278,10 +271,7 @@ impl CaptionsView {
             callbacks,
             ended: None,
             hovered: false,
-            list: ListState::new(0, ListAlignment::Bottom, px(200.0)),
-            list_len: 0,
-            list_finals: 0,
-            list_first: None,
+            list: ListSync::new(ListState::new(0, ListAlignment::Bottom, px(200.0))),
             bounds_report: None,
         }
     }
@@ -301,31 +291,15 @@ impl CaptionsView {
         cx.notify();
     }
 
-    /// Line count, final count and the first line's key.
-    fn counts(&self, cx: &App) -> (usize, usize, Option<LineKey>) {
-        let lines = self.model.read(cx).lines();
-        (lines.len(), lines.iter().rposition(|l| !l.partial).map_or(0, |i| i + 1), lines.first().map(|l| l.key.clone()))
-    }
-
     /// Forgets every measured row and shows the latest lines at the bottom.
     fn reset_list(&mut self, cx: &App) {
-        (self.list_len, self.list_finals, self.list_first) = self.counts(cx);
-        self.list.reset(self.list_len);
+        self.list.reset(self.model.read(cx));
     }
 
     fn model_changed(&mut self, cx: &mut Context<Self>) {
         if self.hovered {
-            let (len, finals, first) = self.counts(cx);
-            if finals < self.list_finals || (self.list_finals > 0 && first != self.list_first) {
-                // The transcript was replaced in place (or a line sorted in before the first):
-                // older rows' measured heights no longer match, so start over.
-                self.reset_list(cx);
-            } else {
-                // Keeps the scroll position when the user is reading further back.
-                let start = self.list_finals.saturating_sub(REMEASURE_TAIL);
-                self.list.splice(start..self.list_len, len - start);
-                (self.list_len, self.list_finals, self.list_first) = (len, finals, first);
-            }
+            // Keeps the scroll position when the user is reading further back.
+            self.list.update(self.model.read(cx));
         }
         cx.notify();
     }
@@ -369,7 +343,7 @@ impl CaptionsView {
     fn render_all(&self) -> impl IntoElement {
         let model = self.model.downgrade();
         let style = line_style();
-        list(self.list.clone(), move |ix, _, cx| {
+        list(self.list.list.clone(), move |ix, _, cx| {
             let Some(model) = model.upgrade() else { return div().into_any_element() };
             match model.read(cx).lines().get(ix) {
                 Some(l) => line_turn(l, &style).when(ix > 0, |d| d.pt(px(10.0))).into_any_element(),

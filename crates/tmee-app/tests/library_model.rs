@@ -1,5 +1,5 @@
-use tmee_app::library_window::{LibraryModel, duration_label, started_at_label_at_offset};
-use tmee_model::{AudioPreset, MeetingStatus, VideoTargetKind};
+use tmee_app::library_window::{LibraryModel, MeetingRow, Route, duration_label, route_for_row, started_at_label_at_offset};
+use tmee_model::{AudioPreset, MeetingId, MeetingStatus, VideoTargetKind};
 use tmee_store::{Library, NewMeeting};
 
 fn library(dir: &tempfile::TempDir) -> Library {
@@ -79,6 +79,8 @@ fn sections_inbox_first_then_alpha() {
     assert!(row.has_video);
     assert!(!row.started_at_label.is_empty());
     assert!(model.sections()[0].meetings.is_empty());
+    assert_eq!(model.folder_of(&m.id), Some(&nova));
+    assert_eq!(model.folder_of(&MeetingId("missing".into())), None);
 }
 
 #[test]
@@ -100,4 +102,33 @@ fn recovered_status_passes_through() {
     let row = &model.sections()[0].meetings[0];
     assert_eq!(row.status, MeetingStatus::Recovered);
     assert!(!row.has_video);
+}
+
+fn meeting_row(id: &str, status: MeetingStatus) -> MeetingRow {
+    MeetingRow {
+        id: MeetingId(id.into()),
+        title: id.into(),
+        started_at_label: "Dec 18, 10:02".into(),
+        duration_label: "—".into(),
+        status,
+        has_video: false,
+    }
+}
+
+#[test]
+fn recording_row_routes_to_live() {
+    let rec = meeting_row("rec", MeetingStatus::Recording);
+    assert_eq!(route_for_row(&rec, Some(&rec.id)), Route::Live);
+}
+
+#[test]
+fn other_rows_route_to_meeting() {
+    let rec = MeetingId("rec".into());
+    let done = meeting_row("done", MeetingStatus::Ready);
+    assert_eq!(route_for_row(&done, Some(&rec)), Route::Meeting(done.id.clone()));
+    assert_eq!(route_for_row(&done, None), Route::Meeting(done.id.clone()));
+    // Still marked recording in the store, but not the current recording (e.g. it just stopped).
+    let stale = meeting_row("stale", MeetingStatus::Recording);
+    assert_eq!(route_for_row(&stale, Some(&rec)), Route::Meeting(stale.id.clone()));
+    assert_eq!(route_for_row(&stale, None), Route::Meeting(stale.id.clone()));
 }

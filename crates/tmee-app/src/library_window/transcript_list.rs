@@ -49,7 +49,55 @@ mod render {
     use gpui_kit::*;
 
     use super::{LineText, line_text, speaker_rgb};
-    use crate::transcript::Line;
+    use crate::transcript::{Line, LineKey, TranscriptModel};
+
+    /// Rows re-measured after a change: the last finals (a final can sort in among them and
+    /// translations arrive for recent lines) and every partial.
+    const REMEASURE_TAIL: usize = 8;
+
+    /// Keeps a virtualized `list` in step with a `TranscriptModel`, re-measuring only the tail so
+    /// the scroll position survives updates.
+    pub struct ListSync {
+        pub list: ListState,
+        /// The model's line and final counts and first line the list was last told about.
+        len: usize,
+        finals: usize,
+        first: Option<LineKey>,
+    }
+
+    impl ListSync {
+        pub fn new(list: ListState) -> Self {
+            ListSync { list, len: 0, finals: 0, first: None }
+        }
+
+        /// Line count, final count and the first line's key.
+        fn counts(model: &TranscriptModel) -> (usize, usize, Option<LineKey>) {
+            let lines = model.lines();
+            (lines.len(), lines.iter().rposition(|l| !l.partial).map_or(0, |i| i + 1), lines.first().map(|l| l.key.clone()))
+        }
+
+        /// Forgets every measured row (the list's scroll position too).
+        pub fn reset(&mut self, model: &TranscriptModel) {
+            (self.len, self.finals, self.first) = Self::counts(model);
+            self.list.reset(self.len);
+        }
+
+        /// After a model change: re-measures the tail, or everything when the transcript was
+        /// replaced. Returns `true` when it reset.
+        pub fn update(&mut self, model: &TranscriptModel) -> bool {
+            let (len, finals, first) = Self::counts(model);
+            if finals < self.finals || (self.finals > 0 && first != self.first) {
+                // The transcript was replaced in place (or a line sorted in before the first):
+                // older rows' measured heights no longer match, so start over.
+                self.reset(model);
+                return true;
+            }
+            let start = self.finals.saturating_sub(REMEASURE_TAIL);
+            self.list.splice(start..self.len, len - start);
+            (self.len, self.finals, self.first) = (len, finals, first);
+            false
+        }
+    }
 
     /// The speaker color for a dot; `speaker_text_color` for text.
     pub fn speaker_color(speaker: &str) -> Hsla {

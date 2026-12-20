@@ -13,34 +13,13 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSImage, NSMenu, NSMenuDelegate, NSMenuItem};
 use objc2_foundation::NSString;
 use tmee_app::app_state::RecorderStatus;
+pub use tmee_app::menu_action::MenuAction;
 use tmee_app::settings::{CaptureTargetRef, Settings};
 use tmee_capture::macos::{CaptureTarget, InputDevice};
-use tmee_model::{AudioPreset, FolderId, VideoTargetKind};
+use tmee_model::{AudioPreset, VideoTargetKind};
 use tmee_store::Library;
 
 pub const BLUETOOTH_NOTE: &str = "Using a Bluetooth headset mic lowers its audio quality";
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum MenuAction {
-    Start,
-    Pause,
-    Resume,
-    Stop,
-    SetPreset(AudioPreset),
-    SetMic(Option<String>),
-    SetVideo(Option<CaptureTargetRef>),
-    /// `None`: the Inbox.
-    SetFolder(Option<FolderId>),
-    /// Turn the meeting reminder on or off (persisted).
-    SetReminder(bool),
-    ShowPermissions,
-    OpenLibrary,
-    Quit,
-    /// Quit without waiting for finalization (offered while waiting).
-    QuitNow,
-    /// The menu is about to open: refresh the device and target lists.
-    Opened,
-}
 
 /// Device and capture-target lists, refreshed off the main thread (listing windows can block).
 #[derive(Default)]

@@ -1,14 +1,32 @@
-//! The library window: folders on the left, the selected folder's meetings on the right.
+//! The main window ("Tmee"): folders on the left (and, while recording, a "Recording" row above
+//! them); on the right the selected `Route`: a folder's meetings, the live recording or a meeting.
 //!
 //! `LibraryModel` is a pure snapshot of the library, built by `LibraryModel::load` and rendered by
 //! the window (macOS only). The window reloads it after each of its own changes, whenever it
 //! becomes the key window, and when the menu bar UI calls `reload` (a recording started, stopped
 //! or finished, or launch recovery completed).
 
-use tmee_model::{MeetingId, MeetingStatus};
+use tmee_model::{FolderId, MeetingId, MeetingStatus};
 use tmee_store::{Folder, Library, Meeting, Result};
 
 pub mod transcript_list;
+
+/// What the main window shows on the right.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// A folder's meetings.
+    Folder(FolderId),
+    /// The current recording's live transcript.
+    Live,
+    /// One meeting's page.
+    Meeting(MeetingId),
+}
+
+/// Where clicking a meeting row goes: the current recording (`recording`) to `Live`, any other
+/// meeting to its page.
+pub fn route_for_row(row: &MeetingRow, recording: Option<&MeetingId>) -> Route {
+    if recording == Some(&row.id) { Route::Live } else { Route::Meeting(row.id.clone()) }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeetingRow {
@@ -50,6 +68,11 @@ impl LibraryModel {
 
     pub fn sections(&self) -> &[FolderSection] {
         &self.sections
+    }
+
+    /// The folder holding this meeting.
+    pub fn folder_of(&self, meeting: &MeetingId) -> Option<&FolderId> {
+        self.sections.iter().find(|s| s.meetings.iter().any(|m| m.id == *meeting)).map(|s| &s.folder.id)
     }
 
     /// No meeting in any folder.
@@ -102,6 +125,10 @@ pub fn started_at_label_at_offset(unix_ms: i64, utc_offset_secs: i64) -> String 
 }
 
 #[cfg(target_os = "macos")]
+mod live_view;
+#[cfg(target_os = "macos")]
 mod view;
 #[cfg(target_os = "macos")]
-pub use view::{CloseWindow, install, open, reload, sync_theme};
+pub use live_view::LiveHandle;
+#[cfg(target_os = "macos")]
+pub use view::{CloseWindow, install, open, open_route, reload, set_live, set_recorder_status, sync_theme};

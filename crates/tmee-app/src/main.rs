@@ -359,6 +359,8 @@ mod app {
                     }
                     r
                 }
+                // Task 13 opens or closes the captions panel.
+                MenuAction::ToggleCaptions => Ok(()),
                 MenuAction::SetPreset(p) => self.state.update(cx, |s, _| s.set_preset(p)),
                 MenuAction::SetMic(uid) => self.state.update(cx, |s, _| s.set_mic_device(uid)),
                 MenuAction::SetVideo(t) => {

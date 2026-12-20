@@ -1,6 +1,10 @@
-//! The library window (gpui-kit). One instance at a time; opening it gives the app a Dock icon
+//! The main window "Tmee" (gpui-kit). One instance at a time; opening it gives the app a Dock icon
 //! (activation policy `Regular`), and closing the last window returns to the menu bar only
 //! (`Accessory`).
+//!
+//! The current recording reaches the window through `set_live` (when a recording starts and
+//! stops) and `set_recorder_status` (every tick while recording). Both are remembered while the
+//! window is closed, so a window opened later shows the recording too.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -20,7 +24,9 @@ use tmee_model::{FolderId, MeetingId, MeetingStatus};
 use tmee_capture::macos::notify::notify;
 use tmee_store::Library;
 
-use super::{FolderSection, LibraryModel, MeetingRow};
+use super::live_view::{LiveHandle, LiveView, status_glyph, status_text};
+use super::{FolderSection, LibraryModel, MeetingRow, Route, route_for_row};
+use crate::app_state::RecorderStatus;
 
 actions!(tmee_library, [
     /// Closes the key window (File → Close Window, Cmd-W).
@@ -29,13 +35,27 @@ actions!(tmee_library, [
 
 enum Slot {
     Closed,
-    /// `open_window` was called and has not finished yet.
-    Opening,
+    /// `open_window` was called and has not finished yet; `route` was requested meanwhile.
+    Opening { route: Option<Route> },
     Open(AnyWindowHandle, WeakEntity<LibraryView>),
+}
+
+/// The current recording, kept while the window is closed.
+struct Live {
+    handle: Option<LiveHandle>,
+    status: RecorderStatus,
 }
 
 thread_local! {
     static WINDOW: RefCell<Slot> = const { RefCell::new(Slot::Closed) };
+    static LIVE: RefCell<Live> = const { RefCell::new(Live { handle: None, status: RecorderStatus::Idle }) };
+}
+
+fn open_view() -> Option<Entity<LibraryView>> {
+    WINDOW.with(|w| match &*w.borrow() {
+        Slot::Open(_, v) => v.upgrade(),
+        _ => None,
+    })
 }
 
 /// Call once at launch: Cmd-W closes the key window, and closing the last window hides the
@@ -53,7 +73,7 @@ pub fn install(cx: &mut App) {
             if matches!(&*w, Slot::Open(h, _) if h.window_id() == id) {
                 *w = Slot::Closed;
             }
-            matches!(&*w, Slot::Opening)
+            matches!(&*w, Slot::Opening { .. })
         });
         if cx.windows().is_empty() && !opening {
             cx.set_activation_policy(ActivationPolicy::Accessory);
@@ -62,20 +82,36 @@ pub fn install(cx: &mut App) {
     .detach();
 }
 
-/// Opens the library window, or brings the open one to the front. `shortcut` is the start/stop
-/// shortcut shown in the empty state, e.g. "⌃⌥⌘R".
+/// Opens the main window on its last route (a new window: the Inbox), or brings the open one to
+/// the front.
 pub fn open(lib: Library, shortcut: String, cx: &mut App) {
+    open_route(lib, shortcut, None, None, cx);
+}
+
+/// Opens the main window, or brings the open one to the front, and shows `route` (`None`: the
+/// route it shows already; a new window starts on the Inbox). `live` replaces the current
+/// recording like `set_live(Some(..))`; `None` keeps what `set_live` gave. `shortcut` is the
+/// start/stop shortcut shown in the empty state, e.g. "⌃⌥⌘R".
+pub fn open_route(lib: Library, shortcut: String, route: Option<Route>, live: Option<LiveHandle>, cx: &mut App) {
+    if live.is_some() {
+        set_live(live, cx);
+    }
     cx.set_activation_policy(ActivationPolicy::Regular);
     cx.activate(true);
     // Set the guard before opening, so a second request meanwhile does not open a second window.
     let previous = WINDOW.with(|w| {
         let mut w = w.borrow_mut();
-        match &*w {
+        match &mut *w {
             Slot::Closed => {
-                *w = Slot::Opening;
+                *w = Slot::Opening { route: None };
                 None
             }
-            Slot::Opening => Some(None),
+            Slot::Opening { route: pending } => {
+                if route.is_some() {
+                    pending.clone_from(&route);
+                }
+                Some(None)
+            }
             Slot::Open(h, v) => Some(Some((*h, v.clone()))),
         }
     });
@@ -85,6 +121,9 @@ pub fn open(lib: Library, shortcut: String, cx: &mut App) {
             let _ = view.update(cx, |v, cx| {
                 v.set_shortcut(&shortcut);
                 v.reload(cx);
+                if let Some(r) = route {
+                    v.navigate(r, cx);
+                }
             });
             return;
         }
@@ -94,46 +133,75 @@ pub fn open(lib: Library, shortcut: String, cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(780.0), px(520.0)), cx))),
         window_min_size: Some(size(px(560.0), px(360.0))),
-        titlebar: Some(TitlebarOptions { title: Some("Tmee Library".into()), ..Default::default() }),
+        titlebar: Some(TitlebarOptions { title: Some("Tmee".into()), ..Default::default() }),
         kind: WindowKind::Normal,
         focus: true,
         ..Default::default()
     };
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
         sync_theme(window, cx);
-        let view = cx.new(|cx| LibraryView::new(lib, shortcut, window, cx));
+        let view = cx.new(|cx| LibraryView::new(lib, shortcut, route, window, cx));
         view.read(cx).focus.clone().focus(window, cx);
         view
     });
     cx.spawn(async move |cx| {
-        let slot = match task.await {
-            Ok((handle, view)) => Slot::Open(handle, view.downgrade()),
+        let (slot, view) = match task.await {
+            Ok((handle, view)) => (Slot::Open(handle, view.downgrade()), Some(view)),
             Err(e) => {
                 notify("library-failed", "Tmee couldn't open the library", &e.to_string(), None, None);
-                Slot::Closed
+                (Slot::Closed, None)
             }
         };
-        let failed = matches!(slot, Slot::Closed);
-        WINDOW.with(|w| *w.borrow_mut() = slot);
-        if failed {
-            cx.update(|cx| {
+        let pending = WINDOW.with(|w| match std::mem::replace(&mut *w.borrow_mut(), slot) {
+            Slot::Opening { route } => route,
+            _ => None,
+        });
+        cx.update(|cx| match view {
+            Some(view) => {
+                if let Some(r) = pending {
+                    view.update(cx, |v, cx| v.navigate(r, cx));
+                }
+            }
+            None => {
                 if cx.windows().is_empty() {
                     cx.set_activation_policy(ActivationPolicy::Accessory);
                 }
-            });
-        }
+            }
+        });
     })
     .detach();
 }
 
-/// Reloads the open library window from the store (no-op when it is closed).
+/// Reloads the open main window from the store (no-op when it is closed).
 pub fn reload(cx: &mut App) {
-    let view = WINDOW.with(|w| match &*w.borrow() {
-        Slot::Open(_, v) => v.upgrade(),
-        _ => None,
-    });
-    if let Some(v) = view {
+    if let Some(v) = open_view() {
         v.update(cx, |v, cx| v.reload(cx));
+    }
+}
+
+/// The current recording (`None`: nothing is recording). With a recording the sidebar shows a
+/// "Recording" row and its meeting row opens the live view; when it ends, a window showing the
+/// live view switches to the meeting's page. Call it when a recording starts and when it stops.
+pub fn set_live(handle: Option<LiveHandle>, cx: &mut App) {
+    let status = LIVE.with(|l| {
+        let mut l = l.borrow_mut();
+        l.handle.clone_from(&handle);
+        if handle.is_none() {
+            l.status = RecorderStatus::Idle;
+        }
+        l.status
+    });
+    if let Some(v) = open_view() {
+        v.update(cx, |v, cx| v.set_live(handle, status, cx));
+    }
+}
+
+/// The recorder's state and elapsed time for the live view and the sidebar row; cheap to call on
+/// every tick (the window redraws only when the shown seconds or state change).
+pub fn set_recorder_status(status: RecorderStatus, cx: &mut App) {
+    LIVE.with(|l| l.borrow_mut().status = status);
+    if let Some(v) = open_view() {
+        v.update(cx, |v, cx| v.set_status(status, cx));
     }
 }
 
@@ -202,7 +270,12 @@ impl Render for NameField {
 pub struct LibraryView {
     lib: Library,
     model: LibraryModel,
-    selected: FolderId,
+    route: Route,
+    /// The folder shown in the sidebar as current: the route's folder, the shown meeting's
+    /// folder, or the last one shown.
+    folder: FolderId,
+    /// The current recording.
+    live: Option<Entity<LiveView>>,
     /// The last change that failed.
     error: Option<SharedString>,
     /// The library could not be read; `model` is the last good snapshot (empty at first).
@@ -214,7 +287,7 @@ pub struct LibraryView {
 }
 
 impl LibraryView {
-    fn new(lib: Library, shortcut: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(lib: Library, shortcut: String, route: Option<Route>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subs = vec![
             window.observe_window_appearance(|window, cx| sync_theme(window, cx)),
             cx.observe_window_activation(window, |v, window, cx| {
@@ -224,8 +297,14 @@ impl LibraryView {
                 }
             }),
         ];
+        let (handle, status) = LIVE.with(|l| {
+            let l = l.borrow();
+            (l.handle.clone(), l.status)
+        });
         let mut v = LibraryView {
-            selected: lib.inbox(),
+            route: Route::Folder(lib.inbox()),
+            folder: lib.inbox(),
+            live: handle.map(|h| cx.new(|cx| LiveView::new(h, status, cx))),
             lib,
             model: LibraryModel::default(),
             error: None,
@@ -236,6 +315,9 @@ impl LibraryView {
             _subs: subs,
         };
         v.reload(cx);
+        if let Some(r) = route {
+            v.navigate(r, cx);
+        }
         v
     }
 
@@ -246,15 +328,76 @@ impl LibraryView {
     fn reload(&mut self, cx: &mut Context<Self>) {
         match LibraryModel::load(&self.lib) {
             Ok(m) => {
-                if !m.sections().iter().any(|s| s.folder.id == self.selected) {
-                    self.selected = self.lib.inbox();
-                }
                 self.model = m;
                 self.load_error = None;
             }
             Err(e) => self.load_error = Some(format!("Couldn't read the library: {e}").into()),
         }
+        self.settle_route();
         cx.notify();
+    }
+
+    /// Falls back to a route that still exists: a deleted folder to the Inbox, a deleted meeting
+    /// to its folder, an ended recording to the folder.
+    fn settle_route(&mut self) {
+        if !self.model.sections().iter().any(|s| s.folder.id == self.folder) {
+            self.folder = self.lib.inbox();
+        }
+        let gone = match &self.route {
+            Route::Folder(f) => *f != self.folder,
+            Route::Meeting(id) => match self.model.folder_of(id) {
+                Some(f) => {
+                    self.folder = f.clone();
+                    false
+                }
+                None => true,
+            },
+            Route::Live => self.live.is_none(),
+        };
+        if gone {
+            self.route = Route::Folder(self.folder.clone());
+        }
+    }
+
+    fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+        if let Route::Folder(f) = &route {
+            self.folder = f.clone();
+        }
+        self.route = route;
+        self.settle_route();
+        cx.notify();
+    }
+
+    fn live_meeting(&self, cx: &App) -> Option<MeetingId> {
+        self.live.as_ref().map(|v| v.read(cx).handle().meeting.clone())
+    }
+
+    fn set_live(&mut self, handle: Option<LiveHandle>, status: RecorderStatus, cx: &mut Context<Self>) {
+        let current = self.live_meeting(cx);
+        match handle {
+            Some(h) if current.as_ref() == Some(&h.meeting) => {
+                if let Some(v) = &self.live {
+                    v.update(cx, |v, cx| v.set_handle(h, cx));
+                }
+            }
+            Some(h) => self.live = Some(cx.new(|cx| LiveView::new(h, status, cx))),
+            None => {
+                self.live = None;
+                if let (Route::Live, Some(id)) = (&self.route, current) {
+                    // The recording ended: show what was recorded.
+                    self.route = Route::Meeting(id);
+                }
+            }
+        }
+        self.reload(cx);
+    }
+
+    fn set_status(&mut self, status: RecorderStatus, cx: &mut Context<Self>) {
+        let Some(v) = &self.live else { return };
+        if v.update(cx, |v, cx| v.set_status(status, cx)) {
+            // The sidebar row shows the time too.
+            cx.notify();
+        }
     }
 
     /// Reloads after a library change; returns the change's error as user-facing text.
@@ -270,12 +413,11 @@ impl LibraryView {
     }
 
     fn section(&self) -> Option<&FolderSection> {
-        self.model.sections().iter().find(|s| s.folder.id == self.selected)
+        self.model.sections().iter().find(|s| s.folder.id == self.folder)
     }
 
     fn select(&mut self, id: FolderId, cx: &mut Context<Self>) {
-        self.selected = id;
-        cx.notify();
+        self.navigate(Route::Folder(id), cx);
     }
 
     // ---- dialogs ----
@@ -422,11 +564,13 @@ impl LibraryView {
     // ---- rendering ----
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let recording = self.render_recording_row(cx);
         let t = cx.theme();
         let inbox = self.lib.inbox();
         let this = cx.entity().downgrade();
+        let folder_selected = !matches!(self.route, Route::Live);
         let rows = self.model.sections().iter().enumerate().map(|(ix, s)| {
-            let selected = s.folder.id == self.selected;
+            let selected = folder_selected && s.folder.id == self.folder;
             let is_inbox = s.folder.id == inbox;
             let id = s.folder.id.clone();
             let row = h_flex()
@@ -455,6 +599,7 @@ impl LibraryView {
             .bg(t.sidebar)
             .border_r_1()
             .border_color(t.sidebar_border)
+            .when_some(recording, |d, row| d.child(div().px_1p5().pt_2().child(row)))
             .child(
                 h_flex()
                     .justify_between()
@@ -475,6 +620,29 @@ impl LibraryView {
             .child(div().id("folders").flex_1().min_h_0().px_1p5().pb_2().overflow_y_scrollbar().child(v_flex().gap_0p5().children(rows)))
     }
 
+    /// While recording: the "Recording" row above the folders, opening the live view.
+    fn render_recording_row(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let status = self.live.as_ref()?.read(cx).status();
+        let t = cx.theme();
+        let selected = self.route == Route::Live;
+        let (label, elapsed) = status_text(status);
+        Some(
+            h_flex()
+                .id("recording")
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .text_sm()
+                .when(selected, |d| d.bg(t.list_active))
+                .when(!selected, |d| d.hover(|d| d.bg(t.list_hover)))
+                .child(div().flex_none().w(px(16.0)).flex().justify_center().child(status_glyph(status, t)))
+                .child(div().flex_1().min_w_0().truncate().child(label))
+                .child(div().text_xs().text_color(t.muted_foreground).child(elapsed))
+                .on_click(cx.listener(|v, _, _, cx| v.navigate(Route::Live, cx))),
+        )
+    }
+
     fn render_meeting(&self, ix: usize, m: &MeetingRow, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme();
         let ctx = Rc::new(MeetingMenu {
@@ -486,7 +654,7 @@ impl LibraryView {
                 .model
                 .sections()
                 .iter()
-                .filter(|s| s.folder.id != self.selected)
+                .filter(|s| s.folder.id != self.folder)
                 .map(|s| (s.folder.id.clone(), s.folder.name.clone()))
                 .collect(),
         });
@@ -502,6 +670,7 @@ impl LibraryView {
         };
         let meta = if m.has_video { format!("{} · Video", m.started_at_label) } else { m.started_at_label.clone() };
         let (menu_ctx, button_ctx) = (ctx.clone(), ctx);
+        let route = route_for_row(m, self.live_meeting(cx).as_ref());
         h_flex()
             .id(("meeting", ix))
             .gap_3()
@@ -537,18 +706,69 @@ impl LibraryView {
             )
             .child(div().flex_none().text_sm().text_color(t.muted_foreground).child(trailing))
             .child(
-                Button::new(("meeting-menu", ix))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Ellipsis)
-                    .tooltip("Actions")
-                    .dropdown_menu(move |menu, window, cx| meeting_menu(menu, &button_ctx, window, cx)),
+                // Its clicks must not open the meeting too.
+                div().id(("meeting-menu-wrap", ix)).on_click(|_, _, cx| cx.stop_propagation()).child(
+                    Button::new(("meeting-menu", ix))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Ellipsis)
+                        .tooltip("Actions")
+                        .dropdown_menu(move |menu, window, cx| meeting_menu(menu, &button_ctx, window, cx)),
+                ),
             )
+            .on_click(cx.listener(move |v, _, _, cx| v.navigate(route.clone(), cx)))
             .context_menu(move |menu, window, cx| meeting_menu(menu, &menu_ctx, window, cx))
             .into_any_element()
     }
 
-    fn render_main(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The right side: the route's pane.
+    fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
+        match (&self.route, &self.live) {
+            (Route::Live, Some(live)) => div().flex_1().min_w_0().h_full().child(live.clone()).into_any_element(),
+            (Route::Meeting(id), _) => match self.model.sections().iter().flat_map(|s| &s.meetings).find(|m| m.id == *id) {
+                Some(m) => self.render_meeting_page(m, cx),
+                None => self.render_folder(cx),
+            },
+            _ => self.render_folder(cx),
+        }
+    }
+
+    /// The meeting's page (a placeholder until the meeting page exists): back to its folder,
+    /// title and when it was recorded.
+    fn render_meeting_page(&self, m: &MeetingRow, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let back = self.section().map_or_else(|| "Back".to_owned(), |s| s.folder.name.clone());
+        let folder = self.folder.clone();
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(
+                v_flex()
+                    .flex_none()
+                    .items_start()
+                    .px(px(18.0))
+                    .pt_2()
+                    .pb(px(10.0))
+                    .border_b_1()
+                    .border_color(t.border)
+                    .child(
+                        Button::new("back")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronLeft)
+                            .label(back)
+                            .on_click(cx.listener(move |v, _, _, cx| v.navigate(Route::Folder(folder.clone()), cx))),
+                    )
+                    .child(div().mt_1().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(m.title.clone()))
+                    .child(div().text_xs().text_color(t.muted_foreground).child(format!("{} · {}", m.started_at_label, m.duration_label))),
+            )
+            .child(div().flex_1().flex().items_center().justify_center().text_sm().text_color(t.muted_foreground).child("Meeting page"))
+            .into_any_element()
+    }
+
+    /// A folder's meetings.
+    fn render_folder(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme().clone();
         let Some(section) = self.section().cloned() else {
             // Nothing could be read yet (e.g. the database is locked or damaged).
