@@ -8,6 +8,8 @@
 use tmee_model::{MeetingId, MeetingStatus};
 use tmee_store::{Folder, Library, Meeting, Result};
 
+pub mod transcript_list;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeetingRow {
     pub id: MeetingId,
