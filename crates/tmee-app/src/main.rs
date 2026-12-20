@@ -35,7 +35,7 @@ mod app {
     use objc2::rc::Retained;
     use objc2_app_kit::NSMenu;
     use tmee_app::library_window;
-    use tmee_app::app_state::{AppDeps, AppEvent, AppState, MacSourceFactory, RecorderStatus, quit_ready};
+    use tmee_app::app_state::{AppDeps, AppEvent, AppState, MacLiveFactory, MacSourceFactory, RecorderStatus, quit_ready};
     use tmee_app::settings::default_settings_path;
     use tmee_capture::macos::notify::{self, NotifyAction, notify};
     use tmee_capture::macos::{list_capture_targets, list_input_devices, processes_using_mic};
@@ -86,6 +86,7 @@ mod app {
                     settings_path,
                     sources: Box::new(MacSourceFactory),
                     session_deps: Box::new(SessionDeps::default),
+                    live: Arc::new(MacLiveFactory),
                 })
             });
             let settings = state.read(cx).settings().clone();
@@ -555,6 +556,8 @@ mod app {
                 );
             }
             AppEvent::Finalized { ok: true, .. } => {}
+            // Shown by the captions panel and the main window (later tasks).
+            AppEvent::Live(_) | AppEvent::TranscriptSaved(_) => {}
         }
     }
 }

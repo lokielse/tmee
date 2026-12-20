@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tmee_model::{AudioPreset, FolderId, VideoTargetKind};
 
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Cmd+R";
+pub const DEFAULT_MEETING_LANGUAGE: &str = "en-US";
 
 /// A remembered video target. Display ids are stable while the display stays connected; window ids
 /// are not stable across app launches, so `title` and `app` let the picker find the window again.
@@ -21,7 +22,20 @@ pub struct CaptureTargetRef {
     pub app: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What opens when a recording starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartView {
+    /// Only the status item.
+    MenuBarOnly,
+    /// The main window's live view (mode 2).
+    MainWindow,
+    /// The always-on-top captions panel (mode 3).
+    #[default]
+    Captions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub preset: AudioPreset,
@@ -37,6 +51,17 @@ pub struct Settings {
     pub reminder_enabled: bool,
     /// The one-time permissions explanation was shown.
     pub permissions_explained: bool,
+    /// Speech locale of meetings (BCP 47).
+    pub meeting_language: String,
+    /// Translation target. `None`: the OS's first preferred language.
+    pub user_language: Option<String>,
+    /// Translate when the meeting and user languages differ.
+    pub translation_enabled: bool,
+    /// Transcribe while recording.
+    pub live_transcript: bool,
+    pub start_view: StartView,
+    /// Last captions panel frame: x, y, width, height in screen points.
+    pub captions_bounds: Option<[f32; 4]>,
 }
 
 impl Default for Settings {
@@ -49,6 +74,12 @@ impl Default for Settings {
             hotkey: DEFAULT_HOTKEY.to_owned(),
             reminder_enabled: true,
             permissions_explained: false,
+            meeting_language: DEFAULT_MEETING_LANGUAGE.to_owned(),
+            user_language: None,
+            translation_enabled: true,
+            live_transcript: true,
+            start_view: StartView::Captions,
+            captions_bounds: None,
         }
     }
 }

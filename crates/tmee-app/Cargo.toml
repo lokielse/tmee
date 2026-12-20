@@ -34,3 +34,4 @@ objc2-app-kit = { version = "0.3.2", features = ["NSStatusBar", "NSStatusItem", 
 [dev-dependencies]
 tempfile = "3"
 tmee-capture = { path = "../tmee-capture", features = ["test-util"] }
+tmee-model = { path = "../tmee-model", features = ["test-util"] }

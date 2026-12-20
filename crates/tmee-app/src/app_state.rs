@@ -10,20 +10,37 @@
 //! saved device is tried as is.
 //!
 //! Finishing rule: after `stop` (or an auto-stop) the meeting is still being finalized in the
-//! background (encoding). `is_finishing` stays true until its `SessionEvent::Finalized` was seen
-//! by `poll` (or the session's event channel closed), so the app can wait for it before quitting.
+//! background (encoding) and its live transcript is being finished (last finals, translations,
+//! `transcript.json`) on a `tmee-live-finish` thread. `is_finishing` stays true until both its
+//! `SessionEvent::Finalized` (or the session's event channel closed) and the transcript's
+//! `LiveEvent::Saved` were seen by `poll`, so the app can wait for them before quitting.
+//!
+//! Live transcript: each recording stores its languages (the meeting language, and the user
+//! language as `translate_to` when translation is on and the primary subtags differ) and, when
+//! the live transcript is on, runs a `LiveTranscript` over the session's bus. Its events reach the
+//! UI as `AppEvent::Live`; those of a stopped meeting still finishing are forwarded only while no
+//! newer recording runs (they carry no meeting id), `TranscriptSaved` always.
+//!
+//! Main thread: every `AppState` method may run on the UI's main thread, so none of them calls
+//! into the Translation framework (which answers through the main queue and would hang there).
+//! The translator is created lazily by the pipeline's translation thread on its first sentence
+//! (`LazyTranslator`); when that fails, every `translate` returns the error and the pipeline
+//! reports it once as `TranslationUnavailable`.
 
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, TryRecvError};
 use tmee_capture::source::{AudioSource, VideoSource};
 use tmee_core::health::HealthWarning;
+use tmee_core::live::{LiveConfig, LiveEvent, LiveTranscript};
 use tmee_core::session::{RecordingSession, SessionConfig, SessionDeps, SessionEvent, Sources};
+use tmee_model::live::{SttEngine, Translator, needs_translation};
 use tmee_model::{AudioPreset, FolderId, MeetingId, TrackKind};
 use tmee_store::Library;
 
-use crate::settings::{CaptureTargetRef, Settings};
+use crate::settings::{CaptureTargetRef, Settings, StartView};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -61,12 +78,24 @@ pub struct MicDevice {
     pub is_default: bool,
 }
 
+/// Speech and translation engines for the live transcript. Production uses Apple's on-device
+/// frameworks; tests inject fakes.
+pub trait LiveFactory: Send + Sync {
+    fn stt(&self) -> Arc<dyn SttEngine>;
+    /// May block for seconds; `AppState` calls it only from a pipeline thread.
+    fn translator(&self, from: &str, to: &str) -> std::result::Result<Arc<dyn Translator>, String>;
+    /// The OS's first preferred language as language[-script] (e.g. `zh-Hans`). Called on the
+    /// main thread: must be quick.
+    fn preferred_language(&self) -> String;
+}
+
 pub struct AppDeps {
     pub library: Library,
     pub settings_path: PathBuf,
     pub sources: Box<dyn SourceFactory>,
     /// Environment for each new session (`SessionDeps::default` in production).
     pub session_deps: Box<dyn Fn() -> SessionDeps>,
+    pub live: Arc<dyn LiveFactory>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,16 +121,60 @@ pub enum AppEvent {
     Finalized { meeting: MeetingId, ok: bool },
     /// Stopping (after the session stopped itself) failed; files written so far stay on disk.
     StopFailed(String),
+    /// From the live transcript of the current recording (or of the stopped one still finishing).
+    Live(LiveEvent),
+    /// The live transcript of this stopped meeting is completely stored.
+    TranscriptSaved(MeetingId),
+}
+
+struct Live {
+    pipeline: LiveTranscript,
+    events: Receiver<LiveEvent>,
 }
 
 struct Active {
     session: RecordingSession,
     events: Receiver<SessionEvent>,
+    live: Option<Live>,
 }
 
+/// A stopped meeting until it is finalized and its transcript saved.
 struct Finishing {
     meeting: MeetingId,
-    events: Receiver<SessionEvent>,
+    /// `None` once `Finalized` was seen (or no session events are left).
+    events: Option<Receiver<SessionEvent>>,
+    /// `None` once `Saved` was seen (or there was no live transcript).
+    live: Option<Receiver<LiveEvent>>,
+}
+
+/// A translator created on its first use, on the calling (pipeline) thread; the result, or the
+/// error, is kept for the rest of the recording.
+struct LazyTranslator {
+    live: Arc<dyn LiveFactory>,
+    from: String,
+    to: String,
+    made: OnceLock<std::result::Result<Arc<dyn Translator>, String>>,
+}
+
+impl Translator for LazyTranslator {
+    fn translate(&self, text: &str) -> std::result::Result<String, String> {
+        match self.made.get_or_init(|| self.live.translator(&self.from, &self.to)) {
+            Ok(t) => t.translate(text),
+            Err(e) => Err(e.clone()),
+        }
+    }
+}
+
+/// Finishes the pipeline on its own thread; returns its events until `Saved`.
+fn finish_live(meeting: &MeetingId, live: Option<Live>) -> Option<Receiver<LiveEvent>> {
+    let Live { pipeline, events } = live?;
+    match std::thread::Builder::new().name("tmee-live-finish".into()).spawn(move || pipeline.finish()) {
+        Ok(_) => Some(events),
+        Err(e) => {
+            eprintln!("tmee: live transcript {meeting}: cannot start the finish thread, its last sentences are lost: {e}");
+            None
+        }
+    }
 }
 
 pub struct AppState {
@@ -110,6 +183,7 @@ pub struct AppState {
     settings: Settings,
     sources: Box<dyn SourceFactory>,
     session_deps: Box<dyn Fn() -> SessionDeps>,
+    live: Arc<dyn LiveFactory>,
     active: Option<Active>,
     finishing: Vec<Finishing>,
     warnings: Vec<HealthWarning>,
@@ -125,6 +199,7 @@ impl AppState {
             settings,
             sources: deps.sources,
             session_deps: deps.session_deps,
+            live: deps.live,
             active: None,
             finishing: Vec::new(),
             warnings: Vec::new(),
@@ -170,6 +245,41 @@ impl AppState {
         self.update(|s| s.permissions_explained = true)
     }
 
+    pub fn set_meeting_language(&mut self, language: String) -> Result<()> {
+        self.update(|s| s.meeting_language = language)
+    }
+
+    /// `None`: follow the OS.
+    pub fn set_user_language(&mut self, language: Option<String>) -> Result<()> {
+        self.update(|s| s.user_language = language)
+    }
+
+    pub fn set_translation_enabled(&mut self, on: bool) -> Result<()> {
+        self.update(|s| s.translation_enabled = on)
+    }
+
+    pub fn set_live_transcript(&mut self, on: bool) -> Result<()> {
+        self.update(|s| s.live_transcript = on)
+    }
+
+    pub fn set_start_view(&mut self, view: StartView) -> Result<()> {
+        self.update(|s| s.start_view = view)
+    }
+
+    pub fn set_captions_bounds(&mut self, bounds: Option<[f32; 4]>) -> Result<()> {
+        self.update(|s| s.captions_bounds = bounds)
+    }
+
+    /// The language translations go to: the saved one, else the OS's preferred language.
+    pub fn user_language(&self) -> String {
+        self.settings.user_language.clone().unwrap_or_else(|| self.live.preferred_language())
+    }
+
+    /// The meeting being recorded.
+    pub fn current_meeting(&self) -> Option<MeetingId> {
+        self.active.as_ref().map(|a| a.session.id().clone())
+    }
+
     /// The folder the next recording goes to: the saved one if it still exists, else the Inbox.
     pub fn target_folder(&self) -> FolderId {
         match &self.settings.folder {
@@ -211,8 +321,28 @@ impl AppState {
             None => (None, None),
         };
         let cfg = SessionConfig { folder: self.target_folder(), title: meeting_title(), preset: s.preset, video: video_kind };
+        let (preset, meeting_language, live_on) = (s.preset, s.meeting_language.clone(), s.live_transcript);
+        let user_language = self.user_language();
+        let translate_to = (s.translation_enabled && needs_translation(&meeting_language, &user_language)).then_some(user_language);
         let session = RecordingSession::start_with_deps(&self.lib, cfg, Sources { audio, video }, (self.session_deps)())?;
         let events = session.events();
+        let id = session.id().clone();
+        if let Err(e) = self.lib.set_meeting_languages(&id, &meeting_language, translate_to.as_deref()) {
+            eprintln!("tmee: meeting {id}: cannot store its languages: {e}");
+        }
+        let live = live_on.then(|| {
+            let tracks = match preset {
+                AudioPreset::SystemAndMic => vec![TrackKind::System, TrackKind::Mic],
+                AudioPreset::MicOnly => vec![TrackKind::Mic],
+            };
+            let translator = translate_to.map(|to| {
+                let lazy = LazyTranslator { live: self.live.clone(), from: meeting_language.clone(), to, made: OnceLock::new() };
+                Arc::new(lazy) as Arc<dyn Translator>
+            });
+            let cfg = LiveConfig { meeting: id.clone(), preset, locale: meeting_language, tracks };
+            let pipeline = LiveTranscript::start(self.lib.clone(), &session.bus(), session.media_clock(), cfg, self.live.stt(), Ok(translator));
+            Live { events: pipeline.events(), pipeline }
+        });
         // Reported only once the recording really runs.
         if let Some(using) = mic_fallback {
             self.pending.push(AppEvent::MicFallback { using });
@@ -221,7 +351,7 @@ impl AppState {
             self.pending.push(AppEvent::VideoFailed(reason));
         }
         self.warnings.clear();
-        self.active = Some(Active { session, events });
+        self.active = Some(Active { session, events, live });
         Ok(())
     }
 
@@ -239,10 +369,27 @@ impl AppState {
 
     /// Stops the recording. Finalization continues in the background (see `is_finishing`).
     pub fn stop(&mut self) -> Result<MeetingId> {
-        let a = self.active.take().ok_or(Error::NotRecording)?;
-        let id = a.session.stop()?;
-        self.finishing.push(Finishing { meeting: id.clone(), events: a.events });
-        Ok(id)
+        let Active { session, events, live } = self.active.take().ok_or(Error::NotRecording)?;
+        let meeting = session.id().clone();
+        let stopped = session.stop();
+        // After the stop: no more frames arrive, and the queued ones are still transcribed.
+        let live = finish_live(&meeting, live);
+        match stopped {
+            Ok(id) => {
+                self.push_finishing(id.clone(), Some(events), live);
+                Ok(id)
+            }
+            Err(e) => {
+                self.push_finishing(meeting, None, live);
+                Err(e.into())
+            }
+        }
+    }
+
+    fn push_finishing(&mut self, meeting: MeetingId, events: Option<Receiver<SessionEvent>>, live: Option<Receiver<LiveEvent>>) {
+        if events.is_some() || live.is_some() {
+            self.finishing.push(Finishing { meeting, events, live });
+        }
     }
 
     pub fn status(&self) -> RecorderStatus {
@@ -258,12 +405,13 @@ impl AppState {
         &self.warnings
     }
 
-    /// A stopped meeting is still being finalized.
+    /// A stopped meeting is still being finalized or its transcript saved.
     pub fn is_finishing(&self) -> bool {
         !self.finishing.is_empty()
     }
 
-    /// Drains session events. Call it regularly (the UI does a few times per second).
+    /// Drains session and live transcript events. Call it regularly (the UI does a few times per
+    /// second).
     pub fn poll(&mut self) -> Vec<AppEvent> {
         let mut out = std::mem::take(&mut self.pending);
         let mut ended = None;
@@ -291,35 +439,78 @@ impl AppState {
                     Err(_) => break,
                 }
             }
+            if let Some(live) = &a.live {
+                out.extend(live.events.try_iter().map(AppEvent::Live));
+            }
         }
         if let Some(finalized) = ended
-            && let Some(a) = self.active.take()
+            && let Some(Active { session, events, live }) = self.active.take()
         {
-            match a.session.stop() {
+            let meeting = session.id().clone();
+            let stopped = session.stop();
+            let live = finish_live(&meeting, live);
+            match stopped {
                 Ok(id) => {
                     out.push(AppEvent::AutoStopped(id.clone()));
-                    match finalized {
-                        Some(ok) => out.push(AppEvent::Finalized { meeting: id, ok }),
-                        None => self.finishing.push(Finishing { meeting: id, events: a.events }),
-                    }
+                    let events = match finalized {
+                        Some(ok) => {
+                            out.push(AppEvent::Finalized { meeting: id.clone(), ok });
+                            None
+                        }
+                        None => Some(events),
+                    };
+                    self.push_finishing(id, events, live);
                 }
                 Err(e) => {
                     eprintln!("tmee: recording stopped itself with an error: {e}");
                     out.push(AppEvent::StopFailed(e.to_string()));
+                    self.push_finishing(meeting, None, live);
                 }
             }
         }
-        self.finishing.retain(|f| loop {
-            match f.events.try_recv() {
-                Ok(SessionEvent::Finalized { ok }) => {
-                    out.push(AppEvent::Finalized { meeting: f.meeting.clone(), ok });
-                    break false;
+        // Without a meeting id, a finishing transcript's events would mix into a newer recording's.
+        let forward = self.active.is_none();
+        self.finishing.retain_mut(|f| {
+            if let Some(rx) = &f.events {
+                let done = loop {
+                    match rx.try_recv() {
+                        Ok(SessionEvent::Finalized { ok }) => {
+                            out.push(AppEvent::Finalized { meeting: f.meeting.clone(), ok });
+                            break true;
+                        }
+                        Ok(_) => continue,
+                        Err(TryRecvError::Empty) => break false,
+                        // No `Finalized` will come (stop failed or the session is gone).
+                        Err(TryRecvError::Disconnected) => break true,
+                    }
+                };
+                if done {
+                    f.events = None;
                 }
-                Ok(_) => continue,
-                Err(TryRecvError::Empty) => break true,
-                // No `Finalized` will come (stop failed or the session is gone).
-                Err(TryRecvError::Disconnected) => break false,
             }
+            if let Some(rx) = &f.live {
+                let done = loop {
+                    match rx.try_recv() {
+                        Ok(ev) => {
+                            let saved = ev == LiveEvent::Saved;
+                            if forward {
+                                out.push(AppEvent::Live(ev));
+                            }
+                            if saved {
+                                out.push(AppEvent::TranscriptSaved(f.meeting.clone()));
+                                break true;
+                            }
+                        }
+                        Err(TryRecvError::Empty) => break false,
+                        // The finish thread died before `Saved`.
+                        Err(TryRecvError::Disconnected) => break true,
+                    }
+                };
+                if done {
+                    f.live = None;
+                }
+            }
+            f.events.is_some() || f.live.is_some()
         });
         out
     }
@@ -376,6 +567,27 @@ impl SourceFactory for MacSourceFactory {
             .into_iter()
             .map(|d| MicDevice { uid: d.uid, name: d.name, is_default: d.is_default })
             .collect()
+    }
+}
+
+/// Production speech and translation: Apple's on-device frameworks through TmeeKit.
+#[cfg(target_os = "macos")]
+pub struct MacLiveFactory;
+
+#[cfg(target_os = "macos")]
+impl LiveFactory for MacLiveFactory {
+    fn stt(&self) -> Arc<dyn SttEngine> {
+        Arc::new(tmee_capture::macos::speech::AppleSpeech)
+    }
+
+    /// Translation framework: blocks, and hangs on the main thread.
+    fn translator(&self, from: &str, to: &str) -> std::result::Result<Arc<dyn Translator>, String> {
+        tmee_capture::macos::translate::AppleTranslator::new(from, to).map(|t| Arc::new(t) as Arc<dyn Translator>)
+    }
+
+    /// Only Foundation's `Locale.preferredLanguages`, no Translation framework: safe on main.
+    fn preferred_language(&self) -> String {
+        tmee_capture::macos::translate::preferred_language()
     }
 }
 

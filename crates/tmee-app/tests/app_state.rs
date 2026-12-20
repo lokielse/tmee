@@ -4,13 +4,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tmee_app::app_state::{AppDeps, AppEvent, AppState, MicDevice, RecorderStatus, SourceFactory};
-use tmee_app::settings::{CaptureTargetRef, Settings};
+use tmee_app::app_state::{AppDeps, AppEvent, AppState, LiveFactory, MicDevice, RecorderStatus, SourceFactory};
+use tmee_app::settings::{CaptureTargetRef, Settings, StartView};
 use tmee_capture::caf::read_caf_info;
 use tmee_capture::source::{AudioSource, CaptureError, FakeAudioSource, VideoSource};
 use tmee_core::finalize::Encoder;
 use tmee_core::health::HealthWarning;
+use tmee_core::live::LiveEvent;
 use tmee_core::session::SessionDeps;
+use tmee_model::fake::{FakeStt, FakeTranslator};
+use tmee_model::live::{SttEngine, SttUpdate, Translator};
 use tmee_model::{AudioPreset, TrackKind};
 use tmee_store::Library;
 
@@ -67,18 +70,50 @@ impl SourceFactory for FakeFactory {
     }
 }
 
+#[derive(Clone)]
+struct FakeLive {
+    stt: Arc<FakeStt>,
+    preferred: String,
+    /// `(from, to)` of every translator made.
+    translators: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl Default for FakeLive {
+    fn default() -> Self {
+        FakeLive { stt: Arc::new(FakeStt::new()), preferred: "zh-Hans".into(), translators: Arc::default() }
+    }
+}
+
+impl LiveFactory for FakeLive {
+    fn stt(&self) -> Arc<dyn SttEngine> {
+        self.stt.clone()
+    }
+    fn translator(&self, from: &str, to: &str) -> Result<Arc<dyn Translator>, String> {
+        self.translators.lock().unwrap().push((from.into(), to.into()));
+        Ok(Arc::new(FakeTranslator::new()))
+    }
+    fn preferred_language(&self) -> String {
+        self.preferred.clone()
+    }
+}
+
 struct Env {
     _dir: tempfile::TempDir,
     lib: Library,
     settings_path: PathBuf,
     factory: FakeFactory,
+    live: FakeLive,
 }
 
 fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(&dir.path().join("tmee.sqlite"), &dir.path().join("media")).unwrap();
     let settings_path = dir.path().join("settings.json");
-    Env { _dir: dir, lib, settings_path, factory: FakeFactory::default() }
+    Env { _dir: dir, lib, settings_path, factory: FakeFactory::default(), live: FakeLive::default() }
+}
+
+fn spoken(text: &str, start_s: f64) -> SttUpdate {
+    SttUpdate { is_final: true, text: text.into(), start_s, end_s: start_s + 0.5 }
 }
 
 fn quiet_deps() -> SessionDeps {
@@ -90,7 +125,13 @@ fn app(e: &Env) -> AppState {
 }
 
 fn app_with(e: &Env, session_deps: Box<dyn Fn() -> SessionDeps>) -> AppState {
-    AppState::new(AppDeps { library: e.lib.clone(), settings_path: e.settings_path.clone(), sources: Box::new(e.factory.clone()), session_deps })
+    AppState::new(AppDeps {
+        library: e.lib.clone(),
+        settings_path: e.settings_path.clone(),
+        sources: Box::new(e.factory.clone()),
+        session_deps,
+        live: Arc::new(e.live.clone()),
+    })
 }
 
 /// Copies the CAF after a delay, so `Finalized` comes well after `Stopped`.
@@ -413,4 +454,158 @@ fn quit_waits_for_finishing_but_not_past_the_deadline() {
     assert!(!quit_ready(RecorderStatus::Idle, true, QUIT_DEADLINE - Duration::from_millis(1)));
     assert!(quit_ready(RecorderStatus::Idle, true, QUIT_DEADLINE));
     assert!(quit_ready(rec, true, QUIT_DEADLINE + Duration::from_secs(1)));
+}
+
+/// Polls until `done` holds for the collected events (or 5 s).
+fn poll_until(app: &mut AppState, done: impl Fn(&[AppEvent]) -> bool) -> Vec<AppEvent> {
+    let mut events = Vec::new();
+    for _ in 0..250 {
+        events.extend(app.poll());
+        if done(&events) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    events
+}
+
+fn live_events(events: &[AppEvent]) -> Vec<&LiveEvent> {
+    events.iter().filter_map(|ev| if let AppEvent::Live(l) = ev { Some(l) } else { None }).collect()
+}
+
+#[test]
+fn recording_starts_live_pipeline_with_languages() {
+    let mut e = env();
+    e.live.stt = Arc::new(FakeStt::new().script(vec![spoken("Hello everyone.", 0.0)]));
+    let mut app = app(&e);
+    assert_eq!(app.user_language(), "zh-Hans", "follows the OS when not set");
+    assert_eq!(app.current_meeting(), None);
+    app.start_recording().unwrap();
+    let id = app.current_meeting().expect("recording");
+
+    let m = e.lib.meeting(&id).unwrap();
+    assert_eq!(m.language.as_deref(), Some("en-US"));
+    assert_eq!(m.translate_to.as_deref(), Some("zh-Hans"));
+
+    let events = poll_until(&mut app, |evs| live_events(evs).iter().any(|l| matches!(l, LiveEvent::Translated { .. })));
+    let live = live_events(&events);
+    assert!(live.contains(&&LiveEvent::Listening), "events: {events:?}");
+    let Some(LiveEvent::Final(seg)) = live.iter().find(|l| matches!(l, LiveEvent::Final(_))) else { panic!("no final: {events:?}") };
+    assert_eq!(seg.meeting, id);
+    assert_eq!(seg.text, "Hello everyone.");
+    assert!(live.contains(&&LiveEvent::Translated { id: seg.id.clone(), text: "[zh] Hello everyone.".into() }), "events: {events:?}");
+    assert_eq!(*e.live.translators.lock().unwrap(), vec![("en-US".to_owned(), "zh-Hans".to_owned())]);
+
+    assert_eq!(app.stop().unwrap(), id);
+    assert_eq!(app.current_meeting(), None);
+    let events = poll_until_settled(&mut app);
+    assert!(events.contains(&AppEvent::TranscriptSaved(id.clone())), "events: {events:?}");
+    // Both tracks' streams run the script.
+    let tracks: Vec<_> = e.lib.segments(&id).unwrap().into_iter().map(|s| s.track).collect();
+    assert!(tracks.len() == 2 && tracks.contains(&TrackKind::Mic) && tracks.contains(&TrackKind::System), "tracks: {tracks:?}");
+}
+
+#[test]
+fn same_language_disables_translation() {
+    let mut e = env();
+    e.live.stt = Arc::new(FakeStt::new().script(vec![spoken("Hello.", 0.0)]));
+    let mut app = app(&e);
+    app.set_user_language(Some("en-GB".into())).unwrap();
+    assert_eq!(app.user_language(), "en-GB");
+    app.start_recording().unwrap();
+    let id = app.current_meeting().unwrap();
+    let m = e.lib.meeting(&id).unwrap();
+    assert_eq!(m.language.as_deref(), Some("en-US"));
+    assert_eq!(m.translate_to, None);
+    poll_until(&mut app, |evs| live_events(evs).iter().any(|l| matches!(l, LiveEvent::Final(_))));
+    app.stop().unwrap();
+    let events = poll_until_settled(&mut app);
+    assert!(!live_events(&events).iter().any(|l| matches!(l, LiveEvent::Translated { .. } | LiveEvent::TranslationUnavailable(_))));
+    assert!(e.live.translators.lock().unwrap().is_empty());
+
+    // Translation switched off: a different language still is not translated.
+    app.set_user_language(None).unwrap();
+    app.set_translation_enabled(false).unwrap();
+    app.start_recording().unwrap();
+    let id = app.current_meeting().unwrap();
+    assert_eq!(e.lib.meeting(&id).unwrap().translate_to, None);
+    app.stop().unwrap();
+    poll_until_settled(&mut app);
+    assert!(e.live.translators.lock().unwrap().is_empty());
+}
+
+#[test]
+fn live_off_starts_no_pipeline() {
+    let e = env();
+    let mut app = app(&e);
+    app.set_live_transcript(false).unwrap();
+    app.start_recording().unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    let id = app.stop().unwrap();
+    let events = poll_until_settled(&mut app);
+    assert!(live_events(&events).is_empty(), "events: {events:?}");
+    assert!(!events.contains(&AppEvent::TranscriptSaved(id.clone())));
+    assert_eq!(e.live.stt.pushed_frames(), 0);
+    assert_eq!(e.lib.meeting(&id).unwrap().language.as_deref(), Some("en-US"), "languages are stored anyway");
+}
+
+#[test]
+fn finishing_waits_for_transcript() {
+    let mut e = env();
+    e.live.stt = Arc::new(FakeStt::new().slow_finish(Duration::from_millis(300)));
+    let mut app = app(&e);
+    app.start_recording().unwrap();
+    poll_until(&mut app, |evs| live_events(evs).contains(&&LiveEvent::Listening));
+    let id = app.stop().unwrap();
+
+    let mut finalized = false;
+    let mut saved = false;
+    for _ in 0..250 {
+        for ev in app.poll() {
+            match ev {
+                AppEvent::Finalized { .. } => finalized = true,
+                AppEvent::TranscriptSaved(m) => {
+                    assert_eq!(m, id);
+                    saved = true;
+                }
+                _ => {}
+            }
+        }
+        if saved {
+            break;
+        }
+        assert!(app.is_finishing(), "finishing until the transcript is saved (finalized: {finalized})");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(finalized && saved);
+    assert!(!app.is_finishing());
+}
+
+#[test]
+fn old_settings_file_loads_with_new_defaults() {
+    let e = env();
+    std::fs::write(
+        &e.settings_path,
+        br#"{"preset":"mic_only","mic_device_uid":null,"video":null,"folder":null,"hotkey":"Ctrl+Alt+Cmd+R","reminder_enabled":false,"permissions_explained":true}"#,
+    )
+    .unwrap();
+    let s = Settings::load(&e.settings_path);
+    assert_eq!(s.preset, AudioPreset::MicOnly);
+    assert!(!s.reminder_enabled && s.permissions_explained);
+    assert_eq!(s.meeting_language, "en-US");
+    assert_eq!(s.user_language, None);
+    assert!(s.translation_enabled && s.live_transcript);
+    assert_eq!(s.start_view, StartView::Captions);
+    assert_eq!(s.captions_bounds, None);
+
+    let mut app = app(&e);
+    app.set_meeting_language("de-DE".into()).unwrap();
+    app.set_start_view(StartView::MenuBarOnly).unwrap();
+    app.set_captions_bounds(Some([10.0, 20.0, 600.0, 120.0])).unwrap();
+    let json = std::fs::read_to_string(&e.settings_path).unwrap();
+    assert!(json.contains(r#""start_view": "menu_bar_only""#), "{json}");
+    let loaded = Settings::load(&e.settings_path);
+    assert_eq!(loaded.meeting_language, "de-DE");
+    assert_eq!(loaded.captions_bounds, Some([10.0, 20.0, 600.0, 120.0]));
+    assert_eq!(&loaded, app.settings());
 }

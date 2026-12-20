@@ -20,6 +20,8 @@ pub struct FakeStt {
     die_after_script: bool,
     /// Reports progress 0.5 and sleeps this long before preparing succeeds or fails.
     install: Option<std::time::Duration>,
+    /// Streams' `finish` sleeps this long first.
+    finish_delay: Option<std::time::Duration>,
 }
 
 impl FakeStt {
@@ -48,6 +50,12 @@ impl FakeStt {
     /// and `finish` fails.
     pub fn die_after_script(mut self) -> Self {
         self.die_after_script = true;
+        self
+    }
+
+    /// Streams' `finish` blocks for `d` before flushing, like a busy analyzer.
+    pub fn slow_finish(mut self, d: std::time::Duration) -> Self {
+        self.finish_delay = Some(d);
         self
     }
 
@@ -93,6 +101,7 @@ impl SttEngine for FakeStt {
             channels: channels.max(1) as u64,
             carry: 0,
             tail: None,
+            finish_delay: self.finish_delay,
         }))
     }
 
@@ -117,6 +126,7 @@ struct FakeStream {
     carry: u64,
     /// The last emitted update while it is volatile; `finish` sends it again as a final.
     tail: Option<SttUpdate>,
+    finish_delay: Option<std::time::Duration>,
 }
 
 impl SttStream for FakeStream {
@@ -144,6 +154,9 @@ impl SttStream for FakeStream {
 
     /// Like the real engine, a trailing volatile result becomes a final.
     fn finish(self: Box<Self>) -> Result<(), String> {
+        if let Some(d) = self.finish_delay {
+            std::thread::sleep(d);
+        }
         let Some(tx) = self.tx else { return Err("speech analyzer died".into()) };
         if let Some(u) = self.tail {
             let _ = tx.send(SttUpdate { is_final: true, ..u });
