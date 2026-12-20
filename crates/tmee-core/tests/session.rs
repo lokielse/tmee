@@ -591,7 +591,8 @@ fn stop_finalizes_in_background() {
     let mut finalized = false;
     while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
         match events.recv_timeout(left) {
-            Ok(SessionEvent::Finalized) => {
+            Ok(SessionEvent::Finalized { ok }) => {
+                assert!(ok);
                 finalized = true;
                 break;
             }
@@ -630,7 +631,7 @@ fn default_deps_encode_to_aac() {
     sleep(Duration::from_secs(1));
     let id = s.stop().unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while !matches!(events.recv_deadline(deadline), Ok(SessionEvent::Finalized) | Err(_)) {}
+    while !matches!(events.recv_deadline(deadline), Ok(SessionEvent::Finalized { .. }) | Err(_)) {}
     assert_eq!(l.meeting(&id).unwrap().status, MeetingStatus::Ready);
     let dir = l.meeting_dir(&id);
     for t in l.tracks(&id).unwrap() {
@@ -638,4 +639,51 @@ fn default_deps_encode_to_aac() {
         let ms = tmee_capture::macos::media_duration_ms(&dir.join(&t.file_name)).unwrap();
         assert!((800..=1_200).contains(&ms), "{}: {ms} ms", t.file_name);
     }
+}
+
+/// Holds the source's bus until the test opens the gate, then starts the inner fake on it.
+struct GatedSource {
+    inner: Arc<Mutex<FakeAudioSource>>,
+    bus: Arc<Mutex<Option<tmee_model::bus::FrameBus>>>,
+}
+impl AudioSource for GatedSource {
+    fn kind(&self) -> TrackKind {
+        self.inner.lock().unwrap().kind()
+    }
+    fn format(&self) -> (u32, u16) {
+        self.inner.lock().unwrap().format()
+    }
+    fn start(&mut self, bus: tmee_model::bus::FrameBus) -> Result<(), CaptureError> {
+        *self.bus.lock().unwrap() = Some(bus);
+        Ok(())
+    }
+    fn stop(&mut self) -> Result<(), CaptureError> {
+        self.inner.lock().unwrap().stop()
+    }
+}
+
+#[test]
+fn first_frame_registration_failure_is_retried_at_stop() {
+    let (d, l) = lib();
+    let inner = Arc::new(Mutex::new(FakeAudioSource::new(TrackKind::Mic, 48_000, 1, 480, Duration::from_millis(10))));
+    let bus = Arc::new(Mutex::new(None));
+    let src = GatedSource { inner: inner.clone(), bus: bus.clone() };
+    let s = start_caf(&l, cfg(&l, None), Sources { audio: vec![Box::new(src)], video: None }).unwrap();
+    // Another connection holds the write lock, so the first-frame registration fails (busy).
+    let blocker = rusqlite::Connection::open(d.path().join("tmee.sqlite")).unwrap();
+    blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    sleep(Duration::from_millis(300));
+    let gate = bus.lock().unwrap().clone().unwrap();
+    inner.lock().unwrap().start(gate).unwrap();
+    let rx = s.events();
+    let started = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert_eq!(started, SessionEvent::TrackStarted(TrackKind::Mic), "TrackStarted is still emitted");
+    blocker.execute_batch("ROLLBACK").unwrap();
+    assert!(l.tracks(s.id()).unwrap().is_empty(), "registration failed while locked");
+    let id = s.stop().unwrap();
+    assert_eq!(l.meeting(&id).unwrap().status, MeetingStatus::Ready, "a first-frame store error does not fail the stop");
+    let t = l.tracks(&id).unwrap();
+    assert_eq!(t.len(), 1);
+    // The retry keeps the first frame's offset (~300 ms), not the 0 used for silent tracks.
+    assert!((250..600).contains(&t[0].start_offset_ms), "offset {}", t[0].start_offset_ms);
 }

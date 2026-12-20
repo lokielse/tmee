@@ -140,16 +140,22 @@ impl Library {
 
     /// Points a registered track at another file in the meeting directory (e.g. `mic.caf` →
     /// `mic.m4a` after encoding). `NotFound` if the meeting has no track of that kind.
+    ///
+    /// Committed only after `meeting.json` was rewritten: on any error neither changed, so the
+    /// caller can trust that the record still points at the old file.
     pub fn update_track_file(&self, id: &MeetingId, kind: TrackKind, file_name: &str) -> Result<()> {
-        let conn = self.conn();
-        let n = conn.execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
             "UPDATE tracks SET file_name = ?3 WHERE meeting_id = ?1 AND kind = ?2",
             params![id.0, kind.as_str(), file_name],
         )?;
         if n == 0 {
             return Err(Error::NotFound(format!("{} track of meeting {id}", kind.as_str())));
         }
-        self.write_json_locked(&conn, id)
+        self.write_json_locked(&tx, id)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn tracks(&self, id: &MeetingId) -> Result<Vec<TrackRecord>> {

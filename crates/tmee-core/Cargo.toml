@@ -13,5 +13,6 @@ tmee-store = { path = "../tmee-store" }
 tmee-capture = { path = "../tmee-capture" }
 
 [dev-dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"
 tmee-capture = { path = "../tmee-capture", features = ["test-util"] }

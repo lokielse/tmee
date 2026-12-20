@@ -386,6 +386,7 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "libc",
+ "rusqlite",
  "tempfile",
  "thiserror",
  "tmee-capture",

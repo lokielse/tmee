@@ -2,8 +2,12 @@
 //!
 //! Finalize rule: each registered audio track whose file is `<kind>.caf` is encoded to
 //! `<kind>.m4a`. The result is accepted only if its playable duration is within 1 % of the CAF's
-//! (never less than [`MIN_TOLERANCE_MS`], one AAC packet, for very short tracks). Then the track
-//! record is pointed at the `.m4a` and only after that is the CAF deleted. Any encoder failure
+//! (never less than [`MIN_TOLERANCE_MS`], one AAC packet, for very short tracks). The `.m4a` is
+//! fsynced, then the track record is pointed at it, and only after that is the CAF deleted. If the
+//! store update fails, the store is re-read and the file it points at is never deleted. A record on
+//! `.m4a` with its CAF still present (interrupted before the delete) is verified again: a matching
+//! `.m4a` lets the CAF go; a damaged one is deleted, the record goes back to the CAF and it is
+//! encoded again. Any encoder failure
 //! (error or wrong duration) keeps the CAF as the track's file (it is playable), deletes the bad
 //! `.m4a` and is logged; it never fails the meeting. An empty CAF is kept as is.
 //!
@@ -104,24 +108,48 @@ impl Finalizer {
             if !AUDIO_KINDS.contains(&t.kind) {
                 continue;
             }
-            let caf = dir.join(format!("{}.caf", t.kind.as_str()));
+            let caf_name = format!("{}.caf", t.kind.as_str());
             let m4a_name = format!("{}.m4a", t.kind.as_str());
+            let (caf, m4a) = (dir.join(&caf_name), dir.join(&m4a_name));
             if t.file_name == m4a_name {
-                // Interrupted between the store update and the delete: the m4a was verified already.
-                remove_if_exists(&caf);
+                if !caf.exists() {
+                    continue;
+                }
+                // Interrupted between the store update and the CAF delete. The m4a was verified,
+                // but power loss may still have lost data the disk never got: check it again.
+                match read_caf_info(&caf) {
+                    Err(e) => {
+                        eprintln!("tmee: finalize {id}: cannot read leftover {caf_name} ({e}); keeping both files");
+                        continue;
+                    }
+                    Ok(info) if self.duration_matches(&m4a, info.duration_ms()) => {
+                        remove_if_exists(&caf);
+                        continue;
+                    }
+                    Ok(_) => {
+                        eprintln!("tmee: finalize {id}: {m4a_name} is damaged; restoring {caf_name}");
+                        self.lib.update_track_file(id, t.kind, &caf_name)?;
+                        remove_if_exists(&m4a);
+                        // Falls through: encode it again.
+                    }
+                }
+            } else if t.file_name != caf_name {
                 continue;
             }
-            if dir.join(&t.file_name) != caf {
-                continue;
-            }
-            self.encode_track(id, &t, &caf, &dir.join(&m4a_name), &m4a_name)?;
+            self.encode_track(id, t.kind, &caf, &m4a, &m4a_name)?;
         }
         Ok(())
     }
 
+    /// True when `path` plays for `expected_ms` within the tolerance (1 %, at least `MIN_TOLERANCE_MS`).
+    fn duration_matches(&self, path: &Path, expected_ms: u64) -> bool {
+        let tolerance = (expected_ms / 100).max(MIN_TOLERANCE_MS);
+        self.enc.duration_ms(path).is_some_and(|d| d.abs_diff(expected_ms) <= tolerance)
+    }
+
     /// `Err` only for a store failure; encoder problems are logged and keep the CAF.
-    fn encode_track(&self, id: &MeetingId, t: &TrackRecord, caf: &Path, m4a: &Path, m4a_name: &str) -> Result<()> {
-        let kind = t.kind.as_str();
+    fn encode_track(&self, id: &MeetingId, track: TrackKind, caf: &Path, m4a: &Path, m4a_name: &str) -> Result<()> {
+        let kind = track.as_str();
         let info = match read_caf_info(caf) {
             Ok(i) => i,
             Err(e) => {
@@ -133,21 +161,32 @@ impl Finalizer {
             return Ok(());
         }
         let expected = info.duration_ms();
-        let verified = self.enc.encode(caf, m4a, info.channels).and_then(|_| {
-            let got = self.enc.duration_ms(m4a);
-            let tolerance = (expected / 100).max(MIN_TOLERANCE_MS);
-            match got {
-                Some(d) if d.abs_diff(expected) <= tolerance => Ok(()),
-                _ => Err(Error::Invalid(format!("encoded duration {got:?} ms, expected {expected} ms"))),
-            }
-        });
+        remove_if_exists(m4a); // a partial output from an interrupted earlier run
+        let verified = self
+            .enc
+            .encode(caf, m4a, info.channels)
+            .and_then(|_| match self.duration_matches(m4a, expected) {
+                true => Ok(()),
+                false => Err(Error::Invalid(format!("encoded duration {:?} ms, expected {expected} ms", self.enc.duration_ms(m4a)))),
+            })
+            // Durable before the store points at it, so a power loss cannot leave the record on a
+            // truncated file.
+            .and_then(|_| Ok(std::fs::File::open(m4a)?.sync_all()?));
         if let Err(e) = verified {
             eprintln!("tmee: finalize {id}: encoding {kind} failed ({e}); keeping the CAF");
             remove_if_exists(m4a);
             return Ok(());
         }
-        if let Err(e) = self.lib.update_track_file(id, t.kind, m4a_name) {
-            remove_if_exists(m4a);
+        if let Err(e) = self.lib.update_track_file(id, track, m4a_name) {
+            // Decide by what the store actually says: never delete the file the record points at.
+            let points_to_m4a = self
+                .lib
+                .tracks(id)
+                .map(|ts| ts.iter().any(|x| x.kind == track && x.file_name == m4a_name))
+                .unwrap_or(true);
+            if !points_to_m4a {
+                remove_if_exists(m4a);
+            }
             return Err(e.into());
         }
         remove_if_exists(caf);
@@ -216,6 +255,8 @@ fn recover_one(lib: &Library, f: &Finalizer, m: &tmee_store::Meeting) -> Result<
             lib.clear_video(&m.id)?;
         }
     }
+    // A meeting interrupted while finalizing keeps the duration measured at stop.
+    let duration_ms = m.duration_ms.unwrap_or(duration_ms);
     let ended_at = m.ended_at.unwrap_or(m.started_at + duration_ms as i64);
     lib.finish_meeting(&m.id, ended_at, duration_ms)?;
     lib.set_status(&m.id, MeetingStatus::Recovered)?;

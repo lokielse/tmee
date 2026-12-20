@@ -224,3 +224,77 @@ fn aac_encode_real_file_duration_matches() {
     assert!(AacEncoder.encode(&d.path().join("missing.caf"), &bad, 1).is_err());
     assert!(!bad.exists());
 }
+
+/// Interrupted after the store said `.m4a` but before the CAF was deleted.
+fn m4a_recorded_with_leftover_caf(l: &Library, m4a: &[u8]) -> MeetingId {
+    let id = meeting(l, None);
+    let dir = l.meeting_dir(&id);
+    write_caf(&dir.join("mic.caf"), 1.0, 1);
+    std::fs::write(dir.join("mic.m4a"), m4a).unwrap();
+    l.add_track(&id, TrackRecord { kind: TrackKind::Mic, file_name: "mic.m4a".into(), start_offset_ms: 0, sample_rate: 48_000, channels: 1 }).unwrap();
+    l.set_status(&id, MeetingStatus::Finalizing).unwrap();
+    id
+}
+
+#[test]
+fn leftover_caf_is_removed_only_when_the_m4a_is_good() {
+    let (_d, l) = lib();
+    // Good m4a (CopyEncoder's "m4a" is a CAF copy, so its duration matches).
+    let good = m4a_recorded_with_leftover_caf(&l, b"");
+    let dir = l.meeting_dir(&good);
+    std::fs::copy(dir.join("mic.caf"), dir.join("mic.m4a")).unwrap();
+    Finalizer::new(l.clone(), Arc::new(CopyEncoder)).finalize(&good).unwrap();
+    assert_eq!(file_of(&l, &good, TrackKind::Mic), "mic.m4a");
+    assert!(dir.join("mic.m4a").exists());
+    assert!(!dir.join("mic.caf").exists());
+
+    // Truncated m4a (power loss before it reached the disk): the CAF is the only good copy.
+    let bad = m4a_recorded_with_leftover_caf(&l, b"trunc");
+    let dir = l.meeting_dir(&bad);
+    Finalizer::new(l.clone(), Arc::new(FailEncoder)).finalize(&bad).unwrap();
+    assert_eq!(file_of(&l, &bad, TrackKind::Mic), "mic.caf", "record reverted to the CAF");
+    assert_eq!(read_caf(&dir.join("mic.caf")).unwrap().samples.len(), 48_000);
+    assert!(!dir.join("mic.m4a").exists(), "bad m4a deleted");
+
+    // With a working encoder the reverted track is encoded again.
+    let again = m4a_recorded_with_leftover_caf(&l, b"trunc");
+    let dir = l.meeting_dir(&again);
+    Finalizer::new(l.clone(), Arc::new(CopyEncoder)).finalize(&again).unwrap();
+    assert_eq!(file_of(&l, &again, TrackKind::Mic), "mic.m4a");
+    assert_eq!(read_caf_info(&dir.join("mic.m4a")).unwrap().frames, 48_000);
+    assert!(!dir.join("mic.caf").exists());
+}
+
+#[test]
+fn partial_m4a_with_caf_record_is_reencoded() {
+    let (_d, l) = lib();
+    let id = finished_meeting(&l);
+    let dir = l.meeting_dir(&id);
+    std::fs::write(dir.join("mic.m4a"), b"partial").unwrap();
+    Finalizer::new(l.clone(), Arc::new(CopyEncoder)).finalize(&id).unwrap();
+    assert_eq!(file_of(&l, &id, TrackKind::Mic), "mic.m4a");
+    assert_eq!(read_caf_info(&dir.join("mic.m4a")).unwrap().frames, 48_000);
+    assert!(!dir.join("mic.caf").exists());
+}
+
+#[test]
+fn recover_interrupted_is_idempotent() {
+    let (_d, l) = lib();
+    let id = meeting(&l, None);
+    write_caf(&l.meeting_dir(&id).join("mic.caf"), 1.0, 1);
+    let f = Finalizer::new(l.clone(), Arc::new(FailEncoder));
+    assert_eq!(recover_interrupted(&l, &f).unwrap(), vec![id.clone()]);
+    let (m1, t1) = (l.meeting(&id).unwrap(), l.tracks(&id).unwrap());
+    assert!(recover_interrupted(&l, &f).unwrap().is_empty());
+    assert_eq!((l.meeting(&id).unwrap(), l.tracks(&id).unwrap()), (m1, t1));
+}
+
+#[test]
+fn recovery_keeps_duration_of_a_finished_meeting() {
+    let (_d, l) = lib();
+    let id = finished_meeting(&l); // duration_ms 1000 recorded at stop, CAFs are 1 s
+    l.finish_meeting(&id, 2_000, 1_050).unwrap();
+    recover_interrupted(&l, &Finalizer::new(l.clone(), Arc::new(FailEncoder))).unwrap();
+    let m = l.meeting(&id).unwrap();
+    assert_eq!((m.status, m.duration_ms, m.ended_at), (MeetingStatus::Recovered, Some(1_050), Some(2_000)));
+}

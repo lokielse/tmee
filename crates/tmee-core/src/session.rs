@@ -25,7 +25,7 @@
 //!
 //! Finalize rule: `stop` returns once the files are closed and the meeting is finished, with status
 //! `Finalizing`. A background thread then runs the `Finalizer` (CAF → AAC, status `Ready`) and emits
-//! `SessionEvent::Finalized` when it is done (also after an auto-stop, possibly before `Stopped`).
+//! `SessionEvent::Finalized { ok }` when it is done (also after an auto-stop, possibly before `Stopped`).
 //! With no encoder (`SessionDeps::encoder` = `None`) the CAFs are the final media: the status is
 //! set to `Ready` before `stop` returns and `Finalized` is emitted right away.
 
@@ -85,9 +85,11 @@ pub enum SessionEvent {
     Health(HealthWarning),
     /// The session stopped itself (disk critical); files are finalized. Not sent for a plain `stop()`.
     Stopped,
-    /// Background finalization after stop is done: the meeting is `Ready` with its final media.
-    /// Not sent when stop failed (status `Failed`).
-    Finalized,
+    /// Background finalization after stop is done. `ok`: the meeting is `Ready` and every track
+    /// record points at a playable file (the `.m4a`, or the CAF when encoding failed). `false`: the
+    /// store failed while finalizing (logged); the files are on disk but the status may still be
+    /// `Finalizing` until the next launch's recovery. Not sent when stop failed (status `Failed`).
+    Finalized { ok: bool },
 }
 
 /// Injectable environment of a session; `Default` is the production setup.
@@ -537,23 +539,24 @@ impl Inner {
 fn after_stop(lib: &Library, id: &MeetingId, encoder: Option<Arc<dyn Encoder>>, events: Sender<SessionEvent>) -> Result<()> {
     let Some(enc) = encoder else {
         lib.set_status(id, MeetingStatus::Ready)?;
-        let _ = events.send(SessionEvent::Finalized);
+        let _ = events.send(SessionEvent::Finalized { ok: true });
         return Ok(());
     };
     let finalizer = Finalizer::new(lib.clone(), enc);
     let thread_id = id.clone();
     let thread_events = events.clone();
     let spawned = std::thread::Builder::new().name("tmee-finalizer".into()).spawn(move || {
-        if let Err(e) = finalizer.finalize(&thread_id) {
+        let r = finalizer.finalize(&thread_id);
+        if let Err(e) = &r {
             eprintln!("tmee: finalizing meeting {thread_id} failed: {e}");
         }
-        let _ = thread_events.send(SessionEvent::Finalized);
+        let _ = thread_events.send(SessionEvent::Finalized { ok: r.is_ok() });
     });
     if let Err(e) = spawned {
         // The CAFs are playable: ready without encoding.
         eprintln!("tmee: cannot start the finalizer thread: {e}; keeping the CAFs");
         lib.set_status(id, MeetingStatus::Ready)?;
-        let _ = events.send(SessionEvent::Finalized);
+        let _ = events.send(SessionEvent::Finalized { ok: true });
     }
     Ok(())
 }

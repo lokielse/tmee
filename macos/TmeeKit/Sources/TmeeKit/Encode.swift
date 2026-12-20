@@ -24,6 +24,9 @@ private func encodeAac(_ src: URL, _ dst: URL, _ bitrate: Int) throws {
     try? FileManager.default.removeItem(at: dst)
     // The container (M4A) follows the `.m4a` extension.
     let output = try AVAudioFile(forWriting: dst, settings: settings, commonFormat: format.commonFormat, interleaved: format.isInterleaved)
+    // Writes the trailer (without it the file is not playable) and, on a throw, closes the file
+    // before the caller deletes it.
+    defer { output.close() }
     guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkFrames) else {
         throw EncodeFailure(description: "cannot allocate a PCM buffer")
     }
@@ -32,8 +35,6 @@ private func encodeAac(_ src: URL, _ dst: URL, _ bitrate: Int) throws {
         if buffer.frameLength == 0 { break }
         try output.write(from: buffer)
     }
-    // Writes the trailer; without it the file is not playable.
-    output.close()
 }
 
 /// Synchronous; call it off the main thread. Returns TMEE_OK, or TMEE_ERR_OTHER with no file left at `dst`.

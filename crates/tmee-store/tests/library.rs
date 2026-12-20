@@ -116,6 +116,20 @@ fn update_track_file_renames_one_track() {
 }
 
 #[test]
+fn update_track_file_rolls_back_when_json_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_d, l) = lib();
+    let m = new_meeting(&l, l.inbox(), "a", 1);
+    l.add_track(&m.id, TrackRecord { kind: TrackKind::Mic, file_name: "mic.caf".into(), start_offset_ms: 0, sample_rate: 48000, channels: 1 }).unwrap();
+    let dir = l.meeting_dir(&m.id);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap(); // like a full disk
+    let r = l.update_track_file(&m.id, TrackKind::Mic, "mic.m4a");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(r.is_err());
+    assert_eq!(l.tracks(&m.id).unwrap()[0].file_name, "mic.caf", "database unchanged when meeting.json failed");
+}
+
+#[test]
 fn delete_meeting_removes_dir_and_rows() {
     let (_d, l) = lib();
     let m = new_meeting(&l, l.inbox(), "a", 1);
