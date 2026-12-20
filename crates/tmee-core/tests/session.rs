@@ -88,6 +88,8 @@ impl VideoSource for DyingVideo {
 /// `set_paused` call is recorded in `pauses`.
 struct FileVideo {
     write: bool,
+    /// The duration probe fails (times out) even though the file has content.
+    unreadable: bool,
     dead: Arc<AtomicBool>,
     first_frame_after: Option<Duration>,
     started_ns: u64,
@@ -95,7 +97,7 @@ struct FileVideo {
 }
 impl FileVideo {
     fn new(write: bool, dead: Arc<AtomicBool>) -> Self {
-        Self { write, dead, first_frame_after: None, started_ns: 0, pauses: Arc::default() }
+        Self { write, unreadable: false, dead, first_frame_after: None, started_ns: 0, pauses: Arc::default() }
     }
 }
 impl VideoSource for FileVideo {
@@ -111,6 +113,9 @@ impl VideoSource for FileVideo {
         self.dead.load(Ordering::Relaxed).then(|| "stream stopped".to_string())
     }
     fn recorded_duration_ms(&self, out: &Path) -> Option<u64> {
+        if self.unreadable {
+            return None;
+        }
         std::fs::metadata(out).ok().filter(|m| m.len() > 0).map(|_| 1500)
     }
     fn set_paused(&mut self, paused: bool) {
@@ -758,4 +763,159 @@ fn capture_gap_is_filled_with_silence_so_the_track_matches_wall_time() {
     assert!((secs - elapsed).abs() <= 0.15, "track {secs} s vs wall time {elapsed} s");
     let zeros = mic.samples.iter().filter(|&&v| v == 0).count() as f64 / 48_000.0;
     assert!((zeros - 1.0).abs() <= 0.1, "{zeros} s of silence, expected ~1 s");
+}
+
+/// Publishes real-time frames of exact zeros (a process tap without the permission).
+fn zeros(kind: TrackKind) -> Box<dyn AudioSource> {
+    Box::new(FakeAudioSource::new(kind, 48_000, 2, 480, Duration::from_millis(10)).with_amplitude(0.0))
+}
+
+#[test]
+fn system_digital_silence_while_mic_speaks_reports_blocked() {
+    let (_d, l) = lib();
+    let health = HealthConfig { blocked_after: Duration::from_millis(500), ..HealthConfig::default() };
+    let deps = SessionDeps { health, ..caf_deps() };
+    let sources = Sources { audio: vec![zeros(TrackKind::System), fake(TrackKind::Mic, 1)], video: None };
+    let s = RecordingSession::start_with_deps(&l, cfg(&l, None), sources, deps).unwrap();
+    assert!(wait_for(&s, |e| *e == SessionEvent::Health(HealthWarning::SystemAudioBlocked)));
+    let id = s.stop().unwrap();
+    assert_eq!(l.meeting(&id).unwrap().status, MeetingStatus::Ready);
+}
+
+#[test]
+fn real_system_audio_is_not_reported_blocked() {
+    let (_d, l) = lib();
+    let health = HealthConfig { blocked_after: Duration::from_millis(300), ..HealthConfig::default() };
+    let deps = SessionDeps { health, ..caf_deps() };
+    let sources = Sources { audio: vec![fake(TrackKind::System, 2), fake(TrackKind::Mic, 1)], video: None };
+    let s = RecordingSession::start_with_deps(&l, cfg(&l, None), sources, deps).unwrap();
+    sleep(Duration::from_millis(900));
+    let evs: Vec<_> = s.events().try_iter().collect();
+    assert!(!evs.iter().any(|e| matches!(e, SessionEvent::Health(_))), "{evs:?}");
+    s.stop().unwrap();
+}
+
+/// Declares 48 kHz but publishes 44.1 kHz frames: the writer drops them all.
+struct WrongRateSource(FakeAudioSource);
+impl AudioSource for WrongRateSource {
+    fn kind(&self) -> TrackKind {
+        TrackKind::Mic
+    }
+    fn format(&self) -> (u32, u16) {
+        (48_000, 1)
+    }
+    fn start(&mut self, bus: tmee_model::bus::FrameBus) -> Result<(), CaptureError> {
+        self.0.start(bus)
+    }
+    fn stop(&mut self) -> Result<(), CaptureError> {
+        self.0.stop()
+    }
+}
+
+#[test]
+fn frames_lost_before_the_file_are_reported_once() {
+    let (_d, l) = lib();
+    let mic = WrongRateSource(FakeAudioSource::new(TrackKind::Mic, 44_100, 1, 441, Duration::from_millis(10)));
+    let sources = Sources { audio: vec![fake(TrackKind::System, 2), Box::new(mic)], video: None };
+    let s = start_caf(&l, cfg(&l, None), sources).unwrap();
+    assert!(wait_for(&s, |e| *e == SessionEvent::Health(HealthWarning::FramesDropped(TrackKind::Mic))));
+    sleep(Duration::from_millis(400));
+    assert!(!s.events().try_iter().any(|e| e == SessionEvent::Health(HealthWarning::FramesDropped(TrackKind::Mic))), "reported once");
+    s.stop().unwrap();
+}
+
+/// `start` fails like a device that is gone.
+struct FailingStart(TrackKind);
+impl AudioSource for FailingStart {
+    fn kind(&self) -> TrackKind {
+        self.0
+    }
+    fn format(&self) -> (u32, u16) {
+        (48_000, 1)
+    }
+    fn start(&mut self, _bus: tmee_model::bus::FrameBus) -> Result<(), CaptureError> {
+        Err(CaptureError::DeviceUnavailable("headset is off".into()))
+    }
+    fn stop(&mut self) -> Result<(), CaptureError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn one_failed_audio_source_keeps_recording_the_other() {
+    let (_d, l) = lib();
+    let health = HealthConfig { no_frames_after: Duration::from_millis(300), ..HealthConfig::default() };
+    let deps = SessionDeps { health, ..caf_deps() };
+    let sources = Sources { audio: vec![fake(TrackKind::System, 2), Box::new(FailingStart(TrackKind::Mic))], video: None };
+    let s = RecordingSession::start_with_deps(&l, cfg(&l, None), sources, deps).unwrap();
+    let evs: Vec<_> = s.events().try_iter().collect();
+    assert!(
+        evs.iter().any(|e| matches!(e, SessionEvent::SourceFailed(TrackKind::Mic, r) if r.contains("headset is off"))),
+        "{evs:?}"
+    );
+    sleep(Duration::from_millis(700));
+    let evs: Vec<_> = s.events().try_iter().collect();
+    assert!(!evs.contains(&SessionEvent::Health(HealthWarning::NoFrames(TrackKind::Mic))), "a failed source is not expected: {evs:?}");
+    let id = s.stop().unwrap();
+    let dir = l.meeting_dir(&id);
+    assert!(read_caf(&dir.join("system.caf")).unwrap().samples.len() > 40_000);
+    assert!(!dir.join("mic.caf").exists(), "no empty file for the failed source");
+    let kinds: Vec<_> = l.tracks(&id).unwrap().into_iter().map(|t| t.kind).collect();
+    assert_eq!(kinds, vec![TrackKind::System]);
+    assert_eq!(l.meeting(&id).unwrap().status, MeetingStatus::Ready);
+}
+
+#[test]
+fn failed_start_leaves_no_meeting_behind() {
+    let (_d, l) = lib();
+    let sources = Sources { audio: vec![Box::new(FailingStart(TrackKind::Mic))], video: None };
+    let err = start_caf(&l, cfg(&l, None), sources).err().expect("no audio source started");
+    assert!(matches!(err, tmee_core::Error::Capture(CaptureError::DeviceUnavailable(_))), "{err}");
+    assert!(l.list_meetings(None).unwrap().is_empty(), "no Failed meeting row");
+    let meetings = std::fs::read_dir(l.meeting_dir(&tmee_model::MeetingId::new()).parent().unwrap()).unwrap().count();
+    assert_eq!(meetings, 0, "no meeting directory");
+}
+
+#[test]
+fn unreadable_video_is_kept_as_partial_not_deleted() {
+    let (_d, l) = lib();
+    let mut video = FileVideo::new(true, Arc::new(AtomicBool::new(false)));
+    video.unreadable = true;
+    video.first_frame_after = Some(Duration::from_millis(50));
+    let s = start_caf(
+        &l,
+        cfg(&l, Some(VideoTargetKind::Display)),
+        Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(video)) },
+    )
+    .unwrap();
+    sleep(Duration::from_millis(400));
+    let id = s.stop().unwrap();
+    let dir = l.meeting_dir(&id);
+    assert!(!dir.join("screen.mp4").exists());
+    assert_eq!(std::fs::read(dir.join("screen.partial.mp4")).unwrap(), b"fake video", "never deleted at stop");
+    let m = l.meeting(&id).unwrap();
+    assert!(!m.has_video);
+    assert_eq!(m.status, MeetingStatus::Ready);
+    assert!(l.tracks(&id).unwrap().iter().all(|t| t.kind != TrackKind::Screen), "a partial video is not registered");
+}
+
+#[test]
+fn screen_track_is_registered_at_its_first_frame() {
+    let (_d, l) = lib();
+    let mut video = FileVideo::new(true, Arc::new(AtomicBool::new(false)));
+    video.first_frame_after = Some(Duration::from_millis(200));
+    let s = start_caf(
+        &l,
+        cfg(&l, Some(VideoTargetKind::Display)),
+        Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(video)) },
+    )
+    .unwrap();
+    sleep(Duration::from_millis(600));
+    // Registered while recording, so crash recovery knows the real offset.
+    let tracks = l.tracks(s.id()).unwrap();
+    let screen = tracks.iter().find(|t| t.kind == TrackKind::Screen).expect("screen registered before stop").start_offset_ms;
+    assert!((180..320).contains(&screen), "offset {screen}");
+    let id = s.stop().unwrap();
+    let screens = l.tracks(&id).unwrap().into_iter().filter(|t| t.kind == TrackKind::Screen).count();
+    assert_eq!(screens, 1);
 }

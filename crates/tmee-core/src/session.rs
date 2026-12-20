@@ -6,18 +6,35 @@
 //! frame's host time relative to that instant; a small negative value is allowed. Tracks that never
 //! produced a frame are registered at stop with offset 0.
 //!
-//! Video rule: the screen track is registered at stop. Its `start_offset_ms` is the session-clock
-//! offset of the video's first written frame (the MP4's time zero, `first_frame_host_ns`), falling
-//! back to the instant right before the video source started. Pause/resume also pause the video,
-//! which cuts the paused time from the file like the audio writers do. A video that failed midway is still kept if it has a
-//! playable duration (`VideoSource::recorded_duration_ms` > 0); otherwise its file is deleted and
-//! the meeting is marked as having no video. A video failure never stops audio.
+//! Start rule: every audio source is started; one that fails is dropped (its writer and empty file
+//! removed, `SessionEvent::SourceFailed` emitted) and recording goes on with the others. Only when
+//! no audio source starts (or the files cannot be created) does `start` fail, and then the meeting
+//! row and directory are deleted: nothing was recorded.
 //!
-//! Health rule: the monitor thread feeds a `HealthMonitor` (RMS and frame counts from the frames it
-//! receives, free disk space every 10 s) and emits `SessionEvent::Health`. On `DiskCritical` it
-//! emits that event, then a helper thread stops the session through the normal shutdown path
-//! (files finalized, status `Ready`) and emits `SessionEvent::Stopped`; the owner's `stop()` after
-//! that returns the same outcome. While paused nothing is evaluated.
+//! Video rule: the screen track is registered as soon as the video's first frame is known (the
+//! monitor polls `first_frame_host_ns`), else at stop. Its `start_offset_ms` is the session-clock
+//! offset of that first written frame (the MP4's time zero), falling back to the instant right
+//! before the video source started. Pause/resume also pause the video, which cuts the paused time
+//! from the file like the audio writers do. At stop a video with a playable duration
+//! (`VideoSource::recorded_duration_ms` > 0) is kept, even if it failed midway. Otherwise the
+//! meeting is marked as having no video and the screen track is unregistered; a non-empty file is
+//! never deleted at stop but renamed to `screen.partial.mp4` (the duration probe may just have
+//! timed out), an empty one is removed. A video failure never stops audio.
+//!
+//! Health rule: the monitor thread feeds a `HealthMonitor` (levels and frame counts from the frames
+//! it receives, each writer's failure flag and lost frames (bus queue full or wrong format), free
+//! disk space every 10 s) and emits `SessionEvent::Health`. On `DiskCritical` it emits that event,
+//! then a helper thread stops the session through the normal shutdown path (files finalized,
+//! status `Ready`) and emits `SessionEvent::Stopped`; the owner's `stop()` after that returns the
+//! same outcome. While paused no capture rule is evaluated.
+//!
+//! Pause rule: pause/resume record host-time intervals in every track writer; frames stamped inside
+//! a pause are dropped, so pausing is exact to the frame whatever the queue latency.
+//!
+//! Writer failure rule: a track whose writer failed (disk full, I/O error) stops saving; the other
+//! tracks keep recording. At stop it does not fail the meeting: its CAF (valid up to the failure)
+//! stays registered as is and is not encoded, the other tracks are finalized, status `Ready`; the
+//! error is logged.
 //!
 //! Track registration rule: each audio track is registered in the store at its first frame, so
 //! crash recovery knows its real offset. A store error there never stops capture: it is logged and
@@ -30,7 +47,7 @@
 //! set to `Ready` before `stop` returns and `Finalized` is emitted right away.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
@@ -81,6 +98,8 @@ pub enum SessionEvent {
     VideoFailed(String),
     /// The first audio frame of this track arrived.
     TrackStarted(TrackKind),
+    /// This audio source could not start; the recording goes on without it.
+    SourceFailed(TrackKind, String),
     /// A health rule fired (each warning once until its condition clears).
     Health(HealthWarning),
     /// The session stopped itself (disk critical); files are finalized. Not sent for a plain `stop()`.
@@ -89,6 +108,7 @@ pub enum SessionEvent {
     /// record points at a playable file (the `.m4a`, or the CAF when encoding failed). `false`: the
     /// store failed while finalizing (logged); the files are on disk but the status may still be
     /// `Finalizing` until the next launch's recovery. Not sent when stop failed (status `Failed`).
+    /// A track whose writer failed keeps its CAF and does not make this `false`.
     Finalized { ok: bool },
 }
 
@@ -139,6 +159,8 @@ pub fn writer_queue_capacity(sample_rate: u32) -> usize {
 
 const VIDEO_POLL: Duration = Duration::from_millis(50);
 const SCREEN_FILE: &str = "screen.mp4";
+/// Where an unreadable screen recording is kept at stop.
+pub const PARTIAL_SCREEN_FILE: &str = "screen.partial.mp4";
 
 type SharedVideo = Arc<Mutex<Box<dyn VideoSource>>>;
 
@@ -146,6 +168,15 @@ struct TrackPlan {
     file_name: &'static str,
     sample_rate: u32,
     channels: u16,
+}
+
+/// What the monitor reads from one track writer.
+struct WriterProbe {
+    kind: TrackKind,
+    failed: Arc<AtomicBool>,
+    dropped_mismatch: Arc<AtomicU64>,
+    /// Index of the writer's subscription in `FrameBus::dropped()`.
+    bus_index: usize,
 }
 
 struct MonitorResult {
@@ -256,28 +287,57 @@ impl RecordingSession {
             outcome: None,
         };
 
-        // Any failure from here on tears down what exists and marks the meeting failed.
+        // Any failure from here on tears down what exists and deletes the meeting (nothing recorded).
         let setup = (|| -> Result<()> {
             let mut kinds: Vec<_> = s.plans.keys().copied().collect();
             kinds.sort_by_key(|k| k.as_str());
             // Subscribers, in order: one writer per track, then the monitor.
-            for kind in &kinds {
+            let mut bus_index = HashMap::new();
+            for (i, kind) in kinds.iter().enumerate() {
                 let p = &s.plans[kind];
                 let rx = bus.subscribe_track(writer_queue_capacity(p.sample_rate), *kind);
+                bus_index.insert(*kind, i);
                 let w = TrackWriter::start(&dir.join(p.file_name), p.sample_rate, p.channels, rx)?;
                 s.writers.push((*kind, w));
             }
             let max_rate = s.plans.values().map(|p| p.sample_rate).max().unwrap_or(48_000);
             let mon_rx = bus.subscribe(writer_queue_capacity(max_rate));
             s.video = sources.video.map(|v| Arc::new(Mutex::new(v)));
-            // Captured right before the monitor and sources start (writers, the slow part, are ready).
+            // Captured right before the sources start (writers, the slow part, are ready).
             let clock = SessionClock::new(host_time_now_ns());
             s.clock = Some(clock);
+            s.started = Instant::now();
+            let mut failed = Vec::new();
+            for mut src in sources.audio {
+                match src.start(bus.clone()) {
+                    Ok(()) => s.sources.push(src),
+                    Err(e) => {
+                        let _ = src.stop(); // release anything a partial start acquired
+                        eprintln!("tmee: the {} source failed to start: {e}", src.kind().as_str());
+                        failed.push((src.kind(), e));
+                    }
+                }
+            }
+            if s.sources.is_empty() {
+                return Err(failed.into_iter().next().map(|(_, e)| Error::from(e)).unwrap_or_else(|| Error::Invalid("no audio source".into())));
+            }
+            for (kind, e) in failed {
+                s.drop_track(kind);
+                let _ = s.events_tx.send(SessionEvent::SourceFailed(kind, e.to_string()));
+            }
+            // Started after the sources so it only expects the tracks that run; frames published
+            // meanwhile wait in its queue.
             let ctx = MonitorCtx {
                 clock,
                 lib: s.lib.clone(),
                 id: s.id.clone(),
                 rx: mon_rx,
+                bus: bus.clone(),
+                writers: s
+                    .writers
+                    .iter()
+                    .map(|(k, w)| WriterProbe { kind: *k, failed: w.failed_flag(), dropped_mismatch: w.dropped_mismatch(), bus_index: bus_index[k] })
+                    .collect(),
                 events: s.events_tx.clone(),
                 stop: s.monitor_stop.clone(),
                 video: s.video.clone(),
@@ -288,20 +348,10 @@ impl RecordingSession {
                 self_slot: self_slot.clone(),
             };
             s.monitor = Some(std::thread::Builder::new().name("tmee-session-monitor".into()).spawn(move || monitor(ctx))?);
-            s.started = Instant::now();
-            for mut src in sources.audio {
-                if let Err(e) = src.start(bus.clone()) {
-                    let _ = src.stop(); // release anything a partial start acquired
-                    return Err(e.into());
-                }
-                s.sources.push(src);
-            }
             Ok(())
         })();
         if let Err(e) = setup {
-            let _ = s.teardown();
-            s.done = true;
-            let _ = s.lib.set_status(&s.id, MeetingStatus::Failed);
+            s.abort_start();
             return Err(e);
         }
 
@@ -359,8 +409,9 @@ impl RecordingSession {
     }
 
     /// Stops sources, closes the track files and marks the meeting finished.
-    /// An I/O failure in a track writer still finishes everything else, then marks the meeting
-    /// `Failed` and returns the error (the files written so far stay on disk).
+    /// A failed track writer does not fail the stop (see the writer failure rule); a store error
+    /// still finishes everything else, then marks the meeting `Failed` and returns the error (the
+    /// files written so far stay on disk).
     /// After the session stopped itself (`SessionEvent::Stopped`) this returns that outcome.
     pub fn stop(self) -> Result<MeetingId> {
         self.inner().shutdown()
@@ -432,10 +483,13 @@ impl Inner {
         let duration = self.elapsed();
         self.final_elapsed = Some(duration);
         self.done = true;
-        let (writer_err, store_errs) = self.teardown();
+        let (writer_errs, store_errs) = self.teardown();
+        for (kind, e) in &writer_errs {
+            eprintln!("tmee: meeting {}: the {} track stopped saving: {e}; keeping its file as is", self.id, kind.as_str());
+        }
+        let failed_tracks: Vec<TrackKind> = writer_errs.iter().map(|(k, _)| *k).collect();
         // Keep going after a failure so the meeting is always finished; report the first error.
-        let mut errs: Vec<Error> = writer_err.into_iter().map(Error::Io).collect();
-        errs.extend(store_errs.into_iter().map(Error::from));
+        let mut errs: Vec<Error> = store_errs.into_iter().map(Error::from).collect();
         if let Err(e) = self.lib.finish_meeting(&self.id, now_ms(), duration.as_millis() as u64) {
             errs.push(e.into());
         }
@@ -444,7 +498,7 @@ impl Inner {
                 .lib
                 .set_status(&self.id, MeetingStatus::Finalizing)
                 .map_err(Error::from)
-                .and_then(|_| after_stop(&self.lib, &self.id, self.encoder.clone(), self.events_tx.clone()));
+                .and_then(|_| after_stop(&self.lib, &self.id, self.encoder.clone(), failed_tracks, self.events_tx.clone()));
             if let Err(e) = r {
                 errs.push(e);
             }
@@ -458,21 +512,61 @@ impl Inner {
         }
     }
 
-    /// Stops everything, registers tracks that never got a frame and keeps or drops the video.
-    /// Idempotent.
-    fn teardown(&mut self) -> (Option<std::io::Error>, Vec<tmee_store::Error>) {
+    /// Removes a track whose source failed to start: its writer, its empty file and its plan.
+    fn drop_track(&mut self, kind: TrackKind) {
+        if let Some(i) = self.writers.iter().position(|(k, _)| *k == kind) {
+            let (_, w) = self.writers.remove(i);
+            let _ = w.stop();
+        }
+        if let Some(p) = self.plans.remove(&kind) {
+            let _ = std::fs::remove_file(self.lib.meeting_dir(&self.id).join(p.file_name));
+        }
+    }
+
+    /// Undoes a failed `start`: nothing was recorded, so the meeting row and directory go too.
+    fn abort_start(&mut self) {
+        self.done = true;
         for src in &mut self.sources {
             let _ = src.stop();
         }
         self.sources.clear();
-        // Stopped video: `Some(start_offset_ms)` to keep it (playable duration > 0), `None` to drop it.
+        self.monitor_stop.store(true, Ordering::Release);
+        if let Some(h) = self.monitor.take() {
+            let _ = h.join();
+        }
+        for (_, w) in self.writers.drain(..) {
+            let _ = w.stop();
+        }
+        if let Err(e) = self.lib.delete_meeting(&self.id) {
+            eprintln!("tmee: cannot delete the meeting {} of a failed start: {e}", self.id);
+            let _ = self.lib.set_status(&self.id, MeetingStatus::Failed);
+        }
+    }
+
+    /// Stops everything, registers tracks that never got a frame and keeps or drops the video.
+    /// Returns the tracks whose writer failed (with the error) and the store errors. Idempotent.
+    fn teardown(&mut self) -> (Vec<(TrackKind, std::io::Error)>, Vec<tmee_store::Error>) {
+        for src in &mut self.sources {
+            let _ = src.stop();
+        }
+        self.sources.clear();
+        let dir = self.lib.meeting_dir(&self.id);
+        // Stopped video: what to do with its file, decided before the monitor (which may register
+        // the screen track) is joined, applied after.
         let video = self.video.take().map(|v| {
             let mut g = v.lock().unwrap_or_else(|p| p.into_inner());
             let _ = g.stop();
-            let out = self.lib.meeting_dir(&self.id).join(SCREEN_FILE);
-            let playable = g.recorded_duration_ms(&out).is_some_and(|d| d > 0) && out.exists();
-            let first = g.first_frame_host_ns().zip(self.clock).map(|(ns, c)| c.offset_ms(ns));
-            playable.then(|| first.unwrap_or(self.video_offset_ms))
+            let out = dir.join(SCREEN_FILE);
+            let duration = g.recorded_duration_ms(&out);
+            let size = std::fs::metadata(&out).map(|m| m.len()).ok();
+            if duration.is_some_and(|d| d > 0) && size.is_some() {
+                let first = g.first_frame_host_ns().zip(self.clock).map(|(ns, c)| c.offset_ms(ns));
+                VideoOutcome::Keep(first.unwrap_or(self.video_offset_ms))
+            } else if size.is_some_and(|n| n > 0) {
+                VideoOutcome::Partial(duration)
+            } else {
+                VideoOutcome::Empty
+            }
         });
         self.monitor_stop.store(true, Ordering::Release);
         let mut res = match self.monitor.take().map(|h| h.join()) {
@@ -489,10 +583,10 @@ impl Inner {
             Ok(t) => res.registered.extend(t.into_iter().map(|t| t.kind)),
             Err(e) => errors.push(e),
         }
-        let mut writer_err = None;
-        for (_, w) in self.writers.drain(..) {
+        let mut writer_errs = Vec::new();
+        for (kind, w) in self.writers.drain(..) {
             if let Err(e) = w.stop() {
-                writer_err.get_or_insert(e);
+                writer_errs.push((kind, e));
             }
         }
         for (kind, p) in &self.plans {
@@ -511,34 +605,57 @@ impl Inner {
                 }
             }
         }
+        let screen_registered = res.registered.contains(&TrackKind::Screen);
         match video {
-            Some(Some(start_offset_ms)) if !res.registered.contains(&TrackKind::Screen) => {
-                let rec = TrackRecord {
-                    kind: TrackKind::Screen,
-                    file_name: SCREEN_FILE.into(),
-                    start_offset_ms,
-                    sample_rate: 0,
-                    channels: 0,
-                };
+            Some(VideoOutcome::Keep(start_offset_ms)) if !screen_registered => {
+                let rec = TrackRecord { kind: TrackKind::Screen, file_name: SCREEN_FILE.into(), start_offset_ms, sample_rate: 0, channels: 0 };
                 if let Err(e) = self.lib.add_track(&self.id, rec) {
                     errors.push(e);
                 }
             }
-            Some(None) => {
-                let _ = std::fs::remove_file(self.lib.meeting_dir(&self.id).join(SCREEN_FILE));
+            Some(VideoOutcome::Keep(_)) | None => {}
+            Some(unplayable) => {
+                match unplayable {
+                    VideoOutcome::Partial(duration) => {
+                        let partial = dir.join(PARTIAL_SCREEN_FILE);
+                        match std::fs::rename(dir.join(SCREEN_FILE), &partial) {
+                            Ok(()) => eprintln!(
+                                "tmee: meeting {}: screen video unreadable (duration {duration:?}); kept as {PARTIAL_SCREEN_FILE}",
+                                self.id
+                            ),
+                            Err(e) => eprintln!("tmee: meeting {}: cannot rename the unreadable screen video: {e}; left as is", self.id),
+                        }
+                    }
+                    _ => {
+                        let _ = std::fs::remove_file(dir.join(SCREEN_FILE)); // empty: nothing to keep
+                    }
+                }
+                if screen_registered && let Err(e) = self.lib.remove_track(&self.id, TrackKind::Screen) {
+                    errors.push(e);
+                }
                 if let Err(e) = self.lib.clear_video(&self.id) {
                     errors.push(e);
                 }
             }
-            _ => {}
         }
-        (writer_err, errors)
+        (writer_errs, errors)
     }
+}
+
+/// What happens to the screen recording at stop.
+enum VideoOutcome {
+    /// Playable: registered at this offset (unless already registered at its first frame).
+    Keep(i64),
+    /// Has content but no playable duration (probe failed or timed out): renamed, not deleted.
+    Partial(Option<u64>),
+    /// No file or an empty one.
+    Empty,
 }
 
 /// Hands the stopped meeting (status `Finalizing`) to the finalizer on a background thread, or
 /// marks it `Ready` right away when there is no encoder. Emits `Finalized` when done.
-fn after_stop(lib: &Library, id: &MeetingId, encoder: Option<Arc<dyn Encoder>>, events: Sender<SessionEvent>) -> Result<()> {
+/// Tracks in `skip` (failed writers) keep their CAF.
+fn after_stop(lib: &Library, id: &MeetingId, encoder: Option<Arc<dyn Encoder>>, skip: Vec<TrackKind>, events: Sender<SessionEvent>) -> Result<()> {
     let Some(enc) = encoder else {
         lib.set_status(id, MeetingStatus::Ready)?;
         let _ = events.send(SessionEvent::Finalized { ok: true });
@@ -548,7 +665,7 @@ fn after_stop(lib: &Library, id: &MeetingId, encoder: Option<Arc<dyn Encoder>>, 
     let thread_id = id.clone();
     let thread_events = events.clone();
     let spawned = std::thread::Builder::new().name("tmee-finalizer".into()).spawn(move || {
-        let r = finalizer.finalize(&thread_id);
+        let r = finalizer.finalize_skipping(&thread_id, &skip);
         if let Err(e) = &r {
             eprintln!("tmee: finalizing meeting {thread_id} failed: {e}");
         }
@@ -568,6 +685,8 @@ struct MonitorCtx {
     lib: Library,
     id: MeetingId,
     rx: Receiver<tmee_model::AudioFrame>,
+    bus: FrameBus,
+    writers: Vec<WriterProbe>,
     events: Sender<SessionEvent>,
     stop: Arc<AtomicBool>,
     video: Option<SharedVideo>,
@@ -579,11 +698,14 @@ struct MonitorCtx {
     self_slot: Arc<OnceLock<Weak<Mutex<Inner>>>>,
 }
 
-fn rms(samples: &[f32]) -> f32 {
-    if samples.is_empty() {
+/// RMS of the block for the health rules: exactly 0.0 only when every sample is exactly 0.0
+/// (digital silence), otherwise at least `f32::MIN_POSITIVE` (tiny values can underflow to 0).
+fn level(samples: &[f32]) -> f32 {
+    if samples.iter().all(|&s| s == 0.0) {
         return 0.0;
     }
-    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+    let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+    rms.max(f32::MIN_POSITIVE)
 }
 
 /// Stops the session from its own helper thread (the monitor cannot join itself).
@@ -615,10 +737,12 @@ fn monitor(ctx: MonitorCtx) -> MonitorResult {
     let mut was_paused = false;
     let mut auto_stop_wanted = false;
     let mut auto_stop_started = false;
+    // `Some(registered)` once the screen track's first-frame registration was attempted.
+    let mut screen_done = ctx.video.is_none();
 
     let on_frame = |f: tmee_model::AudioFrame, out: &mut MonitorResult, health: &mut HealthMonitor| {
         let frames = (f.samples.len() / f.channels.max(1) as usize) as u64;
-        health.observe(f.track, rms(&f.samples), frames, origin.elapsed());
+        health.observe(f.track, level(&f.samples), frames, origin.elapsed());
         if out.registered.contains(&f.track) || out.pending.iter().any(|r| r.kind == f.track) {
             return;
         }
@@ -666,6 +790,11 @@ fn monitor(ctx: MonitorCtx) -> MonitorResult {
                 health.resume(now);
             }
         }
+        let bus_dropped = ctx.bus.dropped();
+        for w in &ctx.writers {
+            let lost = bus_dropped.get(w.bus_index).copied().unwrap_or(0) + w.dropped_mismatch.load(Ordering::Relaxed);
+            health.observe_writer(w.kind, w.failed.load(Ordering::Acquire), lost);
+        }
         if now >= next_disk {
             next_disk = now + DISK_CHECK_EVERY;
             health.observe_disk((ctx.deps.disk_free)(&ctx.dir), now);
@@ -683,14 +812,29 @@ fn monitor(ctx: MonitorCtx) -> MonitorResult {
             }
         }
 
-        if !video_reported {
-            if let Some(v) = &ctx.video {
-                // try_lock: never wait on a video source stuck in start/stop.
-                if let Ok(g) = v.try_lock() {
-                    if let Some(reason) = g.failed() {
-                        video_reported = true;
-                        let _ = ctx.events.send(SessionEvent::VideoFailed(reason));
-                    }
+        if (!video_reported || !screen_done)
+            && let Some(v) = &ctx.video
+            // try_lock: never wait on a video source stuck in start/stop.
+            && let Ok(g) = v.try_lock()
+        {
+            if !video_reported && let Some(reason) = g.failed() {
+                video_reported = true;
+                let _ = ctx.events.send(SessionEvent::VideoFailed(reason));
+            }
+            if !screen_done && let Some(ns) = g.first_frame_host_ns() {
+                drop(g);
+                screen_done = true;
+                let rec = TrackRecord {
+                    kind: TrackKind::Screen,
+                    file_name: SCREEN_FILE.into(),
+                    start_offset_ms: ctx.clock.offset_ms(ns),
+                    sample_rate: 0,
+                    channels: 0,
+                };
+                match ctx.lib.add_track(&ctx.id, rec) {
+                    Ok(()) => out.registered.push(TrackKind::Screen),
+                    // Registered at stop instead.
+                    Err(e) => eprintln!("tmee: cannot register the screen track at its first frame: {e}; registering it at stop"),
                 }
             }
         }

@@ -4,6 +4,11 @@
 //! Choices are applied through setters that write the settings file on every change. A recording
 //! uses the settings at the moment it starts; changing them later affects the next recording.
 //!
+//! Mic rule: a saved microphone that is not connected (e.g. a Bluetooth headset that is off) is
+//! replaced by the system default input for this recording, and the user is told; the saved choice
+//! stays, so the device is used again once it is back. When the device list cannot be read the
+//! saved device is tried as is.
+//!
 //! Finishing rule: after `stop` (or an auto-stop) the meeting is still being finalized in the
 //! background (encoding). `is_finishing` stays true until its `SessionEvent::Finalized` was seen
 //! by `poll` (or the session's event channel closed), so the app can wait for it before quitting.
@@ -15,7 +20,7 @@ use crossbeam_channel::{Receiver, TryRecvError};
 use tmee_capture::source::{AudioSource, VideoSource};
 use tmee_core::health::HealthWarning;
 use tmee_core::session::{RecordingSession, SessionConfig, SessionDeps, SessionEvent, Sources};
-use tmee_model::{AudioPreset, FolderId, MeetingId};
+use tmee_model::{AudioPreset, FolderId, MeetingId, TrackKind};
 use tmee_store::Library;
 
 use crate::settings::{CaptureTargetRef, Settings};
@@ -43,6 +48,17 @@ pub trait SourceFactory {
     fn mic(&self, device_uid: Option<&str>, voice_processing: bool) -> Box<dyn AudioSource>;
     /// `Err(reason)` when the target cannot be recorded now (e.g. the window is gone).
     fn video(&self, target: &CaptureTargetRef) -> std::result::Result<Box<dyn VideoSource>, String>;
+    /// Connected input devices; empty when they cannot be listed.
+    fn input_devices(&self) -> Vec<MicDevice>;
+}
+
+/// A connected input device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicDevice {
+    pub uid: String,
+    pub name: String,
+    /// The current system default input.
+    pub is_default: bool,
 }
 
 pub struct AppDeps {
@@ -66,6 +82,10 @@ pub enum AppEvent {
     Health(HealthWarning),
     /// Video could not start or died; audio keeps recording.
     VideoFailed(String),
+    /// The saved microphone is not connected; this recording uses the default input (`using`: its name).
+    MicFallback { using: String },
+    /// This audio source could not start; the recording goes on with the other one.
+    SourceFailed(TrackKind, String),
     /// The session stopped itself (disk almost full); the meeting is saved.
     AutoStopped(MeetingId),
     /// Background finalization of a stopped meeting is done.
@@ -164,7 +184,17 @@ impl AppState {
             return Err(Error::AlreadyRecording);
         }
         let s = &self.settings;
-        let uid = s.mic_device_uid.as_deref();
+        let mut uid = s.mic_device_uid.as_deref();
+        let mut mic_fallback = None;
+        if let Some(saved) = uid {
+            let devices = self.sources.input_devices();
+            if !devices.is_empty() && !devices.iter().any(|d| d.uid == saved) {
+                let name = devices.iter().find(|d| d.is_default).map(|d| d.name.clone());
+                eprintln!("tmee: microphone {saved} is not connected; using the default input");
+                mic_fallback = Some(name.unwrap_or_else(|| "the default microphone".to_owned()));
+                uid = None;
+            }
+        }
         let audio = match s.preset {
             AudioPreset::SystemAndMic => vec![self.sources.system_audio(), self.sources.mic(uid, true)],
             AudioPreset::MicOnly => vec![self.sources.mic(uid, false)],
@@ -184,6 +214,9 @@ impl AppState {
         let session = RecordingSession::start_with_deps(&self.lib, cfg, Sources { audio, video }, (self.session_deps)())?;
         let events = session.events();
         // Reported only once the recording really runs.
+        if let Some(using) = mic_fallback {
+            self.pending.push(AppEvent::MicFallback { using });
+        }
         if let Some(reason) = video_failed {
             self.pending.push(AppEvent::VideoFailed(reason));
         }
@@ -245,6 +278,7 @@ impl AppState {
                     }
                     Ok(SessionEvent::VideoFailed(r)) => out.push(AppEvent::VideoFailed(r)),
                     Ok(SessionEvent::TrackStarted(_)) => {}
+                    Ok(SessionEvent::SourceFailed(k, r)) => out.push(AppEvent::SourceFailed(k, r)),
                     // The session stopped itself; `Finalized` may come before `Stopped`.
                     Ok(SessionEvent::Stopped) => {
                         ended = Some(None);
@@ -335,6 +369,13 @@ impl SourceFactory for MacSourceFactory {
             }
         };
         Ok(Box::new(ScreenRecorder::new(target)))
+    }
+
+    fn input_devices(&self) -> Vec<MicDevice> {
+        tmee_capture::macos::list_input_devices()
+            .into_iter()
+            .map(|d| MicDevice { uid: d.uid, name: d.name, is_default: d.is_default })
+            .collect()
     }
 }
 

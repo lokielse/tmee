@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tmee_app::app_state::{AppDeps, AppEvent, AppState, RecorderStatus, SourceFactory};
+use tmee_app::app_state::{AppDeps, AppEvent, AppState, MicDevice, RecorderStatus, SourceFactory};
 use tmee_app::settings::{CaptureTargetRef, Settings};
 use tmee_capture::caf::read_caf_info;
 use tmee_capture::source::{AudioSource, CaptureError, FakeAudioSource, VideoSource};
@@ -25,6 +25,8 @@ struct FakeFactory {
     made: Arc<Mutex<Vec<Made>>>,
     /// The mic fails to start, like a denied permission.
     fail_mic: bool,
+    /// What `input_devices` lists (empty: listing failed).
+    devices: Vec<MicDevice>,
 }
 
 /// An audio source whose `start` fails.
@@ -59,6 +61,9 @@ impl SourceFactory for FakeFactory {
     }
     fn video(&self, target: &CaptureTargetRef) -> Result<Box<dyn VideoSource>, String> {
         Err(format!("{} is not available", target.title))
+    }
+    fn input_devices(&self) -> Vec<MicDevice> {
+        self.devices.clone()
     }
 }
 
@@ -338,6 +343,7 @@ fn start_failure_leaves_status_idle() {
     let mut e = env();
     e.factory.fail_mic = true;
     let mut app = app(&e);
+    app.set_preset(AudioPreset::MicOnly).unwrap(); // the only source fails
     let target = CaptureTargetRef { kind: tmee_model::VideoTargetKind::Window, id: 7, title: "Gone".into(), app: "Teams".into() };
     app.set_video(Some(target)).unwrap();
     assert!(app.start_recording().is_err());
@@ -345,6 +351,56 @@ fn start_failure_leaves_status_idle() {
     assert!(!app.is_finishing());
     assert_eq!(app.poll(), vec![], "no video failure reported for a recording that never started");
     assert!(app.stop().is_err());
+    assert!(e.lib.list_meetings(None).unwrap().is_empty(), "a failed start leaves no meeting");
+}
+
+#[test]
+fn failed_mic_keeps_recording_system_audio_and_reports_it() {
+    let mut e = env();
+    e.factory.fail_mic = true;
+    let mut app = app(&e);
+    app.start_recording().unwrap();
+    assert!(matches!(app.status(), RecorderStatus::Recording { .. }));
+    let events = app.poll();
+    assert!(events.iter().any(|ev| matches!(ev, AppEvent::SourceFailed(TrackKind::Mic, _))), "events: {events:?}");
+    std::thread::sleep(Duration::from_millis(150));
+    let id = app.stop().unwrap();
+    let kinds: Vec<_> = e.lib.tracks(&id).unwrap().into_iter().map(|t| t.kind).collect();
+    assert_eq!(kinds, vec![TrackKind::System]);
+}
+
+fn device(uid: &str, name: &str, is_default: bool) -> MicDevice {
+    MicDevice { uid: uid.into(), name: name.into(), is_default }
+}
+
+#[test]
+fn missing_saved_mic_falls_back_to_the_default_input() {
+    let mut e = env();
+    e.factory.devices = vec![device("builtin", "MacBook Pro Microphone", true), device("usb", "USB Mic", false)];
+    let mut app = app(&e);
+    app.set_mic_device(Some("bt-headset".into())).unwrap();
+    app.start_recording().unwrap();
+    let events = app.poll();
+    assert!(
+        events.contains(&AppEvent::MicFallback { using: "MacBook Pro Microphone".into() }),
+        "events: {events:?}"
+    );
+    app.stop().unwrap();
+    let made = e.factory.made.lock().unwrap().clone();
+    assert_eq!(made, vec![Made::System, Made::Mic { uid: None, voice_processing: true }]);
+    assert_eq!(app.settings().mic_device_uid.as_deref(), Some("bt-headset"), "the choice is kept for when the headset is back");
+}
+
+#[test]
+fn available_saved_mic_is_used() {
+    let mut e = env();
+    e.factory.devices = vec![device("builtin", "MacBook Pro Microphone", true), device("usb", "USB Mic", false)];
+    let mut app = app(&e);
+    app.set_mic_device(Some("usb".into())).unwrap();
+    app.start_recording().unwrap();
+    assert!(!app.poll().iter().any(|ev| matches!(ev, AppEvent::MicFallback { .. })));
+    app.stop().unwrap();
+    assert_eq!(e.factory.made.lock().unwrap()[1], Made::Mic { uid: Some("usb".into()), voice_processing: true });
 }
 
 #[test]

@@ -96,16 +96,22 @@ impl Finalizer {
     /// Encoder failures are logged, not returned; `Err` means the store failed (the status is still
     /// set to `Ready` when possible, since the files on disk are playable either way).
     pub fn finalize(&self, id: &MeetingId) -> Result<()> {
-        let r = self.encode_tracks(id);
+        self.finalize_skipping(id, &[])
+    }
+
+    /// Like `finalize`, but the tracks in `skip` keep their file as is (e.g. a CAF whose writer
+    /// failed: valid up to the failure, not worth an encode on a disk that just failed).
+    pub fn finalize_skipping(&self, id: &MeetingId, skip: &[TrackKind]) -> Result<()> {
+        let r = self.encode_tracks(id, skip);
         self.lib.set_status(id, MeetingStatus::Ready)?;
         r
     }
 
-    /// Encodes every audio track still stored as CAF. Leaves the status alone.
-    fn encode_tracks(&self, id: &MeetingId) -> Result<()> {
+    /// Encodes every audio track still stored as CAF, except those in `skip`. Leaves the status alone.
+    fn encode_tracks(&self, id: &MeetingId, skip: &[TrackKind]) -> Result<()> {
         let dir = self.lib.meeting_dir(id);
         for t in self.lib.tracks(id)? {
-            if !AUDIO_KINDS.contains(&t.kind) {
+            if !AUDIO_KINDS.contains(&t.kind) || skip.contains(&t.kind) {
                 continue;
             }
             let caf_name = format!("{}.caf", t.kind.as_str());
@@ -261,7 +267,7 @@ fn recover_one(lib: &Library, f: &Finalizer, m: &tmee_store::Meeting) -> Result<
     lib.finish_meeting(&m.id, ended_at, duration_ms)?;
     lib.set_status(&m.id, MeetingStatus::Recovered)?;
     // Recovered and playable from here on; an encoding problem only leaves CAFs behind.
-    if let Err(e) = f.encode_tracks(&m.id) {
+    if let Err(e) = f.encode_tracks(&m.id, &[]) {
         eprintln!("tmee: recovered meeting {} was not encoded: {e}", m.id);
     }
     Ok(())

@@ -5,6 +5,8 @@ use tmee_model::TrackKind::{Mic, System};
 
 const GB: u64 = 1_000_000_000;
 const LOUD: f32 = 0.1;
+/// Below the silence level but not digital silence (a real, quiet signal).
+const QUIET: f32 = 0.0001;
 
 fn secs(s: u64) -> Duration {
     Duration::from_secs(s)
@@ -29,6 +31,7 @@ fn defaults_match_the_spec() {
     assert_eq!(c.silence_rms, 0.001);
     assert_eq!(c.disk_warn_bytes, 2 * GB);
     assert_eq!(c.disk_stop_bytes, 500_000_000);
+    assert_eq!(c.blocked_after, secs(10));
 }
 
 #[test]
@@ -108,7 +111,7 @@ fn silence_only_when_other_track_active() {
     let mut m = monitor();
     for s in 0..=121 { // warns once, at 120 s
         m.observe(Mic, LOUD, 480, secs(s));
-        m.observe(System, 0.0, 480, secs(s));
+        m.observe(System, QUIET, 480, secs(s));
         let w = m.poll(secs(s));
         if s < 120 {
             assert!(w.is_empty(), "t={s}");
@@ -121,7 +124,7 @@ fn silence_only_when_other_track_active() {
         }
     }
     m.observe(Mic, LOUD, 480, secs(122));
-    m.observe(System, 0.0, 480, secs(122));
+    m.observe(System, QUIET, 480, secs(122));
     assert!(m.poll(secs(122)).is_empty(), "not repeated");
     // The system track speaks: the warning clears.
     m.observe(Mic, LOUD, 480, secs(123));
@@ -136,7 +139,7 @@ fn silent_fires_once_despite_other_track_pauses() {
     for t in 0..=160u64 {
         let mic = if (131..=145).contains(&t) { 0.0 } else { LOUD };
         m.observe(Mic, mic, 480, secs(t));
-        m.observe(System, 0.0, 480, secs(t));
+        m.observe(System, QUIET, 480, secs(t));
         fired += m.poll(secs(t)).iter().filter(|w| **w == HealthWarning::Silent(System)).count();
     }
     assert_eq!(fired, 1);
@@ -179,4 +182,104 @@ fn disk_warnings_do_not_flap_at_a_threshold() {
     assert_eq!(tick(&mut m, 120, 490_000_000), vec![HealthWarning::DiskCritical { free_bytes: 490_000_000 }]);
     assert!(tick(&mut m, 130, 600_000_000).is_empty());
     assert!(tick(&mut m, 140, 480_000_000).is_empty());
+}
+
+#[test]
+fn system_digital_silence_while_mic_is_active_means_blocked_after_10s() {
+    let mut m = monitor();
+    for t in 0..=12u64 {
+        m.observe(Mic, LOUD, 480, secs(t));
+        m.observe(System, 0.0, 480, secs(t));
+        let w = m.poll(secs(t));
+        match t {
+            10 => assert_eq!(w, vec![HealthWarning::SystemAudioBlocked], "t={t}"),
+            _ => assert!(w.is_empty(), "t={t}: {w:?}"),
+        }
+    }
+    // Stays reported (no repeat, and no Silent on top of it) while the zeros go on.
+    for t in 13..=200u64 {
+        m.observe(Mic, LOUD, 480, secs(t));
+        m.observe(System, 0.0, 480, secs(t));
+        assert!(m.poll(secs(t)).is_empty(), "t={t}");
+    }
+}
+
+#[test]
+fn blocked_counts_from_when_the_mic_got_active() {
+    let mut m = monitor();
+    for t in 0..=30u64 {
+        let mic = if t < 15 { QUIET } else { LOUD };
+        m.observe(Mic, mic, 480, secs(t));
+        m.observe(System, 0.0, 480, secs(t));
+        let w = m.poll(secs(t));
+        if t == 25 {
+            assert_eq!(w, vec![HealthWarning::SystemAudioBlocked]);
+        } else {
+            assert!(w.is_empty(), "t={t}: {w:?}");
+        }
+    }
+}
+
+#[test]
+fn any_nonzero_system_sample_rules_out_blocked() {
+    let mut m = monitor();
+    m.observe(System, QUIET, 480, Duration::ZERO); // real (quiet) audio once
+    for t in 1..=60u64 {
+        m.observe(Mic, LOUD, 480, secs(t));
+        m.observe(System, 0.0, 480, secs(t));
+        assert!(m.poll(secs(t)).is_empty(), "t={t}");
+    }
+}
+
+#[test]
+fn blocked_clears_when_system_audio_arrives() {
+    let mut m = monitor();
+    for t in 0..=10u64 {
+        m.observe(Mic, LOUD, 480, secs(t));
+        m.observe(System, 0.0, 480, secs(t));
+        m.poll(secs(t));
+    }
+    m.observe(Mic, LOUD, 480, secs(11));
+    m.observe(System, LOUD, 480, secs(11));
+    assert!(m.poll(secs(11)).is_empty());
+    // Zeros again afterwards are ordinary silence (the permission works), not blocked.
+    for t in 12..=40u64 {
+        m.observe(Mic, LOUD, 480, secs(t));
+        m.observe(System, 0.0, 480, secs(t));
+        assert!(m.poll(secs(t)).is_empty(), "t={t}");
+    }
+}
+
+#[test]
+fn mic_digital_silence_is_not_blocked() {
+    let mut m = monitor();
+    for t in 0..=60u64 {
+        m.observe(Mic, 0.0, 480, secs(t));
+        m.observe(System, LOUD, 480, secs(t));
+        assert!(m.poll(secs(t)).is_empty(), "t={t}");
+    }
+}
+
+#[test]
+fn writer_failure_and_drops_are_reported_once_even_across_pauses() {
+    let mut m = monitor();
+    let tick = |m: &mut HealthMonitor, t: u64| {
+        m.observe(Mic, LOUD, 480, secs(t));
+        m.observe(System, LOUD, 480, secs(t));
+        m.poll(secs(t))
+    };
+    m.observe_writer(Mic, false, 0);
+    m.observe_writer(System, false, 0);
+    assert!(tick(&mut m, 0).is_empty());
+    m.observe_writer(System, false, 3);
+    assert_eq!(tick(&mut m, 1), vec![HealthWarning::FramesDropped(System)]);
+    m.observe_writer(System, false, 9);
+    assert!(tick(&mut m, 2).is_empty(), "drops are reported once");
+    m.observe_writer(Mic, true, 0);
+    assert_eq!(tick(&mut m, 3), vec![HealthWarning::TrackWriteFailed(Mic)]);
+    assert!(tick(&mut m, 4).is_empty());
+    m.pause(secs(5));
+    assert!(m.poll(secs(6)).is_empty());
+    m.resume(secs(7));
+    assert!(tick(&mut m, 8).is_empty(), "not repeated after a pause");
 }

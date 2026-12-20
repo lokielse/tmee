@@ -117,6 +117,21 @@ fn update_track_file_renames_one_track() {
 }
 
 #[test]
+fn remove_track_unregisters_one_track() {
+    let (_d, l) = lib();
+    let m = new_meeting(&l, l.inbox(), "a", 1);
+    l.add_track(&m.id, TrackRecord { kind: TrackKind::Mic, file_name: "mic.caf".into(), start_offset_ms: 0, sample_rate: 48000, channels: 1 }).unwrap();
+    l.add_track(&m.id, TrackRecord { kind: TrackKind::Screen, file_name: "screen.mp4".into(), start_offset_ms: 9, sample_rate: 0, channels: 0 }).unwrap();
+    l.remove_track(&m.id, TrackKind::Screen).unwrap();
+    let kinds: Vec<_> = l.tracks(&m.id).unwrap().into_iter().map(|t| t.kind).collect();
+    assert_eq!(kinds, vec![TrackKind::Mic]);
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(l.meeting_dir(&m.id).join("meeting.json")).unwrap()).unwrap();
+    assert_eq!(json["tracks"].as_array().unwrap().len(), 1);
+    assert!(matches!(l.remove_track(&m.id, TrackKind::Screen), Err(tmee_store::Error::NotFound(_))));
+}
+
+#[test]
 fn update_track_file_rolls_back_when_json_cannot_be_written() {
     use std::os::unix::fs::PermissionsExt;
     let (_d, l) = lib();

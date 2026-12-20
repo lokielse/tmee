@@ -463,7 +463,11 @@ mod app {
         match w {
             HealthWarning::NoFrames(TrackKind::System) => "No system audio. Check Screen & System Audio Recording".into(),
             HealthWarning::NoFrames(k) => format!("No {} input", track_name(*k).to_lowercase()),
+            HealthWarning::Silent(TrackKind::System) => "System audio has been silent for a while. Check Screen & System Audio Recording".into(),
             HealthWarning::Silent(k) => format!("{} has been silent for a while", track_name(*k)),
+            HealthWarning::SystemAudioBlocked => "No system audio. Check Screen & System Audio Recording".into(),
+            HealthWarning::TrackWriteFailed(k) => format!("{} is no longer being saved", track_name(*k)),
+            HealthWarning::FramesDropped(k) => format!("Some {} audio was lost", track_name(*k).to_lowercase()),
             HealthWarning::DiskLow { .. } => "Disk space is low".into(),
             HealthWarning::DiskCritical { .. } => "Disk is full. Recording stopped".into(),
         }
@@ -473,7 +477,7 @@ mod app {
         match ev {
             AppEvent::Health(w) => {
                 let (id, body, url): (&str, String, Option<&str>) = match w {
-                    HealthWarning::NoFrames(TrackKind::System) => (
+                    HealthWarning::NoFrames(TrackKind::System) | HealthWarning::SystemAudioBlocked => (
                         "health.no-system",
                         "Tmee isn't receiving system audio. Allow Tmee under Privacy & Security → Screen & System Audio Recording.".into(),
                         Some(AUDIO_CAPTURE_URL),
@@ -485,8 +489,26 @@ mod app {
                     ),
                     HealthWarning::Silent(k) => {
                         let mins = HealthConfig::default().silence_after.as_secs() / 60;
-                        ("health.silent", format!("{} has been silent for {mins} minutes while the other track is active.", track_name(*k)), None)
+                        let body = format!("{} has been silent for {mins} minutes while the other track is active.", track_name(*k));
+                        match k {
+                            TrackKind::System => (
+                                "health.silent",
+                                format!("{body} If you hear the call, allow Tmee under Privacy & Security → Screen & System Audio Recording."),
+                                Some(AUDIO_CAPTURE_URL),
+                            ),
+                            _ => ("health.silent", body, None),
+                        }
                     }
+                    HealthWarning::TrackWriteFailed(k) => (
+                        "health.write-failed",
+                        format!("Tmee stopped saving {}. Free up disk space or check the disk.", track_name(*k).to_lowercase()),
+                        None,
+                    ),
+                    HealthWarning::FramesDropped(k) => (
+                        "health.frames-dropped",
+                        format!("Tmee couldn't keep up and lost some {} audio. The recording goes on.", track_name(*k).to_lowercase()),
+                        None,
+                    ),
                     HealthWarning::DiskLow { .. } => (
                         "health.disk-low",
                         "Less than 2 GB of disk space left. Tmee stops the recording at 500 MB to keep the files intact.".into(),
@@ -501,6 +523,16 @@ mod app {
             AppEvent::VideoFailed(reason) => {
                 let url = (!permissions::screen_capture_granted()).then_some(SCREEN_CAPTURE_URL);
                 notify("video-failed", "Tmee", &format!("Screen recording stopped; audio keeps recording. {reason}"), url, None);
+            }
+            AppEvent::MicFallback { using } => {
+                notify("mic-fallback", "Tmee", &format!("Your selected microphone isn't available; using {using}."), None, None);
+            }
+            AppEvent::SourceFailed(k, reason) => {
+                let (body, url) = match k {
+                    TrackKind::System => ("Tmee couldn't capture system audio, so only the microphone is being recorded.", AUDIO_CAPTURE_URL),
+                    _ => ("Tmee couldn't start the microphone, so only system audio is being recorded.", MICROPHONE_URL),
+                };
+                notify("source-failed", "Tmee", &format!("{body} {reason}"), Some(url), None);
             }
             AppEvent::AutoStopped(_) => {}
             AppEvent::StopFailed(reason) => notify_stop_failed(reason),

@@ -158,6 +158,19 @@ impl Library {
         Ok(())
     }
 
+    /// Unregisters the meeting's track of `kind` (its file is left alone). `NotFound` if there is none.
+    pub fn remove_track(&self, id: &MeetingId, kind: TrackKind) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let n = tx.execute("DELETE FROM tracks WHERE meeting_id = ?1 AND kind = ?2", params![id.0, kind.as_str()])?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("{} track of meeting {id}", kind.as_str())));
+        }
+        self.write_json_locked(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn tracks(&self, id: &MeetingId) -> Result<Vec<TrackRecord>> {
         query_tracks(&self.conn(), id)
     }
