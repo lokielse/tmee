@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use tmee_app::app_state::{AppDeps, AppEvent, AppState, RecorderStatus, SourceFactory};
 use tmee_app::settings::{CaptureTargetRef, Settings};
-use tmee_capture::source::{AudioSource, FakeAudioSource, VideoSource};
+use tmee_capture::caf::read_caf_info;
+use tmee_capture::source::{AudioSource, CaptureError, FakeAudioSource, VideoSource};
+use tmee_core::finalize::Encoder;
+use tmee_core::health::HealthWarning;
 use tmee_core::session::SessionDeps;
 use tmee_model::{AudioPreset, TrackKind};
 use tmee_store::Library;
@@ -20,6 +23,26 @@ enum Made {
 #[derive(Clone, Default)]
 struct FakeFactory {
     made: Arc<Mutex<Vec<Made>>>,
+    /// The mic fails to start, like a denied permission.
+    fail_mic: bool,
+}
+
+/// An audio source whose `start` fails.
+struct FailingSource;
+
+impl AudioSource for FailingSource {
+    fn kind(&self) -> TrackKind {
+        TrackKind::Mic
+    }
+    fn format(&self) -> (u32, u16) {
+        (48_000, 1)
+    }
+    fn start(&mut self, _bus: tmee_model::FrameBus) -> Result<(), CaptureError> {
+        Err(CaptureError::PermissionDenied("mic".into()))
+    }
+    fn stop(&mut self) -> Result<(), CaptureError> {
+        Ok(())
+    }
 }
 
 impl SourceFactory for FakeFactory {
@@ -29,6 +52,9 @@ impl SourceFactory for FakeFactory {
     }
     fn mic(&self, device_uid: Option<&str>, voice_processing: bool) -> Box<dyn AudioSource> {
         self.made.lock().unwrap().push(Made::Mic { uid: device_uid.map(str::to_owned), voice_processing });
+        if self.fail_mic {
+            return Box::new(FailingSource);
+        }
         Box::new(FakeAudioSource::new(TrackKind::Mic, 48_000, 1, 480, Duration::from_millis(10)))
     }
     fn video(&self, target: &CaptureTargetRef) -> Result<Box<dyn VideoSource>, String> {
@@ -55,12 +81,53 @@ fn quiet_deps() -> SessionDeps {
 }
 
 fn app(e: &Env) -> AppState {
-    AppState::new(AppDeps {
-        library: e.lib.clone(),
-        settings_path: e.settings_path.clone(),
-        sources: Box::new(e.factory.clone()),
-        session_deps: Box::new(quiet_deps),
-    })
+    app_with(e, Box::new(quiet_deps))
+}
+
+fn app_with(e: &Env, session_deps: Box<dyn Fn() -> SessionDeps>) -> AppState {
+    AppState::new(AppDeps { library: e.lib.clone(), settings_path: e.settings_path.clone(), sources: Box::new(e.factory.clone()), session_deps })
+}
+
+/// Copies the CAF after a delay, so `Finalized` comes well after `Stopped`.
+struct SlowCopyEncoder;
+
+impl Encoder for SlowCopyEncoder {
+    fn encode(&self, src: &Path, dst: &Path, _channels: u16) -> tmee_core::Result<()> {
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::copy(src, dst)?;
+        Ok(())
+    }
+    fn duration_ms(&self, path: &Path) -> Option<u64> {
+        read_caf_info(path).ok().map(|i| i.duration_ms())
+    }
+}
+
+/// Polls until idle and not finishing (or 5 s), collecting the events.
+fn poll_until_settled(app: &mut AppState) -> Vec<AppEvent> {
+    let mut events = Vec::new();
+    for _ in 0..250 {
+        events.extend(app.poll());
+        if app.status() == RecorderStatus::Idle && !app.is_finishing() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    events
+}
+
+fn assert_auto_stopped(e: &Env, app: &mut AppState) {
+    let events = poll_until_settled(app);
+    assert_eq!(app.status(), RecorderStatus::Idle, "events: {events:?}");
+    assert!(!app.is_finishing());
+    assert!(app.warnings().iter().any(|w| matches!(w, HealthWarning::DiskCritical { .. })));
+    let critical = events.iter().position(|ev| matches!(ev, AppEvent::Health(HealthWarning::DiskCritical { .. })));
+    let stopped = events.iter().position(|ev| matches!(ev, AppEvent::AutoStopped(_)));
+    let finalized = events.iter().position(|ev| matches!(ev, AppEvent::Finalized { ok: true, .. }));
+    assert!(critical.is_some() && stopped.is_some() && finalized.is_some(), "events: {events:?}");
+    assert!(critical < stopped && stopped < finalized, "events: {events:?}");
+    let Some(AppEvent::AutoStopped(id)) = stopped.map(|i| events[i].clone()) else { unreachable!() };
+    assert_eq!(e.lib.meeting(&id).unwrap().status, tmee_model::MeetingStatus::Ready);
+    assert!(app.stop().is_err(), "nothing left to stop");
 }
 
 #[test]
@@ -97,7 +164,7 @@ fn pause_resume_status_transitions() {
     assert!(at_pause >= Duration::from_millis(80), "elapsed {at_pause:?}");
     std::thread::sleep(Duration::from_millis(150));
     let RecorderStatus::Paused { elapsed: still } = app.status() else { panic!("expected Paused") };
-    assert!(still - at_pause < Duration::from_millis(20), "elapsed must not grow while paused: {at_pause:?} -> {still:?}");
+    assert!(still.abs_diff(at_pause) < Duration::from_millis(20), "elapsed must not change while paused: {at_pause:?} -> {still:?}");
 
     app.resume();
     assert!(matches!(app.status(), RecorderStatus::Recording { .. }));
@@ -244,4 +311,50 @@ fn elapsed_format_switches_to_hours() {
     assert_eq!(format_elapsed(Duration::from_secs(3599)), "59:59");
     assert_eq!(format_elapsed(Duration::from_secs(3600)), "1:00:00");
     assert_eq!(format_elapsed(Duration::from_secs(4 * 3600 + 5 * 60 + 6)), "4:05:06");
+}
+
+#[test]
+fn disk_critical_auto_stop_goes_idle_finalized_before_stopped() {
+    // Without an encoder the session sends `Finalized` before `Stopped`.
+    let e = env();
+    let mut app = app_with(&e, Box::new(|| SessionDeps { encoder: None, disk_free: Box::new(|_: &Path| 100_000_000), ..SessionDeps::default() }));
+    app.start_recording().unwrap();
+    assert_auto_stopped(&e, &mut app);
+}
+
+#[test]
+fn disk_critical_auto_stop_goes_idle_finalized_after_stopped() {
+    let e = env();
+    let mut app = app_with(
+        &e,
+        Box::new(|| SessionDeps { encoder: Some(Arc::new(SlowCopyEncoder)), disk_free: Box::new(|_: &Path| 100_000_000), ..SessionDeps::default() }),
+    );
+    app.start_recording().unwrap();
+    assert_auto_stopped(&e, &mut app);
+}
+
+#[test]
+fn start_failure_leaves_status_idle() {
+    let mut e = env();
+    e.factory.fail_mic = true;
+    let mut app = app(&e);
+    let target = CaptureTargetRef { kind: tmee_model::VideoTargetKind::Window, id: 7, title: "Gone".into(), app: "Teams".into() };
+    app.set_video(Some(target)).unwrap();
+    assert!(app.start_recording().is_err());
+    assert_eq!(app.status(), RecorderStatus::Idle);
+    assert!(!app.is_finishing());
+    assert_eq!(app.poll(), vec![], "no video failure reported for a recording that never started");
+    assert!(app.stop().is_err());
+}
+
+#[test]
+fn quit_waits_for_finishing_but_not_past_the_deadline() {
+    use tmee_app::app_state::{QUIT_DEADLINE, quit_ready};
+    let rec = RecorderStatus::Recording { elapsed: Duration::from_secs(3) };
+    assert!(quit_ready(RecorderStatus::Idle, false, Duration::ZERO));
+    assert!(!quit_ready(RecorderStatus::Idle, true, Duration::from_secs(1)));
+    assert!(!quit_ready(rec, false, Duration::from_secs(1)));
+    assert!(!quit_ready(RecorderStatus::Idle, true, QUIT_DEADLINE - Duration::from_millis(1)));
+    assert!(quit_ready(RecorderStatus::Idle, true, QUIT_DEADLINE));
+    assert!(quit_ready(rec, true, QUIT_DEADLINE + Duration::from_secs(1)));
 }

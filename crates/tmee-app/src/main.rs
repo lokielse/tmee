@@ -27,14 +27,14 @@ mod app {
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use crossbeam_channel::{Receiver, TryRecvError, bounded, unbounded};
     use gpui_kit::*;
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2_app_kit::NSMenu;
-    use tmee_app::app_state::{AppDeps, AppEvent, AppState, MacSourceFactory, RecorderStatus};
+    use tmee_app::app_state::{AppDeps, AppEvent, AppState, MacSourceFactory, RecorderStatus, quit_ready};
     use tmee_app::settings::default_settings_path;
     use tmee_capture::macos::notify::{self, notify};
     use tmee_capture::macos::{list_capture_targets, list_input_devices};
@@ -86,8 +86,8 @@ mod app {
                 status: RecorderStatus::Idle,
                 quitting: false,
                 warnings: Vec::new(),
-                target_folder: state.read(cx).target_folder(),
                 settings: settings.clone(),
+                hotkey_unavailable: false,
                 screen_granted: permissions::screen_capture_granted(),
                 lib: lib.clone(),
                 lists: lists.clone(),
@@ -100,6 +100,7 @@ mod app {
                 Ok(h) => Some(h),
                 Err(e) => {
                     eprintln!("tmee: global shortcut unavailable: {e}");
+                    model.borrow_mut().hotkey_unavailable = true;
                     None
                 }
             };
@@ -116,7 +117,7 @@ mod app {
                 refreshing: Arc::new(AtomicBool::new(false)),
                 recovery: Some(start_recovery(lib.clone())),
                 start_after_recovery: false,
-                quitting: false,
+                quit_requested: None,
             };
             ui.refresh_lists();
 
@@ -184,8 +185,8 @@ mod app {
         /// otherwise pick up the new meeting).
         recovery: Option<Receiver<usize>>,
         start_after_recovery: bool,
-        /// Quit was chosen: quit once nothing is recording or finishing.
-        quitting: bool,
+        /// When Quit was chosen: quit once nothing is recording or finishing, or at the deadline.
+        quit_requested: Option<Instant>,
     }
 
     impl Ui {
@@ -198,7 +199,7 @@ mod app {
                             let s = if n == 1 { "" } else { "s" };
                             notify("recovered", "Tmee", &format!("Recovered {n} interrupted recording{s}"), None, None);
                         }
-                        if std::mem::take(&mut self.start_after_recovery) && !self.quitting {
+                        if std::mem::take(&mut self.start_after_recovery) && self.quit_requested.is_none() {
                             self.start(cx);
                         }
                     }
@@ -210,7 +211,7 @@ mod app {
             while let Ok(a) = self.actions.try_recv() {
                 self.handle(a, cx);
             }
-            if self.hotkey.as_ref().is_some_and(|h| h.take_pressed()) && !self.quitting {
+            if self.hotkey.as_ref().is_some_and(|h| h.take_pressed()) && self.quit_requested.is_none() {
                 let idle = self.state.read(cx).status() == RecorderStatus::Idle;
                 self.handle(if idle { MenuAction::Start } else { MenuAction::Stop }, cx);
             }
@@ -222,24 +223,30 @@ mod app {
             let s = self.state.read(cx);
             let status = s.status();
             let finishing = s.is_finishing();
-            if self.quitting && status == RecorderStatus::Idle && !finishing && self.recovery.is_none() {
+            // Launch recovery is not waited for: an interrupted recovery runs again next launch.
+            if let Some(at) = self.quit_requested
+                && quit_ready(status, finishing, at.elapsed())
+            {
+                if finishing {
+                    eprintln!("tmee: quitting before finalization finished; recovery completes it next launch");
+                }
                 cx.quit();
                 return;
             }
+            let quitting = self.quit_requested.is_some();
             self.status.show(match status {
-                _ if self.quitting => Look::Finishing,
+                _ if quitting => Look::Finishing,
                 RecorderStatus::Idle => Look::Idle,
                 RecorderStatus::Recording { elapsed } => Look::Recording(elapsed),
                 RecorderStatus::Paused { elapsed } => Look::Paused(elapsed),
             });
             let mut m = self.model.borrow_mut();
             m.status = status;
-            m.quitting = self.quitting;
+            m.quitting = quitting;
             m.warnings = s.warnings().iter().map(warning_line).collect();
             if m.settings != *s.settings() {
                 m.settings = s.settings().clone();
             }
-            m.target_folder = s.target_folder();
         }
 
         fn handle(&mut self, action: MenuAction, cx: &mut App) {
@@ -250,7 +257,13 @@ mod app {
                 }
                 MenuAction::Pause => Ok(self.state.update(cx, |s, _| s.pause())),
                 MenuAction::Resume => Ok(self.state.update(cx, |s, _| s.resume())),
-                MenuAction::Stop => self.stop(cx),
+                MenuAction::Stop => {
+                    let r = self.stop(cx);
+                    if let Err(e) = &r {
+                        notify_stop_failed(&e.to_string());
+                    }
+                    r
+                }
                 MenuAction::SetPreset(p) => self.state.update(cx, |s, _| s.set_preset(p)),
                 MenuAction::SetMic(uid) => self.state.update(cx, |s, _| s.set_mic_device(uid)),
                 MenuAction::SetVideo(t) => {
@@ -268,13 +281,22 @@ mod app {
                     Ok(())
                 }
                 MenuAction::Quit => {
-                    // Stop and wait for finalization so the meeting does not come back as Recovered.
-                    self.quitting = true;
+                    // Stop and wait (bounded) for finalization so the meeting does not come back as Recovered.
+                    self.quit_requested.get_or_insert_with(Instant::now);
                     self.start_after_recovery = false;
-                    self.stop(cx).or_else(|e| match e {
-                        tmee_app::app_state::Error::NotRecording => Ok(()),
-                        e => Err(e),
-                    })
+                    match self.stop(cx) {
+                        Err(tmee_app::app_state::Error::NotRecording) => Ok(()),
+                        Err(e) => {
+                            notify_stop_failed(&e.to_string());
+                            Err(e)
+                        }
+                        Ok(()) => Ok(()),
+                    }
+                }
+                MenuAction::QuitNow => {
+                    // `on_app_quit` stops a recording that is still running.
+                    cx.quit();
+                    Ok(())
                 }
                 MenuAction::Opened => {
                     self.refresh_lists();
@@ -325,6 +347,10 @@ mod app {
                 self.refreshing.store(false, Ordering::Release);
             }
         }
+    }
+
+    fn notify_stop_failed(reason: &str) {
+        notify("stop-failed", "Tmee couldn't stop the recording cleanly", &format!("The audio recorded so far is kept on disk. {reason}"), None, None);
     }
 
     fn track_name(k: TrackKind) -> &'static str {
@@ -380,6 +406,7 @@ mod app {
                 notify("video-failed", "Tmee", &format!("Screen recording stopped; audio keeps recording. {reason}"), url, None);
             }
             AppEvent::AutoStopped(_) => {}
+            AppEvent::StopFailed(reason) => notify_stop_failed(reason),
             AppEvent::Finalized { ok: false, .. } => {
                 notify(
                     "finalize-failed",

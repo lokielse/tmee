@@ -58,9 +58,16 @@ const SCREEN: Row = Row {
     url: SCREEN_CAPTURE_URL,
 };
 
+enum Slot {
+    Closed,
+    /// `open_window` was called and has not finished yet.
+    Opening,
+    Open(AnyWindowHandle),
+}
+
 thread_local! {
-    /// The open permissions window, replaced when it is opened again.
-    static OPEN: std::cell::RefCell<Option<AnyWindowHandle>> = const { std::cell::RefCell::new(None) };
+    /// The permissions window, replaced when it is opened again.
+    static WINDOW: std::cell::RefCell<Slot> = const { std::cell::RefCell::new(Slot::Closed) };
 }
 
 pub struct PermissionsView {
@@ -138,8 +145,13 @@ impl Render for PermissionsView {
 /// Opens the permissions window (or re-opens it with the screen row when asked). Follows the
 /// system light/dark appearance.
 pub fn open(show_screen: bool, cx: &mut App) {
-    if let Some(old) = OPEN.with(|o| o.take()) {
-        let _ = old.update(cx, |_, window, _| window.remove_window());
+    // Set the guard before opening, so a second request meanwhile does not open a second window.
+    match WINDOW.with(|w| w.replace(Slot::Opening)) {
+        Slot::Opening => return,
+        Slot::Open(old) => {
+            let _ = old.update(cx, |_, window, _| window.remove_window());
+        }
+        Slot::Closed => {}
     }
     let height = if show_screen { 384.0 } else { 300.0 };
     let options = WindowOptions {
@@ -157,9 +169,11 @@ pub fn open(show_screen: bool, cx: &mut App) {
         cx.new(|_| PermissionsView { show_screen, _appearance: appearance })
     });
     cx.spawn(async move |_| {
-        if let Ok((handle, _)) = task.await {
-            OPEN.with(|o| *o.borrow_mut() = Some(handle));
-        }
+        let slot = match task.await {
+            Ok((handle, _)) => Slot::Open(handle),
+            Err(_) => Slot::Closed,
+        };
+        WINDOW.with(|w| *w.borrow_mut() = slot);
     })
     .detach();
 }

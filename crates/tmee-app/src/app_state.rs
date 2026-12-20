@@ -70,6 +70,8 @@ pub enum AppEvent {
     AutoStopped(MeetingId),
     /// Background finalization of a stopped meeting is done.
     Finalized { meeting: MeetingId, ok: bool },
+    /// Stopping (after the session stopped itself) failed; files written so far stay on disk.
+    StopFailed(String),
 }
 
 struct Active {
@@ -167,11 +169,12 @@ impl AppState {
             AudioPreset::SystemAndMic => vec![self.sources.system_audio(), self.sources.mic(uid, true)],
             AudioPreset::MicOnly => vec![self.sources.mic(uid, false)],
         };
+        let mut video_failed = None;
         let (video, video_kind) = match &s.video {
             Some(t) => match self.sources.video(t) {
                 Ok(v) => (Some(v), Some(t.kind)),
                 Err(reason) => {
-                    self.pending.push(AppEvent::VideoFailed(reason));
+                    video_failed = Some(reason);
                     (None, None)
                 }
             },
@@ -180,6 +183,10 @@ impl AppState {
         let cfg = SessionConfig { folder: self.target_folder(), title: meeting_title(), preset: s.preset, video: video_kind };
         let session = RecordingSession::start_with_deps(&self.lib, cfg, Sources { audio, video }, (self.session_deps)())?;
         let events = session.events();
+        // Reported only once the recording really runs.
+        if let Some(reason) = video_failed {
+            self.pending.push(AppEvent::VideoFailed(reason));
+        }
         self.warnings.clear();
         self.active = Some(Active { session, events });
         Ok(())
@@ -262,7 +269,10 @@ impl AppState {
                         None => self.finishing.push(Finishing { meeting: id, events: a.events }),
                     }
                 }
-                Err(e) => eprintln!("tmee: recording stopped itself with an error: {e}"),
+                Err(e) => {
+                    eprintln!("tmee: recording stopped itself with an error: {e}");
+                    out.push(AppEvent::StopFailed(e.to_string()));
+                }
             }
         }
         self.finishing.retain(|f| loop {
@@ -326,6 +336,15 @@ impl SourceFactory for MacSourceFactory {
         };
         Ok(Box::new(ScreenRecorder::new(target)))
     }
+}
+
+/// How long "Quit Tmee" waits for the last recording to be finalized before quitting anyway. The
+/// meeting then stays `Finalizing` and launch recovery finishes it.
+pub const QUIT_DEADLINE: Duration = Duration::from_secs(45);
+
+/// A requested quit may proceed: nothing is recording or finishing, or it waited `QUIT_DEADLINE`.
+pub fn quit_ready(status: RecorderStatus, finishing: bool, waited: Duration) -> bool {
+    (status == RecorderStatus::Idle && !finishing) || waited >= QUIT_DEADLINE
 }
 
 /// Status item time: `mm:ss`, or `h:mm:ss` from one hour on.

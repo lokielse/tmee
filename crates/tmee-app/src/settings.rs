@@ -69,14 +69,20 @@ impl Settings {
         }
     }
 
-    /// Writes atomically (temporary file + rename), creating the directory if needed.
+    /// Writes atomically (synced temporary file + rename), creating the directory if needed.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&json)?;
+            // On disk before the rename, so a power loss never leaves an empty settings file.
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, path)
     }
 }

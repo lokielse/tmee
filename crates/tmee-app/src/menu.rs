@@ -33,6 +33,8 @@ pub enum MenuAction {
     SetFolder(Option<FolderId>),
     ShowPermissions,
     Quit,
+    /// Quit without waiting for finalization (offered while waiting).
+    QuitNow,
     /// The menu is about to open: refresh the device and target lists.
     Opened,
 }
@@ -50,7 +52,8 @@ pub struct MenuModel {
     pub quitting: bool,
     pub warnings: Vec<String>,
     pub settings: Settings,
-    pub target_folder: FolderId,
+    /// The global shortcut could not be registered.
+    pub hotkey_unavailable: bool,
     pub screen_granted: bool,
     pub lib: Library,
     pub lists: Arc<Mutex<Lists>>,
@@ -171,6 +174,8 @@ impl MenuTarget {
 
         if m.quitting {
             menu.addItem(&self.note("Finishing recording…", Some("hourglass")));
+            menu.addItem(&sep());
+            menu.addItem(&self.item("Quit Now", MenuAction::QuitNow, true, false));
             return;
         }
         if !idle {
@@ -187,6 +192,9 @@ impl MenuTarget {
             RecorderStatus::Paused { .. } => menu.addItem(&self.item("Resume", MenuAction::Resume, true, false)),
         }
         menu.addItem(&self.item("Stop", MenuAction::Stop, !idle, false));
+        if m.hotkey_unavailable {
+            menu.addItem(&self.note(&format!("Shortcut {} unavailable", shortcut_symbols(&m.settings.hotkey)), None));
+        }
         menu.addItem(&sep());
 
         // Choices apply to the next recording, so they are locked while one runs.
@@ -270,14 +278,32 @@ impl MenuTarget {
     fn folder_items(&self, m: &MenuModel) -> Vec<Retained<NSMenuItem>> {
         let inbox = m.lib.inbox();
         let folders = m.lib.list_folders().unwrap_or_default();
+        // Same rule as `AppState::target_folder`: a deleted folder means the Inbox.
+        let target = match &m.settings.folder {
+            Some(f) if folders.iter().any(|x| x.id == *f) => f.clone(),
+            _ => inbox.clone(),
+        };
         folders
             .into_iter()
             .map(|f| {
                 let action = MenuAction::SetFolder((f.id != inbox).then(|| f.id.clone()));
-                self.item(&f.name, action, true, f.id == m.target_folder)
+                self.item(&f.name, action, true, f.id == target)
             })
             .collect()
     }
+}
+
+/// `Ctrl+Alt+Cmd+R` → `⌃⌥⌘R`.
+fn shortcut_symbols(spec: &str) -> String {
+    spec.split('+')
+        .map(|part| match part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => "⌃".to_owned(),
+            "alt" | "option" => "⌥".to_owned(),
+            "cmd" | "command" | "super" | "meta" => "⌘".to_owned(),
+            "shift" => "⇧".to_owned(),
+            _ => part.trim().to_uppercase(),
+        })
+        .collect()
 }
 
 fn window_label(app: &str, title: &str) -> String {
