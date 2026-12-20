@@ -96,11 +96,17 @@ fn statvfs_free(path: &Path) -> u64 {
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c` is a valid NUL-terminated path and `st` is a properly sized out parameter.
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!("tmee: cannot read free disk space of {}: {}; disk protection is off", path.display(), std::io::Error::last_os_error());
+        }
         return u64::MAX;
     }
     (st.f_bavail as u64).saturating_mul(st.f_frsize as u64)
 }
 
+/// Pause sync, health polling and video checks run at most this often.
+const HOUSEKEEPING_EVERY: Duration = Duration::from_millis(100);
 const DISK_CHECK_EVERY: Duration = Duration::from_secs(10);
 
 /// Writer queue length in messages, sized so that it holds at least 30 s of audio. Capture
@@ -149,6 +155,8 @@ struct Inner {
     paused_total: Duration,
     paused_since: Option<Instant>,
     paused_flag: Arc<AtomicBool>,
+    /// Recorded time frozen at shutdown.
+    final_elapsed: Option<Duration>,
     done: bool,
     /// Result of the first shutdown, returned again by later calls.
     outcome: Option<std::result::Result<MeetingId, String>>,
@@ -222,6 +230,7 @@ impl RecordingSession {
             paused_total: Duration::ZERO,
             paused_since: None,
             paused_flag: Arc::new(AtomicBool::new(false)),
+            final_elapsed: None,
             done: false,
             outcome: None,
         };
@@ -333,8 +342,7 @@ impl RecordingSession {
     /// `Failed` and returns the error (the files written so far stay on disk).
     /// After the session stopped itself (`SessionEvent::Stopped`) this returns that outcome.
     pub fn stop(self) -> Result<MeetingId> {
-        let r = self.inner().shutdown();
-        r
+        self.inner().shutdown()
     }
 }
 
@@ -350,7 +358,7 @@ impl Drop for RecordingSession {
 
 impl Inner {
     fn pause(&mut self) {
-        if self.paused_since.is_none() {
+        if self.paused_since.is_none() && !self.done {
             self.paused_since = Some(Instant::now());
             self.paused_flag.store(true, Ordering::Release);
             for (_, w) in &self.writers {
@@ -361,6 +369,9 @@ impl Inner {
     }
 
     fn resume(&mut self) {
+        if self.done {
+            return;
+        }
         if let Some(since) = self.paused_since.take() {
             self.paused_flag.store(false, Ordering::Release);
             self.paused_total += since.elapsed();
@@ -378,6 +389,9 @@ impl Inner {
     }
 
     fn elapsed(&self) -> Duration {
+        if let Some(d) = self.final_elapsed {
+            return d;
+        }
         let paused = self.paused_total + self.paused_since.map(|s| s.elapsed()).unwrap_or_default();
         self.started.elapsed().saturating_sub(paused)
     }
@@ -392,8 +406,9 @@ impl Inner {
     }
 
     fn shutdown_once(&mut self) -> Result<MeetingId> {
-        self.done = true;
         let duration = self.elapsed();
+        self.final_elapsed = Some(duration);
+        self.done = true;
         let (writer_err, store_errs) = self.teardown();
         // Keep going after a failure so the meeting is always finished; report the first error.
         let mut errs: Vec<Error> = writer_err.into_iter().map(Error::Io).collect();
@@ -548,6 +563,7 @@ fn monitor(ctx: MonitorCtx) -> MonitorResult {
         health.expect(*kind, Duration::ZERO);
     }
     let mut next_disk = Duration::ZERO;
+    let mut next_housekeeping = Duration::ZERO;
     let mut was_paused = false;
     let mut auto_stop_wanted = false;
     let mut auto_stop_started = false;
@@ -588,6 +604,10 @@ fn monitor(ctx: MonitorCtx) -> MonitorResult {
         }
 
         let now = origin.elapsed();
+        if now < next_housekeeping {
+            continue;
+        }
+        next_housekeeping = now + HOUSEKEEPING_EVERY;
         let paused = ctx.paused.load(Ordering::Acquire);
         if paused != was_paused {
             was_paused = paused;

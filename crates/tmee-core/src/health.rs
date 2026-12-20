@@ -12,6 +12,8 @@
 //!   a block above it in the last `OTHER_ACTIVE_WINDOW`. A track with no frames is `NoFrames`, not
 //!   silent.
 //! - `DiskLow` below `disk_warn_bytes`, `DiskCritical` below `disk_stop_bytes` (replaces `DiskLow`).
+//! - Disk warnings clear only above their threshold plus 256 MiB, so free space hovering at a
+//!   threshold does not flap.
 //! - While paused nothing about tracks is reported; `resume` restarts every track's timers.
 
 use std::collections::{HashMap, HashSet};
@@ -21,6 +23,9 @@ use tmee_model::TrackKind;
 
 /// How recently the other track must have been above the silence level to call this one silent.
 const OTHER_ACTIVE_WINDOW: Duration = Duration::from_secs(10);
+
+/// A disk warning clears only once free space is this far above its threshold.
+const DISK_HYSTERESIS: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HealthConfig {
@@ -146,15 +151,27 @@ impl HealthMonitor {
                 }
             }
             for &k in &kinds {
-                if self.silent(k, now) {
+                // Once warned, it stays active until the track itself gets loud or stops delivering,
+                // so the other track's pauses never make it fire again.
+                let was = self.active.contains(&Key::Silent(k));
+                let silent = if was {
+                    self.tracks.get(&k).is_some_and(|t| t.quiet_since.is_some()) && !self.stalled(k, now)
+                } else {
+                    self.silent(k, now)
+                };
+                if silent {
                     due.push((Key::Silent(k), HealthWarning::Silent(k)));
                 }
             }
         }
         if let Some(free) = self.disk_free {
-            if free < self.cfg.disk_stop_bytes {
+            let was_critical = self.active.contains(&Key::DiskCritical);
+            let was_low = was_critical || self.active.contains(&Key::DiskLow);
+            let critical = free < self.cfg.disk_stop_bytes || (was_critical && free < self.cfg.disk_stop_bytes + DISK_HYSTERESIS);
+            let low = free < self.cfg.disk_warn_bytes || (was_low && free < self.cfg.disk_warn_bytes + DISK_HYSTERESIS);
+            if critical {
                 due.push((Key::DiskCritical, HealthWarning::DiskCritical { free_bytes: free }));
-            } else if free < self.cfg.disk_warn_bytes {
+            } else if low {
                 due.push((Key::DiskLow, HealthWarning::DiskLow { free_bytes: free }));
             }
         }

@@ -130,16 +130,53 @@ fn silence_only_when_other_track_active() {
 }
 
 #[test]
+fn silent_fires_once_despite_other_track_pauses() {
+    let mut m = monitor();
+    let mut fired = 0;
+    for t in 0..=160u64 {
+        let mic = if (131..=145).contains(&t) { 0.0 } else { LOUD };
+        m.observe(Mic, mic, 480, secs(t));
+        m.observe(System, 0.0, 480, secs(t));
+        fired += m.poll(secs(t)).iter().filter(|w| **w == HealthWarning::Silent(System)).count();
+    }
+    assert_eq!(fired, 1);
+}
+
+#[test]
 fn disk_thresholds() {
     let mut m = monitor();
-    m.observe_disk(3 * GB, Duration::ZERO);
-    assert!(m.poll(Duration::ZERO).is_empty());
-    m.observe_disk(1_500_000_000, secs(10));
-    m.observe(Mic, LOUD, 480, secs(1));
-    m.observe(System, LOUD, 480, secs(1));
-    assert_eq!(m.poll(secs(1)), vec![HealthWarning::DiskLow { free_bytes: 1_500_000_000 }]);
-    assert!(m.poll(secs(2)).is_empty());
-    m.observe_disk(400_000_000, secs(20));
-    assert_eq!(m.poll(secs(2)), vec![HealthWarning::DiskCritical { free_bytes: 400_000_000 }]);
-    assert!(m.poll(secs(3)).is_empty());
+    let tick = |m: &mut HealthMonitor, t: u64, free: u64| {
+        m.observe(Mic, LOUD, 480, secs(t));
+        m.observe(System, LOUD, 480, secs(t));
+        m.observe_disk(free, secs(t));
+        m.poll(secs(t))
+    };
+    assert!(tick(&mut m, 0, 3 * GB).is_empty());
+    assert_eq!(tick(&mut m, 10, 1_500_000_000), vec![HealthWarning::DiskLow { free_bytes: 1_500_000_000 }]);
+    assert!(tick(&mut m, 11, 1_500_000_000).is_empty());
+    assert_eq!(tick(&mut m, 20, 400_000_000), vec![HealthWarning::DiskCritical { free_bytes: 400_000_000 }]);
+    assert!(tick(&mut m, 21, 400_000_000).is_empty());
+}
+
+#[test]
+fn disk_warnings_do_not_flap_at_a_threshold() {
+    let mut m = monitor();
+    let tick = |m: &mut HealthMonitor, t: u64, free: u64| {
+        m.observe(Mic, LOUD, 480, secs(t));
+        m.observe(System, LOUD, 480, secs(t));
+        m.observe_disk(free, secs(t));
+        m.poll(secs(t))
+    };
+    assert_eq!(tick(&mut m, 0, 1_900_000_000).len(), 1);
+    // Hovering just above the warn threshold: still the same warning, no repeat.
+    for (i, free) in [2_050_000_000u64, 1_990_000_000, 2_100_000_000, 1_950_000_000].into_iter().enumerate() {
+        assert!(tick(&mut m, 10 * (i as u64 + 1), free).is_empty(), "free={free}");
+    }
+    // Clearly above: clears, and a later drop warns again.
+    assert!(tick(&mut m, 100, 3 * GB).is_empty());
+    assert_eq!(tick(&mut m, 110, 1_900_000_000).len(), 1);
+    // Same around the critical threshold.
+    assert_eq!(tick(&mut m, 120, 490_000_000), vec![HealthWarning::DiskCritical { free_bytes: 490_000_000 }]);
+    assert!(tick(&mut m, 130, 600_000_000).is_empty());
+    assert!(tick(&mut m, 140, 480_000_000).is_empty());
 }

@@ -504,6 +504,9 @@ fn disk_critical_stops_session() {
     assert_eq!(m.status, MeetingStatus::Ready);
     let mic = read_caf(&l.meeting_dir(&id).join("mic.caf")).unwrap();
     assert!(!mic.samples.is_empty());
+    let frozen = s.elapsed();
+    sleep(Duration::from_millis(150));
+    assert_eq!(s.elapsed(), frozen, "elapsed stops growing after auto-stop");
     // The owner's stop afterwards is harmless and reports the same meeting.
     assert_eq!(s.stop().unwrap(), id);
 }
