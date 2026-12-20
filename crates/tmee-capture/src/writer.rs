@@ -34,7 +34,7 @@ impl TrackWriter {
         let (p, n, st) = (paused.clone(), frames.clone(), stop.clone());
         let thread = std::thread::Builder::new().name("tmee-track-writer".into()).spawn(move || {
             let mut last_flush = Instant::now();
-            let mut handle = |f: AudioFrame, caf: &mut CafWriter| -> io::Result<()> {
+            let handle = |f: AudioFrame, caf: &mut CafWriter| -> io::Result<()> {
                 if p.load(Ordering::Relaxed) || f.sample_rate != sample_rate || f.channels != channels {
                     return Ok(());
                 }
