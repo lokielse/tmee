@@ -129,12 +129,13 @@ impl Library {
     }
 
     pub fn add_track(&self, id: &MeetingId, t: TrackRecord) -> Result<()> {
-        self.conn().execute(
+        let conn = self.conn();
+        conn.execute(
             "INSERT INTO tracks (meeting_id, kind, file_name, start_offset_ms, sample_rate, channels)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![id.0, t.kind.as_str(), t.file_name, t.start_offset_ms, t.sample_rate, t.channels],
         )?;
-        self.write_meeting_json(id)
+        self.write_json_locked(&conn, id)
     }
 
     pub fn tracks(&self, id: &MeetingId) -> Result<Vec<TrackRecord>> {
@@ -162,15 +163,22 @@ impl Library {
     }
 
     /// Removes the rows and the meeting directory.
+    ///
+    /// The row delete runs in a transaction that is committed only after the
+    /// directory is gone: if removing the directory fails, the meeting stays
+    /// listed and the call can be retried.
     pub fn delete_meeting(&self, id: &MeetingId) -> Result<()> {
-        let n = self.conn().execute("DELETE FROM meetings WHERE id = ?1", params![id.0])?;
-        if n == 0 {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if tx.execute("DELETE FROM meetings WHERE id = ?1", params![id.0])? == 0 {
             return Err(Error::NotFound(format!("meeting {id}")));
         }
         match std::fs::remove_dir_all(self.meeting_dir(id)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
         }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Newest first. `None` lists every folder.
@@ -199,18 +207,24 @@ impl Library {
     }
 
     fn update(&self, id: &MeetingId, sql: &str, p: impl rusqlite::Params) -> Result<()> {
-        if self.conn().execute(sql, p)? == 0 {
+        let conn = self.conn();
+        if conn.execute(sql, p)? == 0 {
             return Err(Error::NotFound(format!("meeting {id}")));
         }
-        self.write_meeting_json(id)
+        self.write_json_locked(&conn, id)
     }
 
     /// Rewrites `<meeting_dir>/meeting.json` from the database (atomic replace).
     pub(crate) fn write_meeting_json(&self, id: &MeetingId) -> Result<()> {
-        let (meeting, tracks) = {
-            let conn = self.conn();
-            (get_meeting(&conn, id)?, query_tracks(&conn, id)?)
-        };
+        let conn = self.conn();
+        self.write_json_locked(&conn, id)
+    }
+
+    /// Reads, serializes and writes while the caller holds the connection lock,
+    /// so concurrent mutations cannot interleave and leave a stale file.
+    fn write_json_locked(&self, conn: &Connection, id: &MeetingId) -> Result<()> {
+        let meeting = get_meeting(conn, id)?;
+        let tracks = query_tracks(conn, id)?;
         let dir = self.meeting_dir(id);
         let bytes = serde_json::to_vec_pretty(&MeetingFile { meeting: &meeting, tracks: &tracks })?;
         let tmp = dir.join("meeting.json.tmp");

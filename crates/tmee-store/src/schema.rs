@@ -12,6 +12,7 @@ CREATE TABLE folders (
     created_at INTEGER NOT NULL,
     is_inbox INTEGER NOT NULL DEFAULT 0
 );
+CREATE UNIQUE INDEX folders_one_inbox ON folders(is_inbox) WHERE is_inbox = 1;
 CREATE TABLE meetings (
     id TEXT PRIMARY KEY,
     folder_id TEXT NOT NULL REFERENCES folders(id),

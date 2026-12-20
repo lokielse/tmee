@@ -144,3 +144,39 @@ fn library_is_clone_send_sync() {
     fn check<T: Clone + Send + Sync>() {}
     check::<Library>();
 }
+
+#[test]
+fn concurrent_mutations_keep_json_consistent() {
+    let (_d, l) = lib();
+    let m = new_meeting(&l, l.inbox(), "start", 1);
+    let handles: Vec<_> = (0..2)
+        .map(|t| {
+            let (l, id) = (l.clone(), m.id.clone());
+            std::thread::spawn(move || {
+                for i in 0..200 {
+                    l.rename_meeting(&id, &format!("t{t}-{i}")).unwrap();
+                    let s = if i % 2 == 0 { MeetingStatus::Finalizing } else { MeetingStatus::Ready };
+                    l.set_status(&id, s).unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let db = l.meeting(&m.id).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(l.meeting_dir(&m.id).join("meeting.json")).unwrap()).unwrap();
+    let file: Meeting = serde_json::from_value(json["meeting"].clone()).unwrap();
+    assert_eq!(file, db);
+    assert!(!l.meeting_dir(&m.id).join("meeting.json.tmp").exists());
+}
+
+#[test]
+fn only_one_inbox_row_allowed() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("t.sqlite");
+    Library::open(&db, &d.path().join("L")).unwrap();
+    let c = rusqlite::Connection::open(&db).unwrap();
+    assert!(c.execute("INSERT INTO folders (id, name, created_at, is_inbox) VALUES ('x','Inbox2',0,1)", []).is_err());
+}
