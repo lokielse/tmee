@@ -27,6 +27,7 @@ unsafe extern "C" {
 
     pub fn tmee_list_input_devices() -> *mut c_char;
     pub fn tmee_string_free(s: *mut c_char);
+    pub fn tmee_processes_using_mic() -> *mut c_char;
 
     pub fn tmee_list_capture_targets() -> *mut c_char;
     pub fn tmee_video_start(kind: u8, id: u32, out_path: *const c_char, err: *mut i32) -> TmeeHandle;

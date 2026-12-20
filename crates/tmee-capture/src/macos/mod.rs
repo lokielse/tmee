@@ -2,6 +2,7 @@ pub mod devices;
 pub mod encode;
 pub mod ffi;
 pub mod mic;
+pub mod mic_usage;
 pub mod notify;
 pub mod system_audio;
 pub mod video;
@@ -9,6 +10,7 @@ pub mod video;
 pub use devices::{InputDevice, list_input_devices};
 pub use encode::{aac_bitrate, encode_aac};
 pub use mic::MicCapture;
+pub use mic_usage::processes_using_mic;
 pub use system_audio::SystemAudioCapture;
 pub use video::{CaptureTarget, ScreenRecorder, list_capture_targets, media_duration_ms};
 

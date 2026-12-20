@@ -82,6 +82,13 @@ uint64_t tmee_video_first_frame_host_ns(tmee_handle h);
 // Playable duration of a media file in milliseconds, -1 if missing or unreadable.
 int64_t tmee_media_duration_ms(const char *path);
 
+// ---- Mic usage ----
+
+// JSON array of the bundle IDs (deduplicated) of other processes with an active audio input
+// (kAudioProcessPropertyIsRunningInput), excluding this process. Helper processes report their own
+// IDs, e.g. "com.google.Chrome.helper". "[]" on failure. Free with tmee_string_free.
+char *tmee_processes_using_mic(void);
+
 // ---- Encode ----
 
 // Encodes a 16-bit PCM CAF (finished, or with a -1 data size from a crash) to AAC in an M4A at

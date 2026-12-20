@@ -31,6 +31,8 @@ pub enum MenuAction {
     SetVideo(Option<CaptureTargetRef>),
     /// `None`: the Inbox.
     SetFolder(Option<FolderId>),
+    /// Turn the meeting reminder on or off (persisted).
+    SetReminder(bool),
     ShowPermissions,
     OpenLibrary,
     Quit,
@@ -209,6 +211,7 @@ impl MenuTarget {
         menu.addItem(&sep());
 
         menu.addItem(&self.item("Open library…", MenuAction::OpenLibrary, true, false));
+        menu.addItem(&self.item("Remind me to record", MenuAction::SetReminder(!m.settings.reminder_enabled), true, m.settings.reminder_enabled));
         menu.addItem(&self.item("Permissions…", MenuAction::ShowPermissions, true, false));
         menu.addItem(&sep());
         let quit = self.item("Quit Tmee", MenuAction::Quit, true, false);

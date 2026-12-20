@@ -37,10 +37,11 @@ mod app {
     use tmee_app::library_window;
     use tmee_app::app_state::{AppDeps, AppEvent, AppState, MacSourceFactory, RecorderStatus, quit_ready};
     use tmee_app::settings::default_settings_path;
-    use tmee_capture::macos::notify::{self, notify};
-    use tmee_capture::macos::{list_capture_targets, list_input_devices};
+    use tmee_capture::macos::notify::{self, NotifyAction, notify};
+    use tmee_capture::macos::{list_capture_targets, list_input_devices, processes_using_mic};
     use tmee_core::finalize::{Finalizer, default_encoder, recover_interrupted};
     use tmee_core::health::{HealthConfig, HealthWarning};
+    use tmee_core::reminder::{ReminderPolicy, app_name};
     use tmee_core::session::SessionDeps;
     use tmee_model::TrackKind;
     use tmee_store::Library;
@@ -51,6 +52,9 @@ mod app {
     use crate::status_item::{Look, StatusItem};
 
     const TICK: Duration = Duration::from_millis(100);
+    const REMINDER_POLL: Duration = Duration::from_secs(2);
+    const REMINDER_ID: &str = "meeting-reminder";
+    const REMINDER_ACTION: &str = "start-recording";
 
     actions!(tmee, [
         /// Tmee → Quit Tmee (Cmd-Q): the same finalize-waiting quit as the status item's Quit.
@@ -75,9 +79,6 @@ mod app {
             // No Dock icon while only the status item is shown (also LSUIElement in Info.plist).
             cx.set_activation_policy(ActivationPolicy::Accessory);
             library_window::install(cx);
-            // Action buttons arrive with the meeting reminder (Task 11).
-            notify::init(|id, action| eprintln!("tmee: notification {id}: action {action}"));
-
             let mtm = MainThreadMarker::new().expect("gpui runs on the main thread");
             let state = cx.new(|_| {
                 AppState::new(AppDeps {
@@ -100,6 +101,15 @@ mod app {
                 lists: lists.clone(),
             }));
             let (tx, actions) = unbounded();
+            // The reminder's "Start recording" button takes the same path as the menu item.
+            let notify_tx = tx.clone();
+            notify::init(move |id, action| {
+                if id == REMINDER_ID && action == REMINDER_ACTION {
+                    let _ = notify_tx.send(MenuAction::Start);
+                } else {
+                    eprintln!("tmee: notification {id}: action {action}");
+                }
+            });
             // The app menu shows while a window is open (activation policy Regular).
             let quit_tx = tx.clone();
             cx.on_action(move |_: &QuitTmee, _| {
@@ -135,6 +145,7 @@ mod app {
                 recovery: Some(start_recovery(lib.clone())),
                 start_after_recovery: false,
                 quit_requested: None,
+                reminder: Reminder::start(settings.reminder_enabled),
             };
             ui.refresh_lists();
 
@@ -204,6 +215,58 @@ mod app {
         start_after_recovery: bool,
         /// When Quit was chosen: quit once nothing is recording or finishing, or at the deadline.
         quit_requested: Option<Instant>,
+        reminder: Reminder,
+    }
+
+    /// Polls Core Audio for processes using the microphone every 2 s on its own thread (never the
+    /// main thread) while enabled, and turns the results into reminders.
+    struct Reminder {
+        enabled: Arc<AtomicBool>,
+        polls: Receiver<Vec<String>>,
+        policy: ReminderPolicy,
+        started: Instant,
+    }
+
+    impl Reminder {
+        fn start(enabled: bool) -> Self {
+            let enabled = Arc::new(AtomicBool::new(enabled));
+            let (tx, polls) = bounded(4);
+            let flag = enabled.clone();
+            let spawned = std::thread::Builder::new().name("tmee-mic-usage".into()).spawn(move || {
+                loop {
+                    std::thread::sleep(REMINDER_POLL);
+                    if flag.load(Ordering::Acquire) && tx.send(processes_using_mic()).is_err() {
+                        return; // the UI is gone
+                    }
+                }
+            });
+            if let Err(e) = spawned {
+                eprintln!("tmee: meeting reminder unavailable: {e}");
+            }
+            Self { enabled, polls, policy: ReminderPolicy::default(), started: Instant::now() }
+        }
+
+        /// Applies the setting and posts a reminder if the policy says so.
+        fn tick(&mut self, enabled: bool, recording: bool) {
+            if self.enabled.swap(enabled, Ordering::AcqRel) != enabled {
+                // A toggle starts a fresh session; polls from before it are stale.
+                self.policy = ReminderPolicy::default();
+            }
+            while let Ok(using) = self.polls.try_recv() {
+                if !enabled {
+                    continue;
+                }
+                if let Some(id) = self.policy.tick(&using, recording, self.started.elapsed()) {
+                    notify(
+                        REMINDER_ID,
+                        "Meeting detected",
+                        &format!("{} is using the microphone. Start recording?", app_name(&id)),
+                        None,
+                        Some(NotifyAction { id: REMINDER_ACTION, title: "Start recording" }),
+                    );
+                }
+            }
+        }
     }
 
     impl Ui {
@@ -242,6 +305,7 @@ mod app {
             }
 
             let s = self.state.read(cx);
+            self.reminder.tick(s.settings().reminder_enabled, s.status() != RecorderStatus::Idle);
             let status = s.status();
             let finishing = s.is_finishing();
             // Launch recovery is not waited for: an interrupted recovery runs again next launch.
@@ -302,6 +366,7 @@ mod app {
                     library_window::open(lib, shortcut, cx);
                     Ok(())
                 }
+                MenuAction::SetReminder(on) => self.state.update(cx, |s, _| s.set_reminder_enabled(on)),
                 MenuAction::ShowPermissions => {
                     let video = self.state.read(cx).settings().video.is_some();
                     permissions::open(video, cx);
