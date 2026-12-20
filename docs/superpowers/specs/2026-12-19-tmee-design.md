@@ -323,6 +323,30 @@ gpui-kit for all UI content. Switching framework is not the fallback.
 3. SpeechAnalyzer streaming from Rust through TmeeKit, latency on real meeting audio.
 4. Teams transcript/captions readable via Accessibility.
 
+### Spike results (2026-12-20)
+
+1. **UI — passed.** gpui-kit 1.0 builds without Xcode using the `gpui_platform/runtime_shaders`
+   feature (Command Line Tools only). `WindowKind::PopUp` is a non-activating `NSPanel` at pop-up
+   level that joins all Spaces: it stays on top, does not steal focus, survives full-screen apps.
+   `cx.set_activation_policy(ActivationPolicy::Accessory)` hides the Dock icon. gpui has no status
+   item API; an `NSStatusItem` created via `objc2-app-kit` works alongside gpui (fallback from §8
+   applied to the status item only).
+2. **Audio capture — passed with one required change.** A Core Audio process tap
+   (`CATapDescription(stereoGlobalTapButExcludeProcesses:)`, 48 kHz stereo Float32) works, but the
+   aggregate device **must be tap-only** (no output sub-device, no main sub-device): with a
+   Bluetooth headset (HFP, 16 kHz mono) as the output sub-device the IOProc delivered zero frames.
+   Opening a Bluetooth headset's mic forces it into HFP (16 kHz); the mic picker shows which
+   devices are Bluetooth and warns about this.
+3. **Live STT — passed.** `SpeechTranscriber` (en-US) with
+   `reportingOptions: [.volatileResults, .fastResults]` streams word by word; final segments arrive
+   ~0.5–1 s after the phrase ends. Negation, rescheduling, names, "Confluence", "API" were all
+   correct on a test sentence. It wants 16 kHz mono Int16 input; assets are installed via
+   `AssetInventory` on first use.
+4. **Rust ↔ Swift — passed.** A SwiftPM static library (`type: .static`) exporting `@_cdecl`
+   functions, built by `swift build` from `build.rs` and linked with the Swift runtime from
+   `/usr/lib/swift`, works with Command Line Tools only. Swift language mode 5 is used for the kit.
+5. **Teams Accessibility — pending** (needs a live Teams meeting).
+
 ## 9. Left to the builder
 
 - Rust↔Swift bridging technique; crate boundaries beyond the outline above.
