@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
@@ -7,6 +7,7 @@ use std::time::Duration;
 use tmee_capture::caf::read_caf;
 use tmee_capture::source::{AudioSource, CaptureError, FakeAudioSource, VideoSource};
 use tmee_core::session::{RecordingSession, SessionConfig, SessionEvent, Sources};
+use tmee_model::clock::host_time_now_ns;
 use tmee_model::{AudioPreset, MeetingStatus, TrackKind, VideoTargetKind};
 use tmee_store::Library;
 
@@ -43,6 +44,10 @@ impl VideoSource for FailingVideo {
     fn recorded_duration_ms(&self, _out: &Path) -> Option<u64> {
         None
     }
+    fn set_paused(&mut self, _paused: bool) {}
+    fn first_frame_host_ns(&self) -> Option<u64> {
+        None
+    }
 }
 
 struct DyingVideo(Arc<AtomicBool>);
@@ -59,16 +64,31 @@ impl VideoSource for DyingVideo {
     fn recorded_duration_ms(&self, _out: &Path) -> Option<u64> {
         None
     }
+    fn set_paused(&mut self, _paused: bool) {}
+    fn first_frame_host_ns(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Creates `out` on start (with content when `write`, empty otherwise) and can die on demand.
-/// Its "duration" is 1500 ms for a non-empty file, so no real mp4 is needed.
+/// Its "duration" is 1500 ms for a non-empty file, so no real mp4 is needed. With
+/// `first_frame_after`, it reports a first frame that long after `start` (else none). Every
+/// `set_paused` call is recorded in `pauses`.
 struct FileVideo {
     write: bool,
     dead: Arc<AtomicBool>,
+    first_frame_after: Option<Duration>,
+    started_ns: u64,
+    pauses: Arc<Mutex<Vec<bool>>>,
+}
+impl FileVideo {
+    fn new(write: bool, dead: Arc<AtomicBool>) -> Self {
+        Self { write, dead, first_frame_after: None, started_ns: 0, pauses: Arc::default() }
+    }
 }
 impl VideoSource for FileVideo {
     fn start(&mut self, out: &Path) -> Result<(), CaptureError> {
+        self.started_ns = host_time_now_ns();
         let bytes: &[u8] = if self.write { b"fake video" } else { b"" };
         std::fs::write(out, bytes).map_err(|e| CaptureError::Other(e.to_string()))
     }
@@ -80,6 +100,34 @@ impl VideoSource for FileVideo {
     }
     fn recorded_duration_ms(&self, out: &Path) -> Option<u64> {
         std::fs::metadata(out).ok().filter(|m| m.len() > 0).map(|_| 1500)
+    }
+    fn set_paused(&mut self, paused: bool) {
+        self.pauses.lock().unwrap().push(paused);
+    }
+    fn first_frame_host_ns(&self) -> Option<u64> {
+        self.first_frame_after.map(|d| self.started_ns + d.as_nanos() as u64)
+    }
+}
+
+/// Writes a partial `out`, then fails to start.
+struct PartialStartVideo;
+impl VideoSource for PartialStartVideo {
+    fn start(&mut self, out: &Path) -> Result<(), CaptureError> {
+        std::fs::write(out, b"partial").unwrap();
+        Err(CaptureError::Other("encoder setup failed".into()))
+    }
+    fn stop(&mut self) -> Result<(), CaptureError> {
+        Ok(())
+    }
+    fn failed(&self) -> Option<String> {
+        None
+    }
+    fn recorded_duration_ms(&self, out: &Path) -> Option<u64> {
+        out.exists().then_some(1500)
+    }
+    fn set_paused(&mut self, _paused: bool) {}
+    fn first_frame_host_ns(&self) -> Option<u64> {
+        None
     }
 }
 
@@ -277,7 +325,7 @@ fn same_format_tracks_do_not_mix() {
 #[test]
 fn video_registers_screen_track_at_stop() {
     let (_d, l) = lib();
-    let video = FileVideo { write: true, dead: Arc::new(AtomicBool::new(false)) };
+    let video = FileVideo::new(true, Arc::new(AtomicBool::new(false)));
     let s = RecordingSession::start(
         &l,
         cfg(&l, Some(VideoTargetKind::Display)),
@@ -301,7 +349,7 @@ fn video_registers_screen_track_at_stop() {
 fn video_dying_midway_keeps_what_was_recorded() {
     let (_d, l) = lib();
     let dead = Arc::new(AtomicBool::new(false));
-    let video = FileVideo { write: true, dead: dead.clone() };
+    let video = FileVideo::new(true, dead.clone());
     let s = RecordingSession::start(
         &l,
         cfg(&l, Some(VideoTargetKind::Window)),
@@ -326,7 +374,7 @@ fn video_dying_midway_keeps_what_was_recorded() {
 fn video_dying_midway_without_media_drops_video() {
     let (_d, l) = lib();
     let dead = Arc::new(AtomicBool::new(false));
-    let video = FileVideo { write: false, dead: dead.clone() };
+    let video = FileVideo::new(false, dead.clone());
     let s = RecordingSession::start(
         &l,
         cfg(&l, Some(VideoTargetKind::Display)),
@@ -343,4 +391,59 @@ fn video_dying_midway_without_media_drops_video() {
     assert!(l.tracks(&id).unwrap().iter().all(|t| t.kind != TrackKind::Screen));
     assert!(!l.meeting_dir(&id).join("screen.mp4").exists(), "empty screen.mp4 must be deleted");
     assert!(read_caf(&l.meeting_dir(&id).join("mic.caf")).unwrap().samples.len() > 5_000);
+}
+
+#[test]
+fn screen_offset_is_measured_at_first_video_frame() {
+    let (_d, l) = lib();
+    let mut video = FileVideo::new(true, Arc::new(AtomicBool::new(false)));
+    video.first_frame_after = Some(Duration::from_millis(300));
+    let s = RecordingSession::start(
+        &l,
+        cfg(&l, Some(VideoTargetKind::Display)),
+        Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(video)) },
+    )
+    .unwrap();
+    sleep(Duration::from_millis(400));
+    let id = s.stop().unwrap();
+    let tracks = l.tracks(&id).unwrap();
+    let screen = tracks.iter().find(|t| t.kind == TrackKind::Screen).expect("screen track").start_offset_ms;
+    assert!((280..420).contains(&screen), "screen offset {screen}, expected ~300 (first frame)");
+}
+
+#[test]
+fn pause_and_resume_reach_the_video_source() {
+    let (_d, l) = lib();
+    let video = FileVideo::new(true, Arc::new(AtomicBool::new(false)));
+    let pauses = video.pauses.clone();
+    let mut s = RecordingSession::start(
+        &l,
+        cfg(&l, Some(VideoTargetKind::Display)),
+        Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(video)) },
+    )
+    .unwrap();
+    s.pause();
+    s.pause(); // already paused: not forwarded again
+    s.resume();
+    s.resume();
+    assert_eq!(*pauses.lock().unwrap(), vec![true, false]);
+    s.stop().unwrap();
+}
+
+#[test]
+fn video_start_error_removes_leftover_file() {
+    let (_d, l) = lib();
+    let s = RecordingSession::start(
+        &l,
+        cfg(&l, Some(VideoTargetKind::Display)),
+        Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(PartialStartVideo)) },
+    )
+    .unwrap();
+    assert!(s.events().try_iter().any(|e| matches!(e, SessionEvent::VideoFailed(m) if m.contains("encoder setup"))));
+    let dir = l.meeting_dir(s.id());
+    assert!(!dir.join("screen.mp4").exists(), "leftover screen.mp4 after a failed start");
+    let id = s.stop().unwrap();
+    let m = l.meeting(&id).unwrap();
+    assert!(!m.has_video);
+    assert!(l.tracks(&id).unwrap().iter().all(|t| t.kind != TrackKind::Screen));
 }

@@ -60,7 +60,7 @@ void tmee_string_free(char *s);
 char *tmee_list_capture_targets(void);
 
 // Records a display (Tmee's own windows excluded) or a single window to an H.264 MP4 at `out_path`
-// (overwritten): 15 fps, cursor shown, no audio, movie fragments every 2 s so the file stays
+// (overwritten; discarded if no frame was ever written): 15 fps, cursor shown, no audio, movie fragments every 2 s so the file stays
 // playable if the process dies. NULL on failure with `*err` set (TMEE_ERR_PERMISSION when Screen
 // Recording is not granted, TMEE_ERR_DEVICE_UNAVAILABLE when the target does not exist).
 // Stop with tmee_capture_stop.
@@ -69,6 +69,15 @@ tmee_handle tmee_video_start(uint8_t kind, uint32_t id, const char *out_path, in
 // 0 while recording; otherwise the error code of the failure that ended it (stream stopped,
 // encoder error). Also TMEE_ERR_OTHER for an unknown or stopped handle.
 int32_t tmee_video_status(tmee_handle h);
+
+// Pauses or resumes a video capture. While paused no frame is written; the paused time is cut from
+// the file (later frames are shifted back), matching the audio writers' pause. No-op for an unknown
+// or stopped handle.
+void tmee_video_set_paused(tmee_handle h, bool paused);
+
+// Host time (CLOCK_UPTIME_RAW ns, same basis as tmee_audio_cb) of the file's time zero: its first
+// written frame, pause-adjusted. 0 while no frame was written, or for an unknown/stopped handle.
+uint64_t tmee_video_first_frame_host_ns(tmee_handle h);
 
 // Playable duration of a media file in milliseconds, -1 if missing or unreadable.
 int64_t tmee_media_duration_ms(const char *path);

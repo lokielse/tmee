@@ -35,6 +35,12 @@ pub trait VideoSource: Send {
     /// trait (instead of the session calling `media_duration_ms` directly) so the session stays
     /// platform-agnostic and tests can fake a recording without a real mp4.
     fn recorded_duration_ms(&self, out: &Path) -> Option<u64>;
+    /// While paused the source records nothing and the paused time is cut from the file, so the
+    /// video timeline matches the (equally cut) audio timeline. Called only on state changes.
+    fn set_paused(&mut self, paused: bool);
+    /// Host time (`host_time_now_ns` timeline) of the file's time zero, i.e. its first frame, once
+    /// one was written. The session derives the screen track's `start_offset_ms` from it.
+    fn first_frame_host_ns(&self) -> Option<u64>;
 }
 
 #[cfg(any(test, feature = "test-util"))]

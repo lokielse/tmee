@@ -29,5 +29,7 @@ unsafe extern "C" {
     pub fn tmee_list_capture_targets() -> *mut c_char;
     pub fn tmee_video_start(kind: u8, id: u32, out_path: *const c_char, err: *mut i32) -> TmeeHandle;
     pub fn tmee_video_status(h: TmeeHandle) -> i32;
+    pub fn tmee_video_set_paused(h: TmeeHandle, paused: bool);
+    pub fn tmee_video_first_frame_host_ns(h: TmeeHandle) -> u64;
     pub fn tmee_media_duration_ms(path: *const c_char) -> i64;
 }

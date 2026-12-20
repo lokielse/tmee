@@ -37,9 +37,9 @@ private func isPermissionError(_ error: Error) -> Bool {
     return e.domain == SCStreamErrorDomain && e.code == SCStreamError.Code.userDeclined.rawValue
 }
 
-private func shareableContent(timeout: TimeInterval) -> Result<SCShareableContent, CaptureFailure> {
+private func shareableContent(onScreenOnly: Bool, timeout: TimeInterval) -> Result<SCShareableContent, CaptureFailure> {
     let r: (SCShareableContent?, Error?)? = waitFor(timeout) { done in
-        SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { c, e in done((c, e)) }
+        SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: onScreenOnly) { c, e in done((c, e)) }
     }
     guard let r else { return .failure(CaptureFailure(code: tmeeErrOther, message: "SCShareableContent timed out")) }
     if let c = r.0 { return .success(c) }
@@ -65,7 +65,7 @@ func listCaptureTargets() -> [[String: Any]] {
             }
         }
     }
-    guard CGPreflightScreenCaptureAccess(), case .success(let content) = shareableContent(timeout: 3) else { return out }
+    guard CGPreflightScreenCaptureAccess(), case .success(let content) = shareableContent(onScreenOnly: true, timeout: 3) else { return out }
     let pid = getpid()
     for w in content.windows where w.windowLayer == 0 && w.isOnScreen && w.frame.width >= 50 && w.frame.height >= 50 {
         guard let title = w.title, !title.isEmpty, let app = w.owningApplication, app.processID != pid else { continue }
@@ -112,11 +112,20 @@ final class VideoCapture: NSObject, TmeeCapture, SCStreamOutput, SCStreamDelegat
     private let queue = DispatchQueue(label: "io.github.lokielse.tmee.video")
     private let statusLock = NSLock()
     private var statusCode: Int32 = tmeeOK
+    /// Host ns of the file's time zero (first appended frame, pause-adjusted); 0 = none yet. Under statusLock.
+    private var firstFrameNs: UInt64 = 0
     private var stream: SCStream?
-    // Touched only on `queue`.
+    // Touched only on `queue`. PTS are on the host time clock (CLOCK_UPTIME_RAW in seconds).
     private var sessionStarted = false
     private var finished = false
+    /// Last appended (pause-adjusted) PTS; invalid until a frame was appended.
     private var lastPTS = CMTime.invalid
+    /// Host time the current pause began; nil while recording.
+    private var pausedSince: CMTime?
+    /// Total paused time so far: subtracted from every later PTS.
+    private var pauseOffset = CMTime.zero
+    /// Frames captured before this instant (i.e. during the last pause) are dropped.
+    private var dropBefore = CMTime.invalid
 
     init(filter: SCContentFilter, url: URL) throws {
         self.filter = filter
@@ -162,6 +171,27 @@ final class VideoCapture: NSObject, TmeeCapture, SCStreamOutput, SCStreamDelegat
         return statusCode
     }
 
+    var firstFrameHostNs: UInt64 {
+        statusLock.lock()
+        defer { statusLock.unlock() }
+        return firstFrameNs
+    }
+
+    /// Paused time is cut from the file: frames are dropped while paused, and later frames are
+    /// shifted back by the total paused duration so the video timeline matches the audio's.
+    func setPaused(_ paused: Bool) {
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        queue.sync {
+            if paused, pausedSince == nil {
+                pausedSince = now
+            } else if !paused, let since = pausedSince {
+                pauseOffset = pauseOffset + (now - since)
+                pausedSince = nil
+                dropBefore = now
+            }
+        }
+    }
+
     /// Records the first failure only.
     private func fail(_ code: Int32, _ message: String) {
         statusLock.lock()
@@ -204,30 +234,69 @@ final class VideoCapture: NSObject, TmeeCapture, SCStreamOutput, SCStreamDelegat
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, !finished, sb.isValid, isCompleteFrame(sb) else { return }
+        guard type == .screen, !finished, sb.isValid else { return }
+        switch frameStatus(sb) {
+        case .complete:
+            break
+        case .stopped:
+            // E.g. the recorded window was closed: surface it instead of silently recording nothing.
+            fail(tmeeErrOther, "stream stopped")
+            return
+        default:
+            return // idle, blank, suspended...: no new image
+        }
         if writer.status == .failed {
             fail(tmeeErrOther, "writer failed: \(String(describing: writer.error))")
             return
         }
-        let pts = sb.presentationTimeStamp
+        let captured = sb.presentationTimeStamp
+        guard pausedSince == nil, !dropBefore.isValid || captured >= dropBefore else { return }
+        let pts = captured - pauseOffset
+        guard !lastPTS.isValid || pts > lastPTS else { return }
+        guard input.isReadyForMoreMediaData else { return } // encoder busy: drop this frame
+        guard let frame = pauseOffset == .zero ? sb : retimed(sb, by: pauseOffset) else { return }
         if !sessionStarted {
             writer.startSession(atSourceTime: pts)
             sessionStarted = true
         }
-        guard input.isReadyForMoreMediaData else { return } // encoder busy: drop this frame
-        if input.append(sb) {
+        if input.append(frame) {
+            if !lastPTS.isValid {
+                let ns = CMTimeConvertScale(pts, timescale: 1_000_000_000, method: .roundHalfAwayFromZero).value
+                statusLock.lock()
+                firstFrameNs = UInt64(max(ns, 1))
+                statusLock.unlock()
+            }
             lastPTS = pts
         } else {
             fail(tmeeErrOther, "append failed: \(String(describing: writer.error))")
         }
     }
 
-    /// Idle and blank frames carry no new image.
-    private func isCompleteFrame(_ sb: CMSampleBuffer) -> Bool {
+    private func frameStatus(_ sb: CMSampleBuffer) -> SCFrameStatus? {
         guard let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-              let raw = atts.first?[.status] as? Int,
-              let status = SCFrameStatus(rawValue: raw) else { return false }
-        return status == .complete
+              let raw = atts.first?[.status] as? Int else { return nil }
+        return SCFrameStatus(rawValue: raw)
+    }
+
+    /// Copy of `sb` with every timestamp moved `offset` earlier.
+    private func retimed(_ sb: CMSampleBuffer, by offset: CMTime) -> CMSampleBuffer? {
+        var count: CMItemCount = 0
+        guard CMSampleBufferGetSampleTimingInfoArray(sb, entryCount: 0, arrayToFill: nil, entriesNeededOut: &count) == noErr,
+              count > 0 else { return nil }
+        var timing = [CMSampleTimingInfo](repeating: CMSampleTimingInfo(), count: count)
+        guard CMSampleBufferGetSampleTimingInfoArray(sb, entryCount: count, arrayToFill: &timing, entriesNeededOut: &count) == noErr
+        else { return nil }
+        for i in timing.indices {
+            timing[i].presentationTimeStamp = timing[i].presentationTimeStamp - offset
+            if timing[i].decodeTimeStamp.isValid {
+                timing[i].decodeTimeStamp = timing[i].decodeTimeStamp - offset
+            }
+        }
+        var out: CMSampleBuffer?
+        let st = CMSampleBufferCreateCopyWithNewTiming(allocator: kCFAllocatorDefault, sampleBuffer: sb,
+                                                       sampleTimingEntryCount: count, sampleTimingArray: &timing,
+                                                       sampleBufferOut: &out)
+        return st == noErr ? out : nil
     }
 
     /// Safe on a partially started capture.
@@ -237,22 +306,25 @@ final class VideoCapture: NSObject, TmeeCapture, SCStreamOutput, SCStreamDelegat
             try? stream.removeStreamOutput(self, type: .screen)
             self.stream = nil
         }
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
         // Drain callbacks; none touches the writer afterwards.
-        let (started, last): (Bool, CMTime) = queue.sync {
+        let (last, end): (CMTime, CMTime) = queue.sync {
             finished = true
-            return (sessionStarted, lastPTS)
+            // Recording time "now" on the file's timeline (a pause still in progress is cut too).
+            return (lastPTS, (pausedSince ?? now) - pauseOffset)
         }
         guard writer.status == .writing else { return }
-        guard started else {
+        // No frame appended: endSession/finishWriting with an invalid time would raise an
+        // Objective-C exception and abort the whole process. Discard the empty file instead.
+        guard last.isValid else {
             writer.cancelWriting()
             return
         }
         input.markAsFinished()
         // SCK only delivers frames when the screen changes: extend the last frame up to now, unless
         // the stream died earlier (then the video ends at its last frame).
-        let now = CMClockGetTime(CMClockGetHostTimeClock())
-        let extend = status == tmeeOK && last.isValid && now > last
-        writer.endSession(atSourceTime: extend ? now : last)
+        let extend = status == tmeeOK && end.isValid && end > last
+        writer.endSession(atSourceTime: extend ? end : last)
         _ = waitFor(10) { done in writer.finishWriting { done(()) } }
         if writer.status != .completed {
             NSLog("TmeeKit video: finishWriting: %@", String(describing: writer.error))
@@ -265,7 +337,9 @@ private func makeFilter(kind: UInt8, id: UInt32) throws -> SCContentFilter {
         throw CaptureFailure(code: tmeeErrPermission, message: "Screen Recording permission not granted")
     }
     let content: SCShareableContent
-    switch shareableContent(timeout: 5) {
+    // All windows, not just on-screen ones: the own-app exclusion must also find a Tmee whose
+    // windows are hidden right now (they may appear mid-recording).
+    switch shareableContent(onScreenOnly: false, timeout: 5) {
     case .success(let c): content = c
     case .failure(let f): throw f
     }
@@ -312,6 +386,16 @@ public func tmeeVideoStart(_ kind: UInt8, _ id: UInt32, _ outPath: UnsafePointer
         err?.pointee = tmeeErrOther
     }
     return nil
+}
+
+@_cdecl("tmee_video_set_paused")
+public func tmeeVideoSetPaused(_ handle: UnsafeMutableRawPointer?, _ paused: Bool) {
+    (CaptureRegistry.get(handle) as? VideoCapture)?.setPaused(paused)
+}
+
+@_cdecl("tmee_video_first_frame_host_ns")
+public func tmeeVideoFirstFrameHostNs(_ handle: UnsafeMutableRawPointer?) -> UInt64 {
+    (CaptureRegistry.get(handle) as? VideoCapture)?.firstFrameHostNs ?? 0
 }
 
 @_cdecl("tmee_video_status")

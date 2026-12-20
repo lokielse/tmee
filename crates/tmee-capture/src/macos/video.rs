@@ -70,6 +70,8 @@ fn error_for(code: i32, what: String) -> CaptureError {
 pub struct ScreenRecorder {
     target: CaptureTarget,
     handle: Option<ffi::TmeeHandle>,
+    /// First-frame host time, captured right before the handle is released by `stop`.
+    first_frame_ns: Option<u64>,
 }
 
 // SAFETY: the handle is an opaque never-reused id that TmeeKit accepts from any thread.
@@ -77,7 +79,7 @@ unsafe impl Send for ScreenRecorder {}
 
 impl ScreenRecorder {
     pub fn new(target: CaptureTarget) -> Self {
-        Self { target, handle: None }
+        Self { target, handle: None, first_frame_ns: None }
     }
 
     pub fn target(&self) -> &CaptureTarget {
@@ -103,12 +105,16 @@ impl VideoSource for ScreenRecorder {
             return Err(error_for(err, what));
         }
         self.handle = Some(h);
+        self.first_frame_ns = None;
         Ok(())
     }
 
     /// Finishes the file. Idempotent.
     fn stop(&mut self) -> Result<(), CaptureError> {
-        if let Some(h) = self.handle.take() {
+        if let Some(h) = self.handle {
+            // Read first: the handle (and TmeeKit's copy of the value) is gone after the stop.
+            self.first_frame_ns = self.first_frame_host_ns();
+            self.handle = None;
             // SAFETY: `h` came from a successful start and is stopped exactly once here.
             unsafe { ffi::tmee_capture_stop(h) };
         }
@@ -124,6 +130,20 @@ impl VideoSource for ScreenRecorder {
 
     fn recorded_duration_ms(&self, out: &Path) -> Option<u64> {
         media_duration_ms(out)
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        if let Some(h) = self.handle {
+            // SAFETY: `h` is a live handle.
+            unsafe { ffi::tmee_video_set_paused(h, paused) };
+        }
+    }
+
+    fn first_frame_host_ns(&self) -> Option<u64> {
+        let Some(h) = self.handle else { return self.first_frame_ns };
+        // SAFETY: `h` is a live handle.
+        let ns = unsafe { ffi::tmee_video_first_frame_host_ns(h) };
+        (ns != 0).then_some(ns)
     }
 }
 
