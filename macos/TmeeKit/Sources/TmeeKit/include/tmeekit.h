@@ -136,28 +136,35 @@ char *tmee_stt_locales(void);
 typedef void (*tmee_progress_cb)(void *ctx, double fraction);
 
 // Installs the locale's speech assets via AssetInventory (no-op when installed; Apple downloads
-// them). Blocking. `cb` may be NULL. TMEE_OK once installed; TMEE_ERR_UNSUPPORTED for a locale
-// SpeechTranscriber does not support; TMEE_ERR_OTHER when the download or install failed.
+// them). Blocking. `cb` may be NULL; it reports non-decreasing fractions ending with 1.0 on success.
+// TMEE_OK once installed; TMEE_ERR_UNSUPPORTED for a locale SpeechTranscriber does not support;
+// TMEE_ERR_NOT_INSTALLED when the assets are still not installed afterwards; TMEE_ERR_OTHER when
+// the download or install failed.
 int32_t tmee_stt_install(const char *locale, tmee_progress_cb cb, void *ctx);
 
 // Receives a transcription result. `text` is only valid during the call. Times are seconds from
 // the start of the pushed audio (stream) or of the file.
+// Stream failure: when the analyzer dies mid-stream, `cb` is called once more with `text` NULL
+// (is_final false, times 0) and never again; later pushes are dropped and tmee_stt_finish returns
+// TMEE_ERR_OTHER. tmee_stt_transcribe_file never passes NULL (it returns the error instead).
 typedef void (*tmee_stt_cb)(void *ctx, bool is_final, const char *text, double start_s, double end_s);
 
 // Starts a live stream: SpeechTranscriber(locale, reportingOptions [.volatileResults, .fastResults],
 // attributeOptions [.audioTimeRange]). Pushed audio is float32 interleaved at `sample_rate` x
-// `channels`, converted inside to the analyzer's best format. `cb` runs on a non-main thread,
+// `channels`, converted inside to the analyzer's best format and queued (at most 500 buffers; when
+// the analyzer falls that far behind the oldest are dropped). `cb` runs on a non-main thread,
 // never concurrently, never after tmee_stt_finish returns. Blocking. NULL on failure with `*err` set:
 // TMEE_ERR_UNSUPPORTED (unknown locale), TMEE_ERR_NOT_INSTALLED (assets missing), TMEE_ERR_OTHER.
 tmee_handle tmee_stt_start(const char *locale, uint32_t sample_rate, uint32_t channels,
                            tmee_stt_cb cb, void *ctx, int32_t *err);
 
 // Copies `frames` frames into the stream. Never waits for recognition. No-op for an unknown or
-// finished handle.
+// finished handle, or after the analyzer died.
 void tmee_stt_push(tmee_handle h, const float *interleaved, uint32_t frames);
 
-// Ends input (finalizeAndFinishThroughEndOfInput), delivers the remaining finals, waits at most
-// 10 s, then releases `h`. TMEE_OK, or TMEE_ERR_OTHER on timeout, failure or an unknown handle.
+// Ends input (flushing the converter, then finalizeAndFinishThroughEndOfInput), delivers the
+// remaining finals, waits at most 10 s, then releases `h`. TMEE_OK, or TMEE_ERR_OTHER on timeout,
+// failure (including an analyzer that died earlier) or an unknown handle.
 int32_t tmee_stt_finish(tmee_handle h);
 
 // Transcribes a whole audio file (.caf, .m4a, .wav) with SpeechAnalyzer(inputAudioFile:),

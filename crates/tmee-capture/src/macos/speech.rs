@@ -5,6 +5,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::Mutex;
 
 use crossbeam_channel::{Receiver, Sender};
 use serde::Deserialize;
@@ -67,18 +68,30 @@ unsafe extern "C" fn progress_cb(ctx: *mut c_void, fraction: f64) {
     let _ = catch_unwind(AssertUnwindSafe(|| progress(fraction)));
 }
 
-/// `tmee_stt_cb`: `ctx` is a `Sender<SttUpdate>` that outlives every callback.
+/// What `tmee_stt_cb` feeds. `None` once the analyzer died, which disconnects `updates`.
+type SttCtx = Mutex<Option<Sender<SttUpdate>>>;
+
+/// `tmee_stt_cb`: `ctx` is an `SttCtx` that outlives every callback. A NULL `text` means the
+/// analyzer died: the sender is dropped so receivers see a disconnected channel.
 unsafe extern "C" fn stt_cb(ctx: *mut c_void, is_final: bool, text: *const c_char, start_s: f64, end_s: f64) {
-    if ctx.is_null() || text.is_null() {
+    if ctx.is_null() {
         return;
     }
-    // SAFETY: the sender is freed only after tmee_stt_finish / tmee_stt_transcribe_file returned
+    // SAFETY: the context is freed only after tmee_stt_finish / tmee_stt_transcribe_file returned
     // (or tmee_stt_start failed), after which TmeeKit never calls back.
-    let tx = unsafe { &*(ctx as *const Sender<SttUpdate>) };
-    // SAFETY: `text` is a NUL-terminated string valid during the call.
-    let text = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+    let ctx = unsafe { &*(ctx as *const SttCtx) };
+    // A panic must not unwind into Swift.
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let _ = tx.send(SttUpdate { is_final, text, start_s, end_s });
+        let mut tx = ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if text.is_null() {
+            tx.take();
+            return;
+        }
+        // SAFETY: `text` is a NUL-terminated string valid during the call.
+        let text = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+        if let Some(tx) = tx.as_ref() {
+            let _ = tx.send(SttUpdate { is_final, text, start_s, end_s });
+        }
     }));
 }
 
@@ -100,7 +113,7 @@ impl SttEngine for AppleSpeech {
     fn start(&self, locale: &str, sample_rate: u32, channels: u16) -> Result<Box<dyn SttStream>, String> {
         let c_locale = locale_cstring(locale)?;
         let (tx, rx) = crossbeam_channel::unbounded();
-        let ctx = Box::into_raw(Box::new(tx));
+        let ctx: *mut SttCtx = Box::into_raw(Box::new(Mutex::new(Some(tx))));
         let mut err = ffi::TMEE_OK;
         // SAFETY: `c_locale` is alive for the call; `ctx` stays valid until tmee_stt_finish
         // returned (freed in `AppleSttStream::finish`); `err` is a valid out-pointer.
@@ -110,17 +123,18 @@ impl SttEngine for AppleSpeech {
             drop(unsafe { Box::from_raw(ctx) });
             return Err(speech_error(err, locale, "speech stream start"));
         }
-        Ok(Box::new(AppleSttStream { handle, ctx, rx, channels: channels.max(1) as usize }))
+        Ok(Box::new(AppleSttStream { handle, ctx, rx, channels: channels.max(1) as usize, locale: locale.to_owned() }))
     }
 
     fn transcribe_file(&self, path: &Path, locale: &str) -> Result<Vec<SttUpdate>, String> {
         let c_locale = locale_cstring(locale)?;
         let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| format!("path contains NUL: {}", path.display()))?;
         let (tx, rx) = crossbeam_channel::unbounded();
-        // SAFETY: both strings and `tx` are alive for the blocking call; TmeeKit stops calling
+        let ctx: SttCtx = Mutex::new(Some(tx));
+        // SAFETY: both strings and `ctx` are alive for the blocking call; TmeeKit stops calling
         // back before it returns.
-        let code = unsafe { ffi::tmee_stt_transcribe_file(c_path.as_ptr(), c_locale.as_ptr(), stt_cb, &tx as *const Sender<SttUpdate> as *mut c_void) };
-        drop(tx);
+        let code = unsafe { ffi::tmee_stt_transcribe_file(c_path.as_ptr(), c_locale.as_ptr(), stt_cb, &ctx as *const SttCtx as *mut c_void) };
+        drop(ctx);
         if code != ffi::TMEE_OK {
             return Err(speech_error(code, locale, &format!("transcribing {}", path.display())));
         }
@@ -128,12 +142,14 @@ impl SttEngine for AppleSpeech {
     }
 }
 
-/// A live TmeeKit stream plus the sender its callback feeds.
+/// A live TmeeKit stream plus the sender its callback feeds. `updates` disconnects when the
+/// stream finishes or the analyzer dies mid-stream (then `finish` returns `Err`).
 struct AppleSttStream {
     handle: ffi::TmeeHandle,
-    ctx: *mut Sender<SttUpdate>,
+    ctx: *mut SttCtx,
     rx: Receiver<SttUpdate>,
     channels: usize,
+    locale: String,
 }
 
 // SAFETY: the handle is an opaque id usable from any thread; `ctx` is only freed in `close`, after
@@ -150,8 +166,13 @@ impl AppleSttStream {
         let code = unsafe { ffi::tmee_stt_finish(self.handle) };
         self.handle = std::ptr::null_mut();
         // SAFETY: tmee_stt_finish returned, so no callback is running or will run with `ctx`.
-        drop(unsafe { Box::from_raw(self.ctx) });
-        if code == ffi::TMEE_OK { Ok(()) } else { Err(format!("speech stream finish failed (code {code})")) }
+        let ctx = unsafe { Box::from_raw(self.ctx) };
+        let died = ctx.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        match code {
+            ffi::TMEE_OK => Ok(()),
+            _ if died => Err(format!("the speech analyzer for {} stopped with an error mid-stream", self.locale)),
+            _ => Err(format!("finishing the speech stream for {} failed (code {code})", self.locale)),
+        }
     }
 }
 
@@ -177,5 +198,26 @@ impl SttStream for AppleSttStream {
 impl Drop for AppleSttStream {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_text_disconnects_updates() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let ctx: SttCtx = Mutex::new(Some(tx));
+        let ctx_ptr = &ctx as *const SttCtx as *mut c_void;
+        let text = CString::new("hello").unwrap();
+        // SAFETY: `ctx` and `text` are alive for both calls.
+        unsafe {
+            stt_cb(ctx_ptr, true, text.as_ptr(), 0.0, 1.0);
+            stt_cb(ctx_ptr, false, std::ptr::null(), 0.0, 0.0);
+        }
+        assert_eq!(rx.recv().unwrap().text, "hello");
+        assert!(rx.recv().is_err(), "updates must disconnect when the analyzer dies");
+        assert!(ctx.lock().unwrap().is_none());
     }
 }

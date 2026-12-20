@@ -19,6 +19,11 @@ public typealias TmeeSttCallback = @convention(c) (
 /// Longest `tmee_stt_finish` waits for the last results.
 private let finishTimeout: DispatchTimeInterval = .seconds(10)
 
+/// Converted buffers a stream queues for the analyzer before dropping the oldest: 5 s of 10 ms
+/// pushes, ~40 s of 4096-frame pushes, under 1.5 MB either way. Only reached when the analyzer
+/// falls far behind; a dead analyzer stops the pushes instead (see `SttSink.fail`).
+private let maxQueuedBuffers = 500
+
 // MARK: - Helpers
 
 /// Runs `body` on the Swift concurrency pool and blocks the calling thread until it returns, or
@@ -62,6 +67,8 @@ private final class SttSink: @unchecked Sendable {
     private let cb: TmeeSttCallback
     private let ctx: UnsafeMutableRawPointer?
     private let guarded = GuardedCallback()
+    private let failLock = NSLock()
+    private var failedFlag = false
 
     init(cb: TmeeSttCallback, ctx: UnsafeMutableRawPointer?) {
         self.cb = cb
@@ -75,6 +82,22 @@ private final class SttSink: @unchecked Sendable {
         guarded.call {
             text.withCString { cb(ctx, r.isFinal, $0, start.isFinite ? start : 0, end.isFinite ? end : 0) }
         }
+    }
+
+    /// Whether the results ended with an error (the analyzer is dead).
+    var failed: Bool {
+        failLock.lock()
+        defer { failLock.unlock() }
+        return failedFlag
+    }
+
+    /// The analyzer died: tells Rust once with a NULL `text`, then closes.
+    func fail() {
+        failLock.lock()
+        failedFlag = true
+        failLock.unlock()
+        guarded.call { cb(ctx, false, nil, 0, 0) }
+        guarded.close()
     }
 
     func close() { guarded.close() }
@@ -151,7 +174,18 @@ public func tmeeSttInstall(_ locale: UnsafePointer<CChar>?, _ cb: TmeeProgressCa
     guard let locale else { return tmeeErrOther }
     let id = String(cString: locale)
     let guarded = GuardedCallback()
-    let report = { (fraction: Double) in guarded.call { cb?(ctx, fraction) } }
+    // Monotonic: KVO can report out of order; nothing follows the final 1.0. Only read and
+    // written inside `guarded.call`, which serializes.
+    let progress = ResultBox<Double>()
+    let report = { (fraction: Double) in
+        guarded.call {
+            let last = progress.value ?? -1
+            let value = min(max(fraction, last, 0), 1)
+            guard last < 1, value > last else { return }
+            progress.value = value
+            cb?(ctx, value)
+        }
+    }
     let code = blocking { () async -> Int32 in
         do {
             let transcriber = makeTranscriber(try await supportedLocale(id), live: true)
@@ -180,9 +214,11 @@ private final class SpeechStream: @unchecked Sendable {
     private let results: Task<Void, Never>
     private let inputFormat: AVAudioFormat
     private let converter: AVAudioConverter
-    /// Guards `converter` and `finished`.
+    /// Guards `converter`, `finished` and `dropping`.
     private let pushLock = NSLock()
     private var finished = false
+    /// The queue is full and the oldest buffers are being dropped (logged once per episode).
+    private var dropping = false
 
     private init(sink: SttSink, analyzer: SpeechAnalyzer, input: AsyncStream<AnalyzerInput>.Continuation,
                  results: Task<Void, Never>, inputFormat: AVAudioFormat, converter: AVAudioConverter) {
@@ -211,11 +247,12 @@ private final class SpeechStream: @unchecked Sendable {
             do {
                 for try await r in transcriber.results { sink.deliver(r) }
             } catch {
-                NSLog("TmeeKit speech: results for %@ ended: %@", id, "\(error)")
+                NSLog("TmeeKit speech: results for %@ failed: %@", id, "\(error)")
+                sink.fail()
             }
         }
         let analyzer = SpeechAnalyzer(modules: [transcriber])
-        let (stream, input) = AsyncStream<AnalyzerInput>.makeStream()
+        let (stream, input) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(maxQueuedBuffers))
         do {
             try await analyzer.start(inputSequence: stream)
         } catch {
@@ -226,21 +263,18 @@ private final class SpeechStream: @unchecked Sendable {
                             inputFormat: inputFormat, converter: converter)
     }
 
-    /// Copies, converts and enqueues the samples; never waits for the analyzer.
+    /// Copies, converts and enqueues the samples; never waits for the analyzer. No-op once the
+    /// analyzer died.
     func push(_ samples: UnsafePointer<Float>, frames: UInt32) {
         pushLock.lock()
         defer { pushLock.unlock() }
-        guard !finished, frames > 0,
+        guard !finished, !sink.failed, frames > 0,
               let buf = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frames),
               let dst = buf.floatChannelData?[0] else { return }
         dst.update(from: samples, count: Int(frames * inputFormat.channelCount))
         buf.frameLength = frames
-        let ratio = converter.outputFormat.sampleRate / inputFormat.sampleRate
-        let capacity = AVAudioFrameCount((Double(frames) * ratio).rounded(.up)) + 64
-        guard let out = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else { return }
         var fed = false
-        var error: NSError?
-        let status = converter.convert(to: out, error: &error) { _, inputStatus in
+        convertAndYield(frames: frames) { inputStatus in
             if fed {
                 inputStatus.pointee = .noDataNow
                 return nil
@@ -249,14 +283,35 @@ private final class SpeechStream: @unchecked Sendable {
             inputStatus.pointee = .haveData
             return buf
         }
-        if status != .error, out.frameLength > 0 {
-            input.yield(AnalyzerInput(buffer: out))
+    }
+
+    /// Under `pushLock`. Runs the converter once with `next` as its input block and enqueues the output.
+    private func convertAndYield(frames: UInt32,
+                                 _ next: (UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer?) {
+        let ratio = converter.outputFormat.sampleRate / inputFormat.sampleRate
+        let capacity = AVAudioFrameCount((Double(frames) * ratio).rounded(.up)) + 64
+        guard let out = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else { return }
+        var error: NSError?
+        let status = converter.convert(to: out, error: &error) { _, inputStatus in next(inputStatus) }
+        guard status != .error, out.frameLength > 0 else { return }
+        if case .dropped = input.yield(AnalyzerInput(buffer: out)) {
+            if !dropping { NSLog("TmeeKit speech: analyzer is falling behind, dropping the oldest audio") }
+            dropping = true
+        } else {
+            dropping = false
         }
     }
 
     /// Ends input, waits (at most `finishTimeout`) for the remaining finals, then closes the sink.
     func finish() -> Int32 {
         pushLock.lock()
+        if !finished, !sink.failed {
+            // Flush the samples the converter still holds.
+            convertAndYield(frames: 4096) { inputStatus in
+                inputStatus.pointee = .endOfStream
+                return nil
+            }
+        }
         finished = true
         pushLock.unlock()
         input.finish()
@@ -277,7 +332,7 @@ private final class SpeechStream: @unchecked Sendable {
             results.cancel()
             Task { await analyzer.cancelAndFinishNow() }
         }
-        return code ?? tmeeErrOther
+        return sink.failed ? tmeeErrOther : code ?? tmeeErrOther
     }
 }
 

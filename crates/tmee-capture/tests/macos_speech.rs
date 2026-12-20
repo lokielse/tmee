@@ -9,14 +9,21 @@ use tmee_capture::macos::speech::{AppleSpeech, LangStatus, speech_locales};
 use tmee_model::live::{SttEngine, SttUpdate};
 
 const SENTENCE: &str = "We moved the release to Monday because the API is not ready.";
+/// Two sentences 2 s apart, so file transcription yields at least two finals.
+const TWO_SENTENCES: &str = "We moved the release to Monday because the API is not ready. [[slnc 2000]] Alice will update the page tomorrow.";
 
 /// Speaks `SENTENCE` into a 48 kHz mono float32 WAV in `dir`.
 fn fixture(dir: &Path) -> PathBuf {
+    speak(dir, SENTENCE)
+}
+
+/// Speaks `text` into a 48 kHz mono float32 WAV in `dir`.
+fn speak(dir: &Path, text: &str) -> PathBuf {
     let path = dir.join("s.wav");
     let status = Command::new("say")
         .arg("-o")
         .arg(&path)
-        .args(["--file-format=WAVE", "--data-format=LEF32@48000", SENTENCE])
+        .args(["--file-format=WAVE", "--data-format=LEF32@48000", text])
         .status()
         .expect("run say");
     assert!(status.success(), "say failed");
@@ -92,9 +99,9 @@ fn two_streams_run_concurrently() {
 #[ignore = "needs en-US speech assets"]
 fn transcribes_file() {
     let dir = tempfile::tempdir().unwrap();
-    let wav = fixture(dir.path());
+    let wav = speak(dir.path(), TWO_SENTENCES);
     let finals = AppleSpeech.transcribe_file(&wav, "en-US").expect("transcribe");
-    assert!(!finals.is_empty());
+    assert!(finals.len() >= 2, "expected at least two finals: {finals:?}");
     assert!(finals.iter().all(|u| u.is_final));
     assert!(finals.windows(2).all(|w| w[0].start_s < w[1].start_s), "starts not increasing: {finals:?}");
     assert!(joined_finals(&finals).contains("Monday"));
@@ -104,4 +111,5 @@ fn transcribes_file() {
 fn unknown_locale_is_unsupported() {
     let err = AppleSpeech.start("xx-XX", 48_000, 1).err().expect("xx-XX must fail");
     assert!(err.contains("xx-XX"), "error does not name the locale: {err}");
+    assert!(err.contains("does not support"), "error does not say the locale is unsupported: {err}");
 }
