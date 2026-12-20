@@ -71,7 +71,8 @@ fn create_meeting_creates_dir_and_json() {
     assert!(dir.ends_with(format!("meetings/{}", m.id)));
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("meeting.json")).unwrap()).unwrap();
-    assert_eq!(json["meeting"]["status"], "Recording");
+    assert_eq!(json["meeting"]["status"], "recording");
+    assert_eq!(json["meeting"]["audio_preset"], "mic_only", "same spelling as the database");
     assert_eq!(json["meeting"]["title"], "Standup");
     assert!(json["tracks"].as_array().unwrap().is_empty());
 }

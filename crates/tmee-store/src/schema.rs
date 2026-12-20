@@ -41,6 +41,8 @@ CREATE TABLE tracks (
 pub fn init(conn: &mut Connection) -> Result<FolderId> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    // F_FULLFSYNC on macOS: a commit survives power loss, not only a crash.
+    conn.pragma_update(None, "fullfsync", "ON")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
 
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -74,4 +76,18 @@ pub fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_turns_on_full_fsync() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open(dir.path().join("t.sqlite")).unwrap();
+        init(&mut conn).unwrap();
+        let on: i64 = conn.pragma_query_value(None, "fullfsync", |r| r.get(0)).unwrap();
+        assert_eq!(on, 1);
+    }
 }

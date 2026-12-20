@@ -259,7 +259,7 @@ fn settings_defaults_and_corrupt_file() {
     std::fs::write(&e.settings_path, b"{not json").unwrap();
     assert_eq!(Settings::load(&e.settings_path), Settings::default());
     // Unknown and missing keys are tolerated.
-    std::fs::write(&e.settings_path, br#"{"preset":"MicOnly","future_key":1}"#).unwrap();
+    std::fs::write(&e.settings_path, br#"{"preset":"mic_only","future_key":1}"#).unwrap();
     let s = Settings::load(&e.settings_path);
     assert_eq!(s.preset, AudioPreset::MicOnly);
     assert_eq!(s.hotkey, "Ctrl+Alt+Cmd+R");

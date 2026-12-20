@@ -49,8 +49,21 @@ uuid_id!(MeetingId);
 macro_rules! str_enum {
     ($(#[$m:meta])* $name:ident { $($variant:ident => $s:literal),+ $(,)? }) => {
         $(#[$m])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+        #[serde(rename_all = "snake_case")]
         pub enum $name { $($variant),+ }
+
+        /// Accepts the snake_case name (what `Serialize` writes, same as the database) and, for
+        /// files written by early builds, the Rust variant name.
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let s = String::deserialize(d)?;
+                $(if s == stringify!($variant) {
+                    return Ok(Self::$variant);
+                })+
+                s.parse().map_err(serde::de::Error::custom)
+            }
+        }
 
         impl $name {
             pub fn as_str(&self) -> &'static str {
@@ -100,6 +113,23 @@ mod tests {
         let id = MeetingId::new();
         assert_eq!(id.to_string().parse::<MeetingId>().unwrap(), id);
         assert!("nope".parse::<FolderId>().is_err());
+    }
+
+    #[test]
+    fn enums_serialize_as_snake_case_like_the_database() {
+        assert_eq!(serde_json::to_string(&AudioPreset::SystemAndMic).unwrap(), "\"system_and_mic\"");
+        assert_eq!(serde_json::to_string(&AudioPreset::MicOnly).unwrap(), "\"mic_only\"");
+        for s in [MeetingStatus::Recording, MeetingStatus::Finalizing, MeetingStatus::Ready, MeetingStatus::Recovered, MeetingStatus::Failed] {
+            assert_eq!(serde_json::to_string(&s).unwrap(), format!("\"{}\"", s.as_str()));
+        }
+        for k in [TrackKind::System, TrackKind::Mic, TrackKind::Screen] {
+            assert_eq!(serde_json::to_string(&k).unwrap(), format!("\"{}\"", k.as_str()));
+        }
+        assert_eq!(serde_json::to_string(&VideoTargetKind::Window).unwrap(), "\"window\"");
+        assert_eq!(serde_json::from_str::<AudioPreset>("\"mic_only\"").unwrap(), AudioPreset::MicOnly);
+        // Files from early builds used the variant names.
+        assert_eq!(serde_json::from_str::<AudioPreset>("\"MicOnly\"").unwrap(), AudioPreset::MicOnly);
+        assert!(serde_json::from_str::<AudioPreset>("\"mic only\"").is_err());
     }
 
     #[test]
