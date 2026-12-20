@@ -6,5 +6,6 @@ pub mod health;
 pub mod live;
 pub mod reminder;
 pub mod session;
+pub mod transcribe;
 
 pub use session::{Error, Result};

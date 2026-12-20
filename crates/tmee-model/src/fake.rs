@@ -14,6 +14,8 @@ pub struct FakeStt {
     prepare_error: Option<String>,
     script: Vec<SttUpdate>,
     file_result: Vec<SttUpdate>,
+    /// Per-file overrides of `file_result`, matched on the file name.
+    file_results: Vec<(String, Result<Vec<SttUpdate>, String>)>,
     pushed: Arc<AtomicU64>,
     die_after_script: bool,
     /// Reports progress 0.5 and sleeps this long before preparing succeeds or fails.
@@ -54,6 +56,12 @@ impl FakeStt {
         self
     }
 
+    /// `transcribe_file` of the file named `file_name` returns `result` instead of the default.
+    pub fn file_result_for(mut self, file_name: &str, result: Result<Vec<SttUpdate>, String>) -> Self {
+        self.file_results.push((file_name.into(), result));
+        self
+    }
+
     /// Frames (samples per channel) pushed to all streams so far.
     pub fn pushed_frames(&self) -> u64 {
         self.pushed.load(Ordering::SeqCst)
@@ -88,8 +96,12 @@ impl SttEngine for FakeStt {
         }))
     }
 
-    fn transcribe_file(&self, _path: &Path, _locale: &str) -> Result<Vec<SttUpdate>, String> {
-        Ok(self.file_result.clone())
+    fn transcribe_file(&self, path: &Path, _locale: &str) -> Result<Vec<SttUpdate>, String> {
+        let name = path.file_name().and_then(|n| n.to_str());
+        match self.file_results.iter().find(|(n, _)| Some(n.as_str()) == name) {
+            Some((_, r)) => r.clone(),
+            None => Ok(self.file_result.clone()),
+        }
     }
 }
 
