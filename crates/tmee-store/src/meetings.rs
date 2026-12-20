@@ -138,6 +138,20 @@ impl Library {
         self.write_json_locked(&conn, id)
     }
 
+    /// Points a registered track at another file in the meeting directory (e.g. `mic.caf` →
+    /// `mic.m4a` after encoding). `NotFound` if the meeting has no track of that kind.
+    pub fn update_track_file(&self, id: &MeetingId, kind: TrackKind, file_name: &str) -> Result<()> {
+        let conn = self.conn();
+        let n = conn.execute(
+            "UPDATE tracks SET file_name = ?3 WHERE meeting_id = ?1 AND kind = ?2",
+            params![id.0, kind.as_str(), file_name],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("{} track of meeting {id}", kind.as_str())));
+        }
+        self.write_json_locked(&conn, id)
+    }
+
     pub fn tracks(&self, id: &MeetingId) -> Result<Vec<TrackRecord>> {
         query_tracks(&self.conn(), id)
     }

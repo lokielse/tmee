@@ -82,4 +82,11 @@ uint64_t tmee_video_first_frame_host_ns(tmee_handle h);
 // Playable duration of a media file in milliseconds, -1 if missing or unreadable.
 int64_t tmee_media_duration_ms(const char *path);
 
+// ---- Encode ----
+
+// Encodes a 16-bit PCM CAF (finished, or with a -1 data size from a crash) to AAC in an M4A at
+// `dst_m4a` (replaced), keeping sample rate and channel count, at `bitrate` bits/s. Synchronous;
+// call it off the main thread. TMEE_OK on success; otherwise TMEE_ERR_OTHER and no file at `dst_m4a`.
+int32_t tmee_encode_aac(const char *src_caf, const char *dst_m4a, uint32_t bitrate);
+
 #endif

@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +22,15 @@ fn lib() -> (tempfile::TempDir, Library) {
 
 fn cfg(l: &Library, video: Option<VideoTargetKind>) -> SessionConfig {
     SessionConfig { folder: l.inbox(), title: "t".into(), preset: AudioPreset::SystemAndMic, video }
+}
+
+/// Deps that keep the CAFs as final media (no encoder), so tests can read them after `stop`.
+fn caf_deps() -> SessionDeps {
+    SessionDeps { encoder: None, ..SessionDeps::default() }
+}
+
+fn start_caf(l: &Library, cfg: SessionConfig, sources: Sources) -> tmee_core::Result<RecordingSession> {
+    RecordingSession::start_with_deps(l, cfg, sources, caf_deps())
 }
 
 /// 10 ms ticks of 480 frames at 48 kHz: real-time rate.
@@ -145,7 +156,7 @@ fn wait_video_failed(s: &RecordingSession) {
 #[test]
 fn records_two_tracks() {
     let (_d, l) = lib();
-    let s = RecordingSession::start(
+    let s = start_caf(
         &l,
         cfg(&l, None),
         Sources { audio: vec![fake(TrackKind::System, 2), fake(TrackKind::Mic, 1)], video: None },
@@ -198,7 +209,7 @@ impl AudioSource for DelayedStart {
 #[test]
 fn start_offsets_reflect_real_start_gap() {
     let (_d, l) = lib();
-    let s = RecordingSession::start(
+    let s = start_caf(
         &l,
         cfg(&l, None),
         Sources { audio: vec![fake(TrackKind::System, 2), Box::new(DelayedStart(fake(TrackKind::Mic, 1), Duration::from_millis(200)))], video: None },
@@ -216,7 +227,7 @@ fn start_offsets_reflect_real_start_gap() {
 #[test]
 fn emits_track_started() {
     let (_d, l) = lib();
-    let s = RecordingSession::start(&l, cfg(&l, None), Sources { audio: vec![fake(TrackKind::Mic, 1)], video: None }).unwrap();
+    let s = start_caf(&l, cfg(&l, None), Sources { audio: vec![fake(TrackKind::Mic, 1)], video: None }).unwrap();
     let ev = s.events().recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(matches!(ev, SessionEvent::TrackStarted(TrackKind::Mic)));
     s.stop().unwrap();
@@ -225,7 +236,7 @@ fn emits_track_started() {
 #[test]
 fn pause_cuts_time() {
     let (_d, l) = lib();
-    let mut s = RecordingSession::start(&l, cfg(&l, None), Sources { audio: vec![fake(TrackKind::Mic, 1)], video: None }).unwrap();
+    let mut s = start_caf(&l, cfg(&l, None), Sources { audio: vec![fake(TrackKind::Mic, 1)], video: None }).unwrap();
     sleep(Duration::from_millis(300));
     s.pause();
     assert!(s.is_paused());
@@ -244,7 +255,7 @@ fn pause_cuts_time() {
 #[test]
 fn slow_subscriber_does_not_block_writer() {
     let (_d, l) = lib();
-    let s = RecordingSession::start(&l, cfg(&l, None), Sources { audio: vec![fake(TrackKind::Mic, 1)], video: None }).unwrap();
+    let s = start_caf(&l, cfg(&l, None), Sources { audio: vec![fake(TrackKind::Mic, 1)], video: None }).unwrap();
     let bus = s.bus();
     let _slow = bus.subscribe(1); // never read
     sleep(Duration::from_secs(1));
@@ -259,7 +270,7 @@ fn slow_subscriber_does_not_block_writer() {
 #[test]
 fn video_failure_keeps_audio() {
     let (_d, l) = lib();
-    let s = RecordingSession::start(
+    let s = start_caf(
         &l,
         cfg(&l, Some(VideoTargetKind::Display)),
         Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(FailingVideo)) },
@@ -280,7 +291,7 @@ fn video_failure_keeps_audio() {
 fn video_dying_midway_emits_event_and_audio_continues() {
     let (_d, l) = lib();
     let dead = Arc::new(AtomicBool::new(false));
-    let s = RecordingSession::start(
+    let s = start_caf(
         &l,
         cfg(&l, Some(VideoTargetKind::Window)),
         Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(DyingVideo(dead.clone()))) },
@@ -307,7 +318,7 @@ fn same_format_tracks_do_not_mix() {
     // Same rate and channel count; constant-ish content can't be told apart, so use different pitches.
     let sys = FakeAudioSource::new(TrackKind::System, 48_000, 2, 480, Duration::from_millis(10)).with_frequency(440.0);
     let mic = FakeAudioSource::new(TrackKind::Mic, 48_000, 2, 480, Duration::from_millis(10)).with_frequency(1000.0);
-    let s = RecordingSession::start(&l, cfg(&l, None), Sources { audio: vec![Box::new(sys), Box::new(mic)], video: None }).unwrap();
+    let s = start_caf(&l, cfg(&l, None), Sources { audio: vec![Box::new(sys), Box::new(mic)], video: None }).unwrap();
     sleep(Duration::from_secs(1));
     let id = s.stop().unwrap();
     let dir = l.meeting_dir(&id);
@@ -327,7 +338,7 @@ fn same_format_tracks_do_not_mix() {
 fn video_registers_screen_track_at_stop() {
     let (_d, l) = lib();
     let video = FileVideo::new(true, Arc::new(AtomicBool::new(false)));
-    let s = RecordingSession::start(
+    let s = start_caf(
         &l,
         cfg(&l, Some(VideoTargetKind::Display)),
         Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(video)) },
@@ -351,7 +362,7 @@ fn video_dying_midway_keeps_what_was_recorded() {
     let (_d, l) = lib();
     let dead = Arc::new(AtomicBool::new(false));
     let video = FileVideo::new(true, dead.clone());
-    let s = RecordingSession::start(
+    let s = start_caf(
         &l,
         cfg(&l, Some(VideoTargetKind::Window)),
         Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(video)) },
@@ -376,7 +387,7 @@ fn video_dying_midway_without_media_drops_video() {
     let (_d, l) = lib();
     let dead = Arc::new(AtomicBool::new(false));
     let video = FileVideo::new(false, dead.clone());
-    let s = RecordingSession::start(
+    let s = start_caf(
         &l,
         cfg(&l, Some(VideoTargetKind::Display)),
         Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(video)) },
@@ -399,7 +410,7 @@ fn screen_offset_is_measured_at_first_video_frame() {
     let (_d, l) = lib();
     let mut video = FileVideo::new(true, Arc::new(AtomicBool::new(false)));
     video.first_frame_after = Some(Duration::from_millis(300));
-    let s = RecordingSession::start(
+    let s = start_caf(
         &l,
         cfg(&l, Some(VideoTargetKind::Display)),
         Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(video)) },
@@ -417,7 +428,7 @@ fn pause_and_resume_reach_the_video_source() {
     let (_d, l) = lib();
     let video = FileVideo::new(true, Arc::new(AtomicBool::new(false)));
     let pauses = video.pauses.clone();
-    let mut s = RecordingSession::start(
+    let mut s = start_caf(
         &l,
         cfg(&l, Some(VideoTargetKind::Display)),
         Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(video)) },
@@ -434,7 +445,7 @@ fn pause_and_resume_reach_the_video_source() {
 #[test]
 fn video_start_error_removes_leftover_file() {
     let (_d, l) = lib();
-    let s = RecordingSession::start(
+    let s = start_caf(
         &l,
         cfg(&l, Some(VideoTargetKind::Display)),
         Sources { audio: vec![fake(TrackKind::Mic, 1)], video: Some(Box::new(PartialStartVideo)) },
@@ -482,7 +493,7 @@ fn wait_for(s: &RecordingSession, want: impl Fn(&SessionEvent) -> bool) -> bool 
 #[test]
 fn disk_critical_stops_session() {
     let (_d, l) = lib();
-    let deps = SessionDeps { disk_free: Box::new(|_| 400_000_000), ..SessionDeps::default() };
+    let deps = SessionDeps { disk_free: Box::new(|_| 400_000_000), ..caf_deps() };
     let s = RecordingSession::start_with_deps(&l, cfg(&l, None), Sources { audio: vec![fake(TrackKind::Mic, 1)], video: None }, deps).unwrap();
     let events: Vec<_> = {
         let rx = s.events();
@@ -514,7 +525,7 @@ fn disk_critical_stops_session() {
 #[test]
 fn disk_low_warns_and_keeps_recording() {
     let (_d, l) = lib();
-    let deps = SessionDeps { disk_free: Box::new(|_| 1_500_000_000), ..SessionDeps::default() };
+    let deps = SessionDeps { disk_free: Box::new(|_| 1_500_000_000), ..caf_deps() };
     let s = RecordingSession::start_with_deps(&l, cfg(&l, None), Sources { audio: vec![fake(TrackKind::Mic, 1)], video: None }, deps).unwrap();
     assert!(wait_for(&s, |e| *e == SessionEvent::Health(HealthWarning::DiskLow { free_bytes: 1_500_000_000 })));
     assert_eq!(l.meeting(s.id()).unwrap().status, MeetingStatus::Recording);
@@ -525,7 +536,7 @@ fn disk_low_warns_and_keeps_recording() {
 fn no_frames_system_is_reported_while_mic_records() {
     let (_d, l) = lib();
     let health = HealthConfig { no_frames_after: Duration::from_millis(300), ..HealthConfig::default() };
-    let deps = SessionDeps { health, ..SessionDeps::default() };
+    let deps = SessionDeps { health, ..caf_deps() };
     let sources = Sources { audio: vec![fake(TrackKind::Mic, 1), Box::new(SilentSource(TrackKind::System))], video: None };
     let s = RecordingSession::start_with_deps(&l, cfg(&l, None), sources, deps).unwrap();
     assert!(wait_for(&s, |e| *e == SessionEvent::Health(HealthWarning::NoFrames(TrackKind::System))));
@@ -538,7 +549,7 @@ fn no_frames_system_is_reported_while_mic_records() {
 fn paused_session_does_not_report_no_frames() {
     let (_d, l) = lib();
     let health = HealthConfig { no_frames_after: Duration::from_millis(300), ..HealthConfig::default() };
-    let deps = SessionDeps { health, ..SessionDeps::default() };
+    let deps = SessionDeps { health, ..caf_deps() };
     let sources = Sources { audio: vec![fake(TrackKind::Mic, 1), Box::new(SilentSource(TrackKind::System))], video: None };
     let mut s = RecordingSession::start_with_deps(&l, cfg(&l, None), sources, deps).unwrap();
     s.pause();
@@ -548,4 +559,83 @@ fn paused_session_does_not_report_no_frames() {
         assert!(!matches!(ev, SessionEvent::Health(_)), "{ev:?}");
     }
     s.stop().unwrap();
+}
+
+/// Copies like `CopyEncoder`, slowly, so the `Finalizing` state is observable.
+struct SlowCopyEncoder;
+impl tmee_core::finalize::Encoder for SlowCopyEncoder {
+    fn encode(&self, src: &Path, dst: &Path, channels: u16) -> tmee_core::Result<()> {
+        sleep(Duration::from_millis(300));
+        common::CopyEncoder.encode(src, dst, channels)
+    }
+    fn duration_ms(&self, path: &Path) -> Option<u64> {
+        common::CopyEncoder.duration_ms(path)
+    }
+}
+
+#[test]
+fn stop_finalizes_in_background() {
+    let (_d, l) = lib();
+    let deps = SessionDeps { encoder: Some(Arc::new(SlowCopyEncoder)), ..SessionDeps::default() };
+    let sources = Sources { audio: vec![fake(TrackKind::System, 2), fake(TrackKind::Mic, 1)], video: None };
+    let s = RecordingSession::start_with_deps(&l, cfg(&l, None), sources, deps).unwrap();
+    let events = s.events();
+    sleep(Duration::from_millis(500));
+    let id = s.stop().unwrap();
+    // `stop` returns once the files are closed; encoding is still running.
+    assert_eq!(l.meeting(&id).unwrap().status, MeetingStatus::Finalizing);
+    let dir = l.meeting_dir(&id);
+    assert!(read_caf(&dir.join("mic.caf")).unwrap().samples.len() > 10_000, "CAF is closed and complete at stop");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut finalized = false;
+    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+        match events.recv_timeout(left) {
+            Ok(SessionEvent::Finalized) => {
+                finalized = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(finalized, "Finalized not emitted");
+    assert_eq!(l.meeting(&id).unwrap().status, MeetingStatus::Ready);
+    let mut files: Vec<_> = l.tracks(&id).unwrap().into_iter().map(|t| t.file_name).collect();
+    files.sort();
+    assert_eq!(files, vec!["mic.m4a", "system.m4a"]);
+    assert!(!dir.join("mic.caf").exists() && !dir.join("system.caf").exists());
+}
+
+#[test]
+fn audio_tracks_are_registered_at_first_frame() {
+    let (_d, l) = lib();
+    let s = start_caf(&l, cfg(&l, None), Sources { audio: vec![fake(TrackKind::Mic, 1)], video: None }).unwrap();
+    assert!(wait_for(&s, |e| *e == SessionEvent::TrackStarted(TrackKind::Mic)));
+    // Registered while still recording, so crash recovery knows the real offset.
+    let t = l.tracks(s.id()).unwrap();
+    assert_eq!(t.len(), 1);
+    assert_eq!((t[0].kind, t[0].file_name.as_str(), t[0].sample_rate, t[0].channels), (TrackKind::Mic, "mic.caf", 48_000, 1));
+    assert!((-50..500).contains(&t[0].start_offset_ms), "offset {}", t[0].start_offset_ms);
+    s.stop().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn default_deps_encode_to_aac() {
+    let (_d, l) = lib();
+    let sources = Sources { audio: vec![fake(TrackKind::System, 2), fake(TrackKind::Mic, 1)], video: None };
+    let s = RecordingSession::start(&l, cfg(&l, None), sources).unwrap();
+    let events = s.events();
+    sleep(Duration::from_secs(1));
+    let id = s.stop().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !matches!(events.recv_deadline(deadline), Ok(SessionEvent::Finalized) | Err(_)) {}
+    assert_eq!(l.meeting(&id).unwrap().status, MeetingStatus::Ready);
+    let dir = l.meeting_dir(&id);
+    for t in l.tracks(&id).unwrap() {
+        assert!(t.file_name.ends_with(".m4a"), "{t:?}");
+        let ms = tmee_capture::macos::media_duration_ms(&dir.join(&t.file_name)).unwrap();
+        assert!((800..=1_200).contains(&ms), "{}: {ms} ms", t.file_name);
+    }
 }

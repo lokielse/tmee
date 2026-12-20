@@ -18,6 +18,16 @@
 //! emits that event, then a helper thread stops the session through the normal shutdown path
 //! (files finalized, status `Ready`) and emits `SessionEvent::Stopped`; the owner's `stop()` after
 //! that returns the same outcome. While paused nothing is evaluated.
+//!
+//! Track registration rule: each audio track is registered in the store at its first frame, so
+//! crash recovery knows its real offset. A store error there never stops capture: it is logged and
+//! the registration (same offset) is retried at stop.
+//!
+//! Finalize rule: `stop` returns once the files are closed and the meeting is finished, with status
+//! `Finalizing`. A background thread then runs the `Finalizer` (CAF → AAC, status `Ready`) and emits
+//! `SessionEvent::Finalized` when it is done (also after an auto-stop, possibly before `Stopped`).
+//! With no encoder (`SessionDeps::encoder` = `None`) the CAFs are the final media: the status is
+//! set to `Ready` before `stop` returns and `Finalized` is emitted right away.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +45,7 @@ use tmee_model::{AudioPreset, FolderId, MeetingId, MeetingStatus, TrackKind, Vid
 use tmee_store::{Library, NewMeeting, TrackRecord};
 
 use crate::clock::SessionClock;
+use crate::finalize::{Encoder, Finalizer, default_encoder};
 use crate::health::{HealthConfig, HealthMonitor, HealthWarning};
 
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +85,9 @@ pub enum SessionEvent {
     Health(HealthWarning),
     /// The session stopped itself (disk critical); files are finalized. Not sent for a plain `stop()`.
     Stopped,
+    /// Background finalization after stop is done: the meeting is `Ready` with its final media.
+    /// Not sent when stop failed (status `Failed`).
+    Finalized,
 }
 
 /// Injectable environment of a session; `Default` is the production setup.
@@ -81,11 +95,13 @@ pub struct SessionDeps {
     /// Free bytes on the volume holding the given meeting directory.
     pub disk_free: Box<dyn Fn(&Path) -> u64 + Send>,
     pub health: HealthConfig,
+    /// Encodes the tracks after stop; `None` keeps the CAFs as the final media.
+    pub encoder: Option<Arc<dyn Encoder>>,
 }
 
 impl Default for SessionDeps {
     fn default() -> Self {
-        Self { disk_free: Box::new(statvfs_free), health: HealthConfig::default() }
+        Self { disk_free: Box::new(statvfs_free), health: HealthConfig::default(), encoder: default_encoder() }
     }
 }
 
@@ -132,7 +148,8 @@ struct TrackPlan {
 
 struct MonitorResult {
     registered: Vec<TrackKind>,
-    errors: Vec<tmee_store::Error>,
+    /// First-frame registrations the store rejected; retried at stop with the same offset.
+    pending: Vec<TrackRecord>,
 }
 
 struct Inner {
@@ -151,6 +168,7 @@ struct Inner {
     video_offset_ms: i64,
     monitor_stop: Arc<AtomicBool>,
     monitor: Option<JoinHandle<MonitorResult>>,
+    encoder: Option<Arc<dyn Encoder>>,
     started: Instant,
     paused_total: Duration,
     paused_since: Option<Instant>,
@@ -186,7 +204,7 @@ impl RecordingSession {
         Self::start_with_deps(lib, cfg, sources, SessionDeps::default())
     }
 
-    pub fn start_with_deps(lib: &Library, cfg: SessionConfig, sources: Sources, deps: SessionDeps) -> Result<RecordingSession> {
+    pub fn start_with_deps(lib: &Library, cfg: SessionConfig, sources: Sources, mut deps: SessionDeps) -> Result<RecordingSession> {
         // Validate before touching the library.
         let mut plans = HashMap::new();
         for s in &sources.audio {
@@ -226,6 +244,7 @@ impl RecordingSession {
             video_offset_ms: 0,
             monitor_stop: Arc::new(AtomicBool::new(false)),
             monitor: None,
+            encoder: deps.encoder.take(),
             started: Instant::now(),
             paused_total: Duration::ZERO,
             paused_since: None,
@@ -421,7 +440,7 @@ impl Inner {
                 .lib
                 .set_status(&self.id, MeetingStatus::Finalizing)
                 .map_err(Error::from)
-                .and_then(|_| after_stop(&self.lib, &self.id));
+                .and_then(|_| after_stop(&self.lib, &self.id, self.encoder.clone(), self.events_tx.clone()));
             if let Err(e) = r {
                 errs.push(e);
             }
@@ -456,14 +475,15 @@ impl Inner {
             Some(Ok(r)) => r,
             Some(Err(_)) => {
                 eprintln!("tmee: session monitor thread panicked");
-                MonitorResult { registered: vec![], errors: vec![] }
+                MonitorResult { registered: vec![], pending: vec![] }
             }
-            None => MonitorResult { registered: vec![], errors: vec![] },
+            None => MonitorResult { registered: vec![], pending: vec![] },
         };
+        let mut errors = Vec::new();
         // The store is the source of truth for what is registered (the monitor may have died midway).
         match self.lib.tracks(&self.id) {
             Ok(t) => res.registered.extend(t.into_iter().map(|t| t.kind)),
-            Err(e) => res.errors.push(e),
+            Err(e) => errors.push(e),
         }
         let mut writer_err = None;
         for (_, w) in self.writers.drain(..) {
@@ -473,13 +493,17 @@ impl Inner {
         }
         for (kind, p) in &self.plans {
             if !res.registered.contains(kind) {
-                let r = self.lib.add_track(
-                    &self.id,
-                    TrackRecord { kind: *kind, file_name: p.file_name.into(), start_offset_ms: 0, sample_rate: p.sample_rate, channels: p.channels },
-                );
-                match r {
+                // A first-frame registration that failed keeps its offset; a silent track gets 0.
+                let rec = res.pending.iter().find(|r| r.kind == *kind).cloned().unwrap_or(TrackRecord {
+                    kind: *kind,
+                    file_name: p.file_name.into(),
+                    start_offset_ms: 0,
+                    sample_rate: p.sample_rate,
+                    channels: p.channels,
+                });
+                match self.lib.add_track(&self.id, rec) {
                     Ok(()) => res.registered.push(*kind),
-                    Err(e) => res.errors.push(e),
+                    Err(e) => errors.push(e),
                 }
             }
         }
@@ -493,25 +517,44 @@ impl Inner {
                     channels: 0,
                 };
                 if let Err(e) = self.lib.add_track(&self.id, rec) {
-                    res.errors.push(e);
+                    errors.push(e);
                 }
             }
             Some(None) => {
                 let _ = std::fs::remove_file(self.lib.meeting_dir(&self.id).join(SCREEN_FILE));
                 if let Err(e) = self.lib.clear_video(&self.id) {
-                    res.errors.push(e);
+                    errors.push(e);
                 }
             }
             _ => {}
         }
-        (writer_err, res.errors)
+        (writer_err, errors)
     }
 }
 
-/// Seam for Task 8: the finalizer takes over here (transcode, then `Ready`).
-/// Until it exists the `.caf` files are the final media and the meeting is ready immediately.
-fn after_stop(lib: &Library, id: &MeetingId) -> Result<()> {
-    lib.set_status(id, MeetingStatus::Ready)?;
+/// Hands the stopped meeting (status `Finalizing`) to the finalizer on a background thread, or
+/// marks it `Ready` right away when there is no encoder. Emits `Finalized` when done.
+fn after_stop(lib: &Library, id: &MeetingId, encoder: Option<Arc<dyn Encoder>>, events: Sender<SessionEvent>) -> Result<()> {
+    let Some(enc) = encoder else {
+        lib.set_status(id, MeetingStatus::Ready)?;
+        let _ = events.send(SessionEvent::Finalized);
+        return Ok(());
+    };
+    let finalizer = Finalizer::new(lib.clone(), enc);
+    let thread_id = id.clone();
+    let thread_events = events.clone();
+    let spawned = std::thread::Builder::new().name("tmee-finalizer".into()).spawn(move || {
+        if let Err(e) = finalizer.finalize(&thread_id) {
+            eprintln!("tmee: finalizing meeting {thread_id} failed: {e}");
+        }
+        let _ = thread_events.send(SessionEvent::Finalized);
+    });
+    if let Err(e) = spawned {
+        // The CAFs are playable: ready without encoding.
+        eprintln!("tmee: cannot start the finalizer thread: {e}; keeping the CAFs");
+        lib.set_status(id, MeetingStatus::Ready)?;
+        let _ = events.send(SessionEvent::Finalized);
+    }
     Ok(())
 }
 
@@ -555,7 +598,7 @@ fn spawn_auto_stop(session: Arc<Mutex<Inner>>) {
 /// Watches the bus: registers each track on its first frame, runs the health rules,
 /// and reports a video source that died after starting.
 fn monitor(ctx: MonitorCtx) -> MonitorResult {
-    let mut out = MonitorResult { registered: vec![], errors: vec![] };
+    let mut out = MonitorResult { registered: vec![], pending: vec![] };
     let mut video_reported = false;
     let origin = Instant::now();
     let mut health = HealthMonitor::new(ctx.deps.health.clone());
@@ -571,7 +614,7 @@ fn monitor(ctx: MonitorCtx) -> MonitorResult {
     let on_frame = |f: tmee_model::AudioFrame, out: &mut MonitorResult, health: &mut HealthMonitor| {
         let frames = (f.samples.len() / f.channels.max(1) as usize) as u64;
         health.observe(f.track, rms(&f.samples), frames, origin.elapsed());
-        if out.registered.contains(&f.track) {
+        if out.registered.contains(&f.track) || out.pending.iter().any(|r| r.kind == f.track) {
             return;
         }
         let Some(&(file_name, sample_rate, channels)) = ctx.plans.get(&f.track) else { return };
@@ -582,13 +625,14 @@ fn monitor(ctx: MonitorCtx) -> MonitorResult {
             sample_rate,
             channels,
         };
-        match ctx.lib.add_track(&ctx.id, rec) {
-            Ok(()) => {
-                out.registered.push(f.track);
-                let _ = ctx.events.send(SessionEvent::TrackStarted(f.track));
-            }
-            Err(e) => out.errors.push(e),
+        let registered = ctx.lib.add_track(&ctx.id, rec.clone());
+        if let Err(e) = &registered {
+            eprintln!("tmee: cannot register the {} track at its first frame: {e}; retrying at stop", f.track.as_str());
+            out.pending.push(rec);
+        } else {
+            out.registered.push(f.track);
         }
+        let _ = ctx.events.send(SessionEvent::TrackStarted(f.track));
     };
     loop {
         if ctx.stop.load(Ordering::Acquire) {

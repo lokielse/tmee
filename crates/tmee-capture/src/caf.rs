@@ -97,10 +97,28 @@ fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
-/// Read a CAF file written by `CafWriter`. A data size of `-1` reads to EOF;
-/// a trailing partial frame is dropped.
-pub fn read_caf(path: &Path) -> io::Result<CafAudio> {
-    let mut f = io::BufReader::new(File::open(path)?);
+/// Format and length of a CAF file, read from its header and size without loading the samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CafInfo {
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Whole frames in the data chunk (a trailing partial frame is not counted).
+    pub frames: u64,
+}
+
+impl CafInfo {
+    /// `frames / sample_rate` in milliseconds (rounded down).
+    pub fn duration_ms(&self) -> u64 {
+        if self.sample_rate == 0 {
+            return 0;
+        }
+        self.frames * 1000 / self.sample_rate as u64
+    }
+}
+
+/// Parses chunks up to the start of the audio bytes (after the edit count). Returns the format and
+/// the declared audio byte count (`None` for a `-1` "to end of file" data chunk).
+fn read_header<R: Read>(f: &mut R) -> io::Result<(u32, u16, Option<u64>)> {
     let mut head = [0u8; 8];
     f.read_exact(&mut head)?;
     if &head[..4] != b"caff" {
@@ -136,16 +154,8 @@ pub fn read_caf(path: &Path) -> io::Result<CafAudio> {
                 let (sample_rate, channels) = fmt.ok_or_else(|| bad("data before desc"))?;
                 let mut edit = [0u8; 4];
                 f.read_exact(&mut edit)?;
-                let mut raw = Vec::new();
-                if size < 0 {
-                    f.read_to_end(&mut raw)?;
-                } else {
-                    f.by_ref().take((size - EDIT_COUNT_LEN).max(0) as u64).read_to_end(&mut raw)?;
-                }
-                let frame_bytes = channels as usize * 2;
-                raw.truncate(raw.len() / frame_bytes * frame_bytes);
-                let samples = raw.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
-                return Ok(CafAudio { sample_rate, channels, samples });
+                let audio = (size >= 0).then(|| (size - EDIT_COUNT_LEN).max(0) as u64);
+                return Ok((sample_rate, channels, audio));
             }
             _ => {
                 if size < 0 {
@@ -155,4 +165,31 @@ pub fn read_caf(path: &Path) -> io::Result<CafAudio> {
             }
         }
     }
+}
+
+/// Reads the header of a CAF file written by `CafWriter` and derives the frame count from the
+/// data size, or from the file size when the size is `-1` (a recording that was never finished).
+pub fn read_caf_info(path: &Path) -> io::Result<CafInfo> {
+    let mut f = io::BufReader::new(File::open(path)?);
+    let (sample_rate, channels, declared) = read_header(&mut f)?;
+    let start = f.stream_position()?;
+    let available = f.get_ref().metadata()?.len().saturating_sub(start);
+    let bytes = declared.map_or(available, |d| d.min(available));
+    Ok(CafInfo { sample_rate, channels, frames: bytes / (channels as u64 * 2) })
+}
+
+/// Read a CAF file written by `CafWriter`. A data size of `-1` reads to EOF;
+/// a trailing partial frame is dropped.
+pub fn read_caf(path: &Path) -> io::Result<CafAudio> {
+    let mut f = io::BufReader::new(File::open(path)?);
+    let (sample_rate, channels, declared) = read_header(&mut f)?;
+    let mut raw = Vec::new();
+    match declared {
+        None => f.read_to_end(&mut raw)?,
+        Some(n) => f.take(n).read_to_end(&mut raw)?,
+    };
+    let frame_bytes = channels as usize * 2;
+    raw.truncate(raw.len() / frame_bytes * frame_bytes);
+    let samples = raw.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    Ok(CafAudio { sample_rate, channels, samples })
 }

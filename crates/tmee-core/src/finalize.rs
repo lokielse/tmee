@@ -1,0 +1,227 @@
+//! Finalization (CAF → AAC) and crash recovery.
+//!
+//! Finalize rule: each registered audio track whose file is `<kind>.caf` is encoded to
+//! `<kind>.m4a`. The result is accepted only if its playable duration is within 1 % of the CAF's
+//! (never less than [`MIN_TOLERANCE_MS`], one AAC packet, for very short tracks). Then the track
+//! record is pointed at the `.m4a` and only after that is the CAF deleted. Any encoder failure
+//! (error or wrong duration) keeps the CAF as the track's file (it is playable), deletes the bad
+//! `.m4a` and is logged; it never fails the meeting. An empty CAF is kept as is.
+//!
+//! Recovery rule: at launch, before any recording starts, meetings still `Recording` or
+//! `Finalizing` were interrupted (crash, power loss). For each: CAFs on disk but missing from the
+//! store are registered with offset 0 and the format from their header (tracks registered at their
+//! first frame keep their real offset); a `screen.mp4` is registered if playable, otherwise the
+//! meeting is marked as having no video (the file is kept: recovery never deletes user data). The
+//! duration is the longest audio track (CAF header + file size). The meeting is finished, marked
+//! `Recovered`, then encoded like above; the status stays `Recovered`.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use tmee_capture::caf::read_caf_info;
+use tmee_model::{MeetingId, MeetingStatus, TrackKind};
+use tmee_store::{Library, TrackRecord};
+
+use crate::{Error, Result};
+
+/// Accepted duration difference for very short tracks: one AAC packet (1024 frames) at 48 kHz.
+pub const MIN_TOLERANCE_MS: u64 = 25;
+
+const AUDIO_KINDS: [TrackKind; 2] = [TrackKind::System, TrackKind::Mic];
+const SCREEN_FILE: &str = "screen.mp4";
+
+/// Encodes finished audio tracks. Implementations must be callable from a background thread.
+pub trait Encoder: Send + Sync {
+    /// Encodes the 16-bit PCM CAF `src` (`channels` channels) to `dst`, replacing it.
+    fn encode(&self, src: &Path, dst: &Path, channels: u16) -> Result<()>;
+
+    /// Playable duration of a media file, `None` if missing or unreadable. Used to verify encoder
+    /// output and to probe a recovered `screen.mp4`. Lives here (rather than the finalizer calling
+    /// the platform probe) so tests can fake both without real media. Default: the platform probe
+    /// (`AVURLAsset` on macOS, `None` elsewhere).
+    fn duration_ms(&self, path: &Path) -> Option<u64> {
+        platform_duration_ms(path)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn platform_duration_ms(path: &Path) -> Option<u64> {
+    tmee_capture::macos::media_duration_ms(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_duration_ms(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// AAC through TmeeKit (`AVAudioFile`): 96 kbps stereo, 64 kbps mono. Defined here rather than in
+/// `tmee-capture` because `Encoder` belongs to this crate.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AacEncoder;
+
+#[cfg(target_os = "macos")]
+impl Encoder for AacEncoder {
+    fn encode(&self, src: &Path, dst: &Path, channels: u16) -> Result<()> {
+        let bitrate = tmee_capture::macos::aac_bitrate(channels);
+        tmee_capture::macos::encode_aac(src, dst, bitrate)?;
+        Ok(())
+    }
+}
+
+/// The production encoder of this platform, if any (`None`: the CAFs stay the final media).
+pub fn default_encoder() -> Option<Arc<dyn Encoder>> {
+    #[cfg(target_os = "macos")]
+    return Some(Arc::new(AacEncoder));
+    #[cfg(not(target_os = "macos"))]
+    return None;
+}
+
+pub struct Finalizer {
+    lib: Library,
+    enc: Arc<dyn Encoder>,
+}
+
+impl Finalizer {
+    pub fn new(lib: Library, enc: Arc<dyn Encoder>) -> Finalizer {
+        Finalizer { lib, enc }
+    }
+
+    /// Encodes the meeting's CAF tracks (see the module docs), then sets status `Ready`.
+    /// Synchronous; may take a while for long meetings, so run it on a background thread.
+    /// Encoder failures are logged, not returned; `Err` means the store failed (the status is still
+    /// set to `Ready` when possible, since the files on disk are playable either way).
+    pub fn finalize(&self, id: &MeetingId) -> Result<()> {
+        let r = self.encode_tracks(id);
+        self.lib.set_status(id, MeetingStatus::Ready)?;
+        r
+    }
+
+    /// Encodes every audio track still stored as CAF. Leaves the status alone.
+    fn encode_tracks(&self, id: &MeetingId) -> Result<()> {
+        let dir = self.lib.meeting_dir(id);
+        for t in self.lib.tracks(id)? {
+            if !AUDIO_KINDS.contains(&t.kind) {
+                continue;
+            }
+            let caf = dir.join(format!("{}.caf", t.kind.as_str()));
+            let m4a_name = format!("{}.m4a", t.kind.as_str());
+            if t.file_name == m4a_name {
+                // Interrupted between the store update and the delete: the m4a was verified already.
+                remove_if_exists(&caf);
+                continue;
+            }
+            if dir.join(&t.file_name) != caf {
+                continue;
+            }
+            self.encode_track(id, &t, &caf, &dir.join(&m4a_name), &m4a_name)?;
+        }
+        Ok(())
+    }
+
+    /// `Err` only for a store failure; encoder problems are logged and keep the CAF.
+    fn encode_track(&self, id: &MeetingId, t: &TrackRecord, caf: &Path, m4a: &Path, m4a_name: &str) -> Result<()> {
+        let kind = t.kind.as_str();
+        let info = match read_caf_info(caf) {
+            Ok(i) => i,
+            Err(e) => {
+                eprintln!("tmee: finalize {id}: cannot read {kind}.caf ({e}); keeping it");
+                return Ok(());
+            }
+        };
+        if info.frames == 0 {
+            return Ok(());
+        }
+        let expected = info.duration_ms();
+        let verified = self.enc.encode(caf, m4a, info.channels).and_then(|_| {
+            let got = self.enc.duration_ms(m4a);
+            let tolerance = (expected / 100).max(MIN_TOLERANCE_MS);
+            match got {
+                Some(d) if d.abs_diff(expected) <= tolerance => Ok(()),
+                _ => Err(Error::Invalid(format!("encoded duration {got:?} ms, expected {expected} ms"))),
+            }
+        });
+        if let Err(e) = verified {
+            eprintln!("tmee: finalize {id}: encoding {kind} failed ({e}); keeping the CAF");
+            remove_if_exists(m4a);
+            return Ok(());
+        }
+        if let Err(e) = self.lib.update_track_file(id, t.kind, m4a_name) {
+            remove_if_exists(m4a);
+            return Err(e.into());
+        }
+        remove_if_exists(caf);
+        Ok(())
+    }
+}
+
+fn remove_if_exists(p: &Path) {
+    match std::fs::remove_file(p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!("tmee: cannot remove {}: {e}", p.display()),
+        _ => {}
+    }
+}
+
+/// Recovers meetings interrupted by a crash (see the module docs). Call once at launch, before any
+/// recording starts. Returns the recovered meetings; one that fails is logged and skipped.
+pub fn recover_interrupted(lib: &Library, f: &Finalizer) -> Result<Vec<MeetingId>> {
+    let mut meetings = lib.meetings_with_status(MeetingStatus::Recording)?;
+    meetings.extend(lib.meetings_with_status(MeetingStatus::Finalizing)?);
+    let mut out = Vec::new();
+    for m in meetings {
+        match recover_one(lib, f, &m) {
+            Ok(()) => out.push(m.id),
+            Err(e) => eprintln!("tmee: cannot recover meeting {}: {e}", m.id),
+        }
+    }
+    Ok(out)
+}
+
+fn recover_one(lib: &Library, f: &Finalizer, m: &tmee_store::Meeting) -> Result<()> {
+    let dir = lib.meeting_dir(&m.id);
+    let tracks = lib.tracks(&m.id)?;
+    let registered = |k: TrackKind| tracks.iter().any(|t| t.kind == k);
+    let mut duration_ms = 0u64;
+    for kind in AUDIO_KINDS {
+        let caf = dir.join(format!("{}.caf", kind.as_str()));
+        let info = read_caf_info(&caf).ok();
+        let dur = match &info {
+            Some(i) => Some(i.duration_ms()),
+            // Already encoded before the crash.
+            None => tracks
+                .iter()
+                .find(|t| t.kind == kind)
+                .filter(|t| t.file_name.ends_with(".m4a"))
+                .and_then(|t| f.enc.duration_ms(&dir.join(&t.file_name))),
+        };
+        duration_ms = duration_ms.max(dur.unwrap_or(0));
+        if let Some(i) = info.filter(|_| !registered(kind)) {
+            let rec = TrackRecord {
+                kind,
+                file_name: format!("{}.caf", kind.as_str()),
+                start_offset_ms: 0,
+                sample_rate: i.sample_rate,
+                channels: i.channels,
+            };
+            lib.add_track(&m.id, rec)?;
+        }
+    }
+    if !registered(TrackKind::Screen) {
+        let screen = dir.join(SCREEN_FILE);
+        let playable = screen.exists() && f.enc.duration_ms(&screen).is_some_and(|d| d > 0);
+        if playable {
+            let rec = TrackRecord { kind: TrackKind::Screen, file_name: SCREEN_FILE.into(), start_offset_ms: 0, sample_rate: 0, channels: 0 };
+            lib.add_track(&m.id, rec)?;
+        } else if m.has_video {
+            lib.clear_video(&m.id)?;
+        }
+    }
+    let ended_at = m.ended_at.unwrap_or(m.started_at + duration_ms as i64);
+    lib.finish_meeting(&m.id, ended_at, duration_ms)?;
+    lib.set_status(&m.id, MeetingStatus::Recovered)?;
+    // Recovered and playable from here on; an encoding problem only leaves CAFs behind.
+    if let Err(e) = f.encode_tracks(&m.id) {
+        eprintln!("tmee: recovered meeting {} was not encoded: {e}", m.id);
+    }
+    Ok(())
+}

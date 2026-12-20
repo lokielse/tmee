@@ -1,6 +1,6 @@
 use std::fs::OpenOptions;
 
-use tmee_capture::caf::{CafWriter, read_caf};
+use tmee_capture::caf::{CafWriter, read_caf, read_caf_info};
 
 fn sine(frames: usize, channels: usize) -> Vec<f32> {
     let mut v = Vec::with_capacity(frames * channels);
@@ -92,4 +92,28 @@ fn corrupt_desc_size_is_an_error() {
     b.extend_from_slice(&i64::MAX.to_be_bytes());
     std::fs::write(&path, b).unwrap();
     assert!(read_caf(&path).is_err());
+}
+
+#[test]
+fn info_of_finished_and_unfinished_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let done = dir.path().join("done.caf");
+    let mut w = CafWriter::create(&done, 48_000, 2).unwrap();
+    w.write_f32(&sine(24_000, 2)).unwrap();
+    w.finish().unwrap();
+    let i = read_caf_info(&done).unwrap();
+    assert_eq!((i.sample_rate, i.channels, i.frames, i.duration_ms()), (48_000, 2, 24_000, 500));
+
+    // Crash: size never patched, plus half a frame of garbage at the end.
+    let open = dir.path().join("open.caf");
+    let mut w = CafWriter::create(&open, 48_000, 1).unwrap();
+    w.write_f32(&sine(96_000, 1)).unwrap();
+    w.flush().unwrap();
+    std::mem::forget(w);
+    std::io::Write::write_all(&mut OpenOptions::new().append(true).open(&open).unwrap(), &[1]).unwrap();
+    let i = read_caf_info(&open).unwrap();
+    assert_eq!((i.sample_rate, i.channels, i.frames, i.duration_ms()), (48_000, 1, 96_000, 2_000));
+    assert_eq!(read_caf(&open).unwrap().samples.len() as u64, i.frames);
+
+    assert!(read_caf_info(&dir.path().join("missing.caf")).is_err());
 }

@@ -100,6 +100,22 @@ fn tracks_and_mutations_rewrite_json() {
 }
 
 #[test]
+fn update_track_file_renames_one_track() {
+    let (_d, l) = lib();
+    let m = new_meeting(&l, l.inbox(), "a", 1);
+    for (kind, f, ch) in [(TrackKind::System, "system.caf", 2), (TrackKind::Mic, "mic.caf", 1)] {
+        l.add_track(&m.id, TrackRecord { kind, file_name: f.into(), start_offset_ms: 7, sample_rate: 48000, channels: ch }).unwrap();
+    }
+    l.update_track_file(&m.id, TrackKind::Mic, "mic.m4a").unwrap();
+    let t = l.tracks(&m.id).unwrap();
+    assert_eq!((t[0].file_name.as_str(), t[1].file_name.as_str(), t[1].start_offset_ms), ("system.caf", "mic.m4a", 7));
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(l.meeting_dir(&m.id).join("meeting.json")).unwrap()).unwrap();
+    assert_eq!(json["tracks"][1]["file_name"], "mic.m4a");
+    assert!(matches!(l.update_track_file(&m.id, TrackKind::Screen, "screen.mp4"), Err(tmee_store::Error::NotFound(_))));
+}
+
+#[test]
 fn delete_meeting_removes_dir_and_rows() {
     let (_d, l) = lib();
     let m = new_meeting(&l, l.inbox(), "a", 1);
