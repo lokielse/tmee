@@ -7,6 +7,8 @@ pub const TMEE_OK: i32 = 0;
 pub const TMEE_ERR_PERMISSION: i32 = 1;
 pub const TMEE_ERR_DEVICE_UNAVAILABLE: i32 = 2;
 pub const TMEE_ERR_OTHER: i32 = 3;
+pub const TMEE_ERR_UNSUPPORTED: i32 = 4;
+pub const TMEE_ERR_NOT_INSTALLED: i32 = 5;
 
 pub const TMEE_TARGET_DISPLAY: u8 = 0;
 pub const TMEE_TARGET_WINDOW: u8 = 1;
@@ -15,6 +17,10 @@ pub type TmeeAudioCb =
     unsafe extern "C" fn(ctx: *mut c_void, host_time_ns: u64, interleaved: *const f32, frames: u32, channels: u32, sample_rate: u32);
 
 pub type TmeeHandle = *mut c_void;
+
+pub type TmeeProgressCb = unsafe extern "C" fn(ctx: *mut c_void, fraction: f64);
+
+pub type TmeeSttCb = unsafe extern "C" fn(ctx: *mut c_void, is_final: bool, text: *const c_char, start_s: f64, end_s: f64);
 
 pub type TmeeNotifyActionCb = unsafe extern "C" fn(ctx: *mut c_void, notification_id: *const c_char, action_id: *const c_char);
 
@@ -49,4 +55,11 @@ unsafe extern "C" {
         action_id: *const c_char,
         action_title: *const c_char,
     ) -> i32;
+
+    pub fn tmee_stt_locales() -> *mut c_char;
+    pub fn tmee_stt_install(locale: *const c_char, cb: Option<TmeeProgressCb>, ctx: *mut c_void) -> i32;
+    pub fn tmee_stt_start(locale: *const c_char, sample_rate: u32, channels: u32, cb: TmeeSttCb, ctx: *mut c_void, err: *mut i32) -> TmeeHandle;
+    pub fn tmee_stt_push(h: TmeeHandle, interleaved: *const f32, frames: u32);
+    pub fn tmee_stt_finish(h: TmeeHandle) -> i32;
+    pub fn tmee_stt_transcribe_file(path: *const c_char, locale: *const c_char, cb: TmeeSttCb, ctx: *mut c_void) -> i32;
 }

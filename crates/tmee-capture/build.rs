@@ -29,7 +29,7 @@ fn link_tmeekit() {
     }
     println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
 
-    for fw in ["Foundation", "CoreAudio", "AVFoundation", "ScreenCaptureKit", "CoreMedia", "AudioToolbox", "AppKit", "UserNotifications"] {
+    for fw in ["Foundation", "CoreAudio", "AVFoundation", "ScreenCaptureKit", "CoreMedia", "AudioToolbox", "AppKit", "UserNotifications", "Speech"] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }
     println!("cargo:rerun-if-changed=../../macos/TmeeKit/Sources");

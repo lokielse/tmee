@@ -16,6 +16,8 @@ uint32_t tmee_kit_abi_version(void);
 #define TMEE_ERR_PERMISSION 1
 #define TMEE_ERR_DEVICE_UNAVAILABLE 2
 #define TMEE_ERR_OTHER 3
+#define TMEE_ERR_UNSUPPORTED 4
+#define TMEE_ERR_NOT_INSTALLED 5
 
 // Receives converted audio: float32 interleaved, `frames` frames of `channels` samples.
 // `sample_rate`/`channels` always equal the capture's fixed format (system: 48000 Hz stereo,
@@ -121,5 +123,46 @@ int32_t tmee_notify_init(tmee_notify_action_cb cb, void *ctx);
 // Returns 1 when posted, 0 when unavailable (not bundled) or `id` is NULL.
 int32_t tmee_notify(const char *id, const char *title, const char *body, const char *open_url,
                     const char *action_id, const char *action_title);
+
+// ---- Speech (SpeechAnalyzer + SpeechTranscriber, on-device) ----
+// The blocking functions below wait on Swift concurrency: never call them on the main thread.
+
+// JSON array of {"id":"en-US","name":"English (United States)","status":"installed"|"downloadable"}
+// for SpeechTranscriber.supportedLocales (BCP 47 ids, English names, sorted by id).
+// Free with tmee_string_free.
+char *tmee_stt_locales(void);
+
+// Receives install progress in [0, 1]. Never called concurrently, never after the install returns.
+typedef void (*tmee_progress_cb)(void *ctx, double fraction);
+
+// Installs the locale's speech assets via AssetInventory (no-op when installed; Apple downloads
+// them). Blocking. `cb` may be NULL. TMEE_OK once installed; TMEE_ERR_UNSUPPORTED for a locale
+// SpeechTranscriber does not support; TMEE_ERR_OTHER when the download or install failed.
+int32_t tmee_stt_install(const char *locale, tmee_progress_cb cb, void *ctx);
+
+// Receives a transcription result. `text` is only valid during the call. Times are seconds from
+// the start of the pushed audio (stream) or of the file.
+typedef void (*tmee_stt_cb)(void *ctx, bool is_final, const char *text, double start_s, double end_s);
+
+// Starts a live stream: SpeechTranscriber(locale, reportingOptions [.volatileResults, .fastResults],
+// attributeOptions [.audioTimeRange]). Pushed audio is float32 interleaved at `sample_rate` x
+// `channels`, converted inside to the analyzer's best format. `cb` runs on a non-main thread,
+// never concurrently, never after tmee_stt_finish returns. Blocking. NULL on failure with `*err` set:
+// TMEE_ERR_UNSUPPORTED (unknown locale), TMEE_ERR_NOT_INSTALLED (assets missing), TMEE_ERR_OTHER.
+tmee_handle tmee_stt_start(const char *locale, uint32_t sample_rate, uint32_t channels,
+                           tmee_stt_cb cb, void *ctx, int32_t *err);
+
+// Copies `frames` frames into the stream. Never waits for recognition. No-op for an unknown or
+// finished handle.
+void tmee_stt_push(tmee_handle h, const float *interleaved, uint32_t frames);
+
+// Ends input (finalizeAndFinishThroughEndOfInput), delivers the remaining finals, waits at most
+// 10 s, then releases `h`. TMEE_OK, or TMEE_ERR_OTHER on timeout, failure or an unknown handle.
+int32_t tmee_stt_finish(tmee_handle h);
+
+// Transcribes a whole audio file (.caf, .m4a, .wav) with SpeechAnalyzer(inputAudioFile:),
+// delivering finals only, in order. Blocking; `cb` is never called after it returns. Error codes
+// as tmee_stt_start, or TMEE_ERR_OTHER when the file cannot be read.
+int32_t tmee_stt_transcribe_file(const char *path, const char *locale, tmee_stt_cb cb, void *ctx);
 
 #endif

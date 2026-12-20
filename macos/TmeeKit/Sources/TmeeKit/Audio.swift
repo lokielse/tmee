@@ -16,6 +16,8 @@ let tmeeOK: Int32 = 0
 let tmeeErrPermission: Int32 = 1
 let tmeeErrDevice: Int32 = 2
 let tmeeErrOther: Int32 = 3
+let tmeeErrUnsupported: Int32 = 4
+let tmeeErrNotInstalled: Int32 = 5
 
 struct CaptureFailure: Error {
     let code: Int32
