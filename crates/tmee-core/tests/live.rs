@@ -134,16 +134,49 @@ fn stt_prepare_failure_never_touches_recording() {
     let (_d, l, id) = setup();
     let bus = FrameBus::new();
     let recorder = bus.subscribe(100);
-    let stt = Arc::new(FakeStt::new().fail_prepare("no network"));
+    let stt = Arc::new(FakeStt::new().slow_prepare(Duration::from_millis(500)).fail_prepare("no network"));
     let live = start(&l, &bus, MediaClock::new(0), &id, stt, zh());
     let rx = live.events();
     let mut log = Vec::new();
-    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::SttFailed { track: None, reason } if reason.contains("no network")));
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Preparing));
+    // Published while prepare is still pending: the pipeline's queue buffers them.
     publish(&bus, 0.0, 5.0);
-    assert_eq!(recorder.try_iter().count(), 50);
+    assert!(rx.try_recv().is_err(), "prepare finished too early for this test");
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::SttFailed { track: None, reason } if reason.contains("no network")));
+    publish(&bus, 5.0, 6.0);
+    assert_eq!(recorder.try_iter().count(), 60);
     assert!(bus.dropped().iter().all(|&n| n == 0), "{:?}", bus.dropped());
     let log = finish(live, &rx, log);
+    assert!(!log.iter().any(|e| matches!(e, LiveEvent::Listening)), "{log:?}");
     assert!(matches!(log.last(), Some(LiveEvent::Saved)), "{log:?}");
+}
+
+#[test]
+fn preparing_is_reported_while_assets_install() {
+    let (_d, l, id) = setup();
+    let bus = FrameBus::new();
+    let stt = Arc::new(FakeStt::new().slow_prepare(Duration::from_millis(50)));
+    let live = start(&l, &bus, MediaClock::new(0), &id, stt, Ok(None));
+    let rx = live.events();
+    let mut log = Vec::new();
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Listening));
+    assert!(matches!(log[..], [LiveEvent::Preparing, LiveEvent::Listening]), "{log:?}");
+    live.finish();
+}
+
+#[test]
+fn nothing_follows_saved_when_prepare_ends_after_finish() {
+    let (_d, l, id) = setup();
+    let bus = FrameBus::new();
+    let stt = Arc::new(FakeStt::new().slow_prepare(Duration::from_millis(200)).fail_prepare("late"));
+    let live = start(&l, &bus, MediaClock::new(0), &id, stt, Ok(None));
+    let rx = live.events();
+    let mut log = Vec::new();
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Preparing));
+    live.finish(); // does not wait for the pending prepare
+    std::thread::sleep(Duration::from_millis(400));
+    log.extend(rx.try_iter());
+    assert!(matches!(log[..], [LiveEvent::Preparing, LiveEvent::Saved]), "{log:?}");
 }
 
 #[test]

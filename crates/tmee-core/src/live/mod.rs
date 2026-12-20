@@ -55,15 +55,26 @@ struct Shared {
     lib: Library,
     meeting: MeetingId,
     events: Sender<LiveEvent>,
-    /// Set once `Saved` was sent; later events are dropped.
-    closed: AtomicBool,
+    /// `true` once `Saved` was sent; later events are dropped. Every send holds this lock, so
+    /// nothing can slip in after `Saved`.
+    closed: Mutex<bool>,
     translation_reported: AtomicBool,
 }
 
 impl Shared {
     fn emit(&self, e: LiveEvent) {
-        if !self.closed.load(Ordering::SeqCst) {
+        let closed = self.closed.lock().unwrap_or_else(|p| p.into_inner());
+        if !*closed {
             let _ = self.events.send(e);
+        }
+    }
+
+    /// Sends `last` as the final event of the pipeline.
+    fn close_with(&self, last: LiveEvent) {
+        let mut closed = self.closed.lock().unwrap_or_else(|p| p.into_inner());
+        if !*closed {
+            let _ = self.events.send(last);
+            *closed = true;
         }
     }
 
@@ -115,7 +126,7 @@ impl LiveTranscript {
             lib,
             meeting: cfg.meeting.clone(),
             events: events_tx,
-            closed: AtomicBool::new(false),
+            closed: Mutex::new(false),
             translation_reported: AtomicBool::new(false),
         });
         // Subscribe now so frames published while the engine prepares are queued, not lost.
@@ -171,8 +182,7 @@ impl LiveTranscript {
         if let Err(e) = self.shared.lib.write_transcript_json(&self.shared.meeting) {
             eprintln!("tmee: live transcript {}: cannot write transcript.json: {e}", self.shared.meeting);
         }
-        self.shared.emit(LiveEvent::Saved);
-        self.shared.closed.store(true, Ordering::SeqCst);
+        self.shared.close_with(LiveEvent::Saved);
     }
 }
 
@@ -236,7 +246,9 @@ impl Setup {
                 Err(e) => shared.emit(LiveEvent::SttFailed { track: Some(track), reason: format!("cannot start speech thread: {e}") }),
             }
         }
-        shared.emit(LiveEvent::Listening);
+        if !tracks.handles.is_empty() {
+            shared.emit(LiveEvent::Listening);
+        }
     }
 }
 
@@ -359,10 +371,12 @@ impl TrackWorker {
         if let Err(e) = self.shared.lib.add_segment(&seg) {
             eprintln!("tmee: live transcript {}: cannot store segment: {e}", self.shared.meeting);
         }
-        if let Some(jobs) = &self.jobs {
-            let _ = jobs.send(Job::Translate(seg.id.clone(), seg.text.clone()));
-        }
+        // `Final` first: the worker may emit `Translated` for this id as soon as the job is queued.
+        let job = Job::Translate(seg.id.clone(), seg.text.clone());
         self.shared.emit(LiveEvent::Final(seg));
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(job);
+        }
     }
 }
 

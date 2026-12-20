@@ -16,6 +16,8 @@ pub struct FakeStt {
     file_result: Vec<SttUpdate>,
     pushed: Arc<AtomicU64>,
     die_after_script: bool,
+    /// Reports progress 0.5 and sleeps this long before preparing succeeds or fails.
+    install: Option<std::time::Duration>,
 }
 
 impl FakeStt {
@@ -31,6 +33,12 @@ impl FakeStt {
     /// Updates emitted one per pushed 100 ms of audio.
     pub fn script(mut self, updates: Vec<SttUpdate>) -> Self {
         self.script = updates;
+        self
+    }
+
+    /// `prepare` behaves like an asset install: reports progress 0.5, then blocks for `d`.
+    pub fn slow_prepare(mut self, d: std::time::Duration) -> Self {
+        self.install = Some(d);
         self
     }
 
@@ -54,6 +62,10 @@ impl FakeStt {
 
 impl SttEngine for FakeStt {
     fn prepare(&self, _locale: &str, progress: &mut dyn FnMut(f64)) -> Result<(), String> {
+        if let Some(d) = self.install {
+            progress(0.5);
+            std::thread::sleep(d);
+        }
         if let Some(e) = &self.prepare_error {
             return Err(e.clone());
         }
