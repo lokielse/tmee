@@ -62,4 +62,10 @@ unsafe extern "C" {
     pub fn tmee_stt_push(h: TmeeHandle, interleaved: *const f32, frames: u32);
     pub fn tmee_stt_finish(h: TmeeHandle) -> i32;
     pub fn tmee_stt_transcribe_file(path: *const c_char, locale: *const c_char, cb: TmeeSttCb, ctx: *mut c_void) -> i32;
+
+    pub fn tmee_preferred_language() -> *mut c_char;
+    pub fn tmee_translation_languages(source: *const c_char) -> *mut c_char;
+    pub fn tmee_translator_new(source: *const c_char, target: *const c_char, err: *mut i32) -> TmeeHandle;
+    pub fn tmee_translate(h: TmeeHandle, text: *const c_char, err: *mut i32) -> *mut c_char;
+    pub fn tmee_translator_free(h: TmeeHandle);
 }

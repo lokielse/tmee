@@ -172,4 +172,33 @@ int32_t tmee_stt_finish(tmee_handle h);
 // as tmee_stt_start, or TMEE_ERR_OTHER when the file cannot be read.
 int32_t tmee_stt_transcribe_file(const char *path, const char *locale, tmee_stt_cb cb, void *ctx);
 
+// ---- Translation (Translation framework, on-device) ----
+// The framework answers through the main queue: the blocking functions below need the main thread
+// running its run loop, so never call them on the main thread (or inside Swift concurrency).
+// They give up after a timeout (15 s for queries, 30 s per translation) with TMEE_ERR_OTHER.
+
+// The user's first preferred language (Locale.preferredLanguages[0]) as language[-script]:
+// "zh-Hans-CN" -> "zh-Hans", "en-US" -> "en". Free with tmee_string_free.
+char *tmee_preferred_language(void);
+
+// JSON array like tmee_stt_locales for LanguageAvailability().supportedLanguages, sorted by id,
+// with "status" relative to the `source` language: "installed" | "downloadable" (supported, not
+// downloaded) | "unsupported". Ids are language[-script][-region]: the script only for languages
+// listed in several scripts ("zh-Hans", "zh-Hant"), the region only when it is not the default
+// ("en", "en-GB", "zh-Hant-HK"). "[]" on failure. Free with tmee_string_free.
+char *tmee_translation_languages(const char *source);
+
+// A TranslationSession(installedSource:target:). NULL on failure with `*err` set:
+// TMEE_ERR_NOT_INSTALLED when the pair is supported but not downloaded, TMEE_ERR_UNSUPPORTED when
+// it cannot be translated (including source == target), TMEE_ERR_OTHER.
+tmee_handle tmee_translator_new(const char *source, const char *target, int32_t *err);
+
+// Translates `text`. Blocking; calls on one handle run one at a time. Returns the translation
+// (free with tmee_string_free), or NULL with `*err` set (TMEE_ERR_NOT_INSTALLED,
+// TMEE_ERR_UNSUPPORTED, TMEE_ERR_OTHER also for an unknown handle or a timeout).
+char *tmee_translate(tmee_handle h, const char *text, int32_t *err);
+
+// Releases a translator. No-op for NULL or an unknown handle.
+void tmee_translator_free(tmee_handle h);
+
 #endif

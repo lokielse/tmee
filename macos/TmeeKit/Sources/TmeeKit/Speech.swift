@@ -28,7 +28,7 @@ private let maxQueuedBuffers = 500
 
 /// Runs `body` on the Swift concurrency pool and blocks the calling thread until it returns, or
 /// until `timeout` passes (then nil; the task keeps running). Never call it on the main thread.
-private func blocking<T>(timeout: DispatchTime = .distantFuture, _ body: @escaping () async -> T) -> T? {
+func blocking<T>(timeout: DispatchTime = .distantFuture, _ body: @escaping () async -> T) -> T? {
     let box = ResultBox<T>()
     let done = DispatchSemaphore(value: 0)
     Task.detached {
@@ -39,7 +39,7 @@ private func blocking<T>(timeout: DispatchTime = .distantFuture, _ body: @escapi
     return box.value
 }
 
-private final class ResultBox<T>: @unchecked Sendable {
+final class ResultBox<T>: @unchecked Sendable {
     var value: T?
 }
 

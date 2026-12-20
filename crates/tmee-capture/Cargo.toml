@@ -18,3 +18,9 @@ serde_json = "1"
 [dev-dependencies]
 tempfile = "3"
 hound = "3"
+
+# The Translation framework answers through the main queue; this test runs its own harness that
+# services it (see the file's header).
+[[test]]
+name = "macos_translate"
+harness = false

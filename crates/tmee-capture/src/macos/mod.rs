@@ -7,6 +7,7 @@ pub mod mic_usage;
 pub mod notify;
 pub mod speech;
 pub mod system_audio;
+pub mod translate;
 pub mod video;
 
 pub use devices::{InputDevice, list_input_devices};
