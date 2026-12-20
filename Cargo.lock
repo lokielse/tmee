@@ -385,6 +385,7 @@ name = "tmee-core"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "libc",
  "tempfile",
  "thiserror",
  "tmee-capture",

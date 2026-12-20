@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use tmee_capture::caf::read_caf;
 use tmee_capture::source::{AudioSource, CaptureError, FakeAudioSource, VideoSource};
-use tmee_core::session::{RecordingSession, SessionConfig, SessionEvent, Sources};
+use tmee_core::health::{HealthConfig, HealthWarning};
+use tmee_core::session::{RecordingSession, SessionConfig, SessionDeps, SessionEvent, Sources};
 use tmee_model::clock::host_time_now_ns;
 use tmee_model::{AudioPreset, MeetingStatus, TrackKind, VideoTargetKind};
 use tmee_store::Library;
@@ -446,4 +447,102 @@ fn video_start_error_removes_leftover_file() {
     let m = l.meeting(&id).unwrap();
     assert!(!m.has_video);
     assert!(l.tracks(&id).unwrap().iter().all(|t| t.kind != TrackKind::Screen));
+}
+
+/// Never delivers a frame (a tap without permission).
+struct SilentSource(TrackKind);
+impl AudioSource for SilentSource {
+    fn kind(&self) -> TrackKind {
+        self.0
+    }
+    fn format(&self) -> (u32, u16) {
+        (48_000, 2)
+    }
+    fn start(&mut self, _bus: tmee_model::bus::FrameBus) -> Result<(), CaptureError> {
+        Ok(())
+    }
+    fn stop(&mut self) -> Result<(), CaptureError> {
+        Ok(())
+    }
+}
+
+fn wait_for(s: &RecordingSession, want: impl Fn(&SessionEvent) -> bool) -> bool {
+    let rx = s.events();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+        match rx.recv_timeout(left) {
+            Ok(ev) if want(&ev) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[test]
+fn disk_critical_stops_session() {
+    let (_d, l) = lib();
+    let deps = SessionDeps { disk_free: Box::new(|_| 400_000_000), ..SessionDeps::default() };
+    let s = RecordingSession::start_with_deps(&l, cfg(&l, None), Sources { audio: vec![fake(TrackKind::Mic, 1)], video: None }, deps).unwrap();
+    let events: Vec<_> = {
+        let rx = s.events();
+        let mut seen = vec![];
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+            let stopped = ev == SessionEvent::Stopped;
+            seen.push(ev);
+            if stopped {
+                break;
+            }
+        }
+        seen
+    };
+    let health = events.iter().position(|e| *e == SessionEvent::Health(HealthWarning::DiskCritical { free_bytes: 400_000_000 }));
+    let stopped = events.iter().position(|e| *e == SessionEvent::Stopped);
+    assert!(health.is_some() && stopped.is_some() && health < stopped, "{events:?}");
+    let id = s.id().clone();
+    let m = l.meeting(&id).unwrap();
+    assert_eq!(m.status, MeetingStatus::Ready);
+    let mic = read_caf(&l.meeting_dir(&id).join("mic.caf")).unwrap();
+    assert!(!mic.samples.is_empty());
+    // The owner's stop afterwards is harmless and reports the same meeting.
+    assert_eq!(s.stop().unwrap(), id);
+}
+
+#[test]
+fn disk_low_warns_and_keeps_recording() {
+    let (_d, l) = lib();
+    let deps = SessionDeps { disk_free: Box::new(|_| 1_500_000_000), ..SessionDeps::default() };
+    let s = RecordingSession::start_with_deps(&l, cfg(&l, None), Sources { audio: vec![fake(TrackKind::Mic, 1)], video: None }, deps).unwrap();
+    assert!(wait_for(&s, |e| *e == SessionEvent::Health(HealthWarning::DiskLow { free_bytes: 1_500_000_000 })));
+    assert_eq!(l.meeting(s.id()).unwrap().status, MeetingStatus::Recording);
+    s.stop().unwrap();
+}
+
+#[test]
+fn no_frames_system_is_reported_while_mic_records() {
+    let (_d, l) = lib();
+    let health = HealthConfig { no_frames_after: Duration::from_millis(300), ..HealthConfig::default() };
+    let deps = SessionDeps { health, ..SessionDeps::default() };
+    let sources = Sources { audio: vec![fake(TrackKind::Mic, 1), Box::new(SilentSource(TrackKind::System))], video: None };
+    let s = RecordingSession::start_with_deps(&l, cfg(&l, None), sources, deps).unwrap();
+    assert!(wait_for(&s, |e| *e == SessionEvent::Health(HealthWarning::NoFrames(TrackKind::System))));
+    let id = s.stop().unwrap();
+    let mic = read_caf(&l.meeting_dir(&id).join("mic.caf")).unwrap();
+    assert!(!mic.samples.is_empty());
+}
+
+#[test]
+fn paused_session_does_not_report_no_frames() {
+    let (_d, l) = lib();
+    let health = HealthConfig { no_frames_after: Duration::from_millis(300), ..HealthConfig::default() };
+    let deps = SessionDeps { health, ..SessionDeps::default() };
+    let sources = Sources { audio: vec![fake(TrackKind::Mic, 1), Box::new(SilentSource(TrackKind::System))], video: None };
+    let mut s = RecordingSession::start_with_deps(&l, cfg(&l, None), sources, deps).unwrap();
+    s.pause();
+    sleep(Duration::from_millis(900));
+    let rx = s.events();
+    while let Ok(ev) = rx.try_recv() {
+        assert!(!matches!(ev, SessionEvent::Health(_)), "{ev:?}");
+    }
+    s.stop().unwrap();
 }

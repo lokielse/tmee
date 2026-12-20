@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 crossbeam-channel = "0.5"
+libc = "0.2"
 thiserror = "2"
 tmee-model = { path = "../tmee-model" }
 tmee-store = { path = "../tmee-store" }

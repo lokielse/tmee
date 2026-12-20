@@ -12,10 +12,17 @@
 //! which cuts the paused time from the file like the audio writers do. A video that failed midway is still kept if it has a
 //! playable duration (`VideoSource::recorded_duration_ms` > 0); otherwise its file is deleted and
 //! the meeting is marked as having no video. A video failure never stops audio.
+//!
+//! Health rule: the monitor thread feeds a `HealthMonitor` (RMS and frame counts from the frames it
+//! receives, free disk space every 10 s) and emits `SessionEvent::Health`. On `DiskCritical` it
+//! emits that event, then a helper thread stops the session through the normal shutdown path
+//! (files finalized, status `Ready`) and emits `SessionEvent::Stopped`; the owner's `stop()` after
+//! that returns the same outcome. While paused nothing is evaluated.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +35,7 @@ use tmee_model::{AudioPreset, FolderId, MeetingId, MeetingStatus, TrackKind, Vid
 use tmee_store::{Library, NewMeeting, TrackRecord};
 
 use crate::clock::SessionClock;
+use crate::health::{HealthConfig, HealthMonitor, HealthWarning};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -62,7 +70,38 @@ pub enum SessionEvent {
     VideoFailed(String),
     /// The first audio frame of this track arrived.
     TrackStarted(TrackKind),
+    /// A health rule fired (each warning once until its condition clears).
+    Health(HealthWarning),
+    /// The session stopped itself (disk critical); files are finalized. Not sent for a plain `stop()`.
+    Stopped,
 }
+
+/// Injectable environment of a session; `Default` is the production setup.
+pub struct SessionDeps {
+    /// Free bytes on the volume holding the given meeting directory.
+    pub disk_free: Box<dyn Fn(&Path) -> u64 + Send>,
+    pub health: HealthConfig,
+}
+
+impl Default for SessionDeps {
+    fn default() -> Self {
+        Self { disk_free: Box::new(statvfs_free), health: HealthConfig::default() }
+    }
+}
+
+/// Free space available to unprivileged users; `u64::MAX` when it cannot be read (never a false alarm).
+fn statvfs_free(path: &Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return u64::MAX };
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `st` is a properly sized out parameter.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return u64::MAX;
+    }
+    (st.f_bavail as u64).saturating_mul(st.f_frsize as u64)
+}
+
+const DISK_CHECK_EVERY: Duration = Duration::from_secs(10);
 
 /// Writer queue length in messages, sized so that it holds at least 30 s of audio. Capture
 /// callbacks may be as small as 128 frames (Core Audio often uses 128-512), so the capacity
@@ -90,7 +129,7 @@ struct MonitorResult {
     errors: Vec<tmee_store::Error>,
 }
 
-pub struct RecordingSession {
+struct Inner {
     lib: Library,
     id: MeetingId,
     bus: FrameBus,
@@ -109,7 +148,10 @@ pub struct RecordingSession {
     started: Instant,
     paused_total: Duration,
     paused_since: Option<Instant>,
+    paused_flag: Arc<AtomicBool>,
     done: bool,
+    /// Result of the first shutdown, returned again by later calls.
+    outcome: Option<std::result::Result<MeetingId, String>>,
 }
 
 fn now_ms() -> i64 {
@@ -124,8 +166,19 @@ fn file_name(kind: TrackKind) -> Option<&'static str> {
     }
 }
 
+pub struct RecordingSession {
+    id: MeetingId,
+    bus: FrameBus,
+    events_rx: Receiver<SessionEvent>,
+    inner: Arc<Mutex<Inner>>,
+}
+
 impl RecordingSession {
     pub fn start(lib: &Library, cfg: SessionConfig, sources: Sources) -> Result<RecordingSession> {
+        Self::start_with_deps(lib, cfg, sources, SessionDeps::default())
+    }
+
+    pub fn start_with_deps(lib: &Library, cfg: SessionConfig, sources: Sources, deps: SessionDeps) -> Result<RecordingSession> {
         // Validate before touching the library.
         let mut plans = HashMap::new();
         for s in &sources.audio {
@@ -150,7 +203,8 @@ impl RecordingSession {
         let bus = FrameBus::new();
         let (events_tx, events_rx) = unbounded();
 
-        let mut s = RecordingSession {
+        let self_slot: Arc<OnceLock<Weak<Mutex<Inner>>>> = Arc::new(OnceLock::new());
+        let mut s = Inner {
             lib: lib.clone(),
             id: id.clone(),
             bus: bus.clone(),
@@ -167,7 +221,9 @@ impl RecordingSession {
             started: Instant::now(),
             paused_total: Duration::ZERO,
             paused_since: None,
+            paused_flag: Arc::new(AtomicBool::new(false)),
             done: false,
+            outcome: None,
         };
 
         // Any failure from here on tears down what exists and marks the meeting failed.
@@ -196,6 +252,10 @@ impl RecordingSession {
                 stop: s.monitor_stop.clone(),
                 video: s.video.clone(),
                 plans: s.plans.iter().map(|(k, p)| (*k, (p.file_name, p.sample_rate, p.channels))).collect(),
+                dir: dir.clone(),
+                deps,
+                paused: s.paused_flag.clone(),
+                self_slot: self_slot.clone(),
             };
             s.monitor = Some(std::thread::Builder::new().name("tmee-session-monitor".into()).spawn(move || monitor(ctx))?);
             s.started = Instant::now();
@@ -229,16 +289,70 @@ impl RecordingSession {
                 let _ = s.events_tx.send(SessionEvent::VideoFailed(e.to_string()));
             }
         }
-        Ok(s)
+        let (id, bus, events_rx) = (s.id.clone(), s.bus.clone(), s.events_rx.clone());
+        let inner = Arc::new(Mutex::new(s));
+        let _ = self_slot.set(Arc::downgrade(&inner));
+        Ok(RecordingSession { id, bus, events_rx, inner })
     }
 
     pub fn id(&self) -> &MeetingId {
         &self.id
     }
 
+    fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub fn pause(&mut self) {
+        self.inner().pause();
+    }
+
+    pub fn resume(&mut self) {
+        self.inner().resume();
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.inner().paused_since.is_some()
+    }
+
+    /// Recorded time: wall time since start minus time spent paused.
+    pub fn elapsed(&self) -> Duration {
+        self.inner().elapsed()
+    }
+
+    pub fn bus(&self) -> FrameBus {
+        self.bus.clone()
+    }
+
+    pub fn events(&self) -> Receiver<SessionEvent> {
+        self.events_rx.clone()
+    }
+
+    /// Stops sources, closes the track files and marks the meeting finished.
+    /// An I/O failure in a track writer still finishes everything else, then marks the meeting
+    /// `Failed` and returns the error (the files written so far stay on disk).
+    /// After the session stopped itself (`SessionEvent::Stopped`) this returns that outcome.
+    pub fn stop(self) -> Result<MeetingId> {
+        let r = self.inner().shutdown();
+        r
+    }
+}
+
+impl Drop for RecordingSession {
+    /// A session dropped without `stop` still closes its files and finishes the meeting.
+    fn drop(&mut self) {
+        let mut g = self.inner();
+        if !g.done {
+            let _ = g.shutdown();
+        }
+    }
+}
+
+impl Inner {
+    fn pause(&mut self) {
         if self.paused_since.is_none() {
             self.paused_since = Some(Instant::now());
+            self.paused_flag.store(true, Ordering::Release);
             for (_, w) in &self.writers {
                 w.set_paused(true);
             }
@@ -246,8 +360,9 @@ impl RecordingSession {
         }
     }
 
-    pub fn resume(&mut self) {
+    fn resume(&mut self) {
         if let Some(since) = self.paused_since.take() {
+            self.paused_flag.store(false, Ordering::Release);
             self.paused_total += since.elapsed();
             for (_, w) in &self.writers {
                 w.set_paused(false);
@@ -262,32 +377,21 @@ impl RecordingSession {
         }
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.paused_since.is_some()
-    }
-
-    /// Recorded time: wall time since start minus time spent paused.
-    pub fn elapsed(&self) -> Duration {
+    fn elapsed(&self) -> Duration {
         let paused = self.paused_total + self.paused_since.map(|s| s.elapsed()).unwrap_or_default();
         self.started.elapsed().saturating_sub(paused)
     }
 
-    pub fn bus(&self) -> FrameBus {
-        self.bus.clone()
-    }
-
-    pub fn events(&self) -> Receiver<SessionEvent> {
-        self.events_rx.clone()
-    }
-
-    /// Stops sources, closes the track files and marks the meeting finished.
-    /// An I/O failure in a track writer still finishes everything else, then marks the meeting
-    /// `Failed` and returns the error (the files written so far stay on disk).
-    pub fn stop(mut self) -> Result<MeetingId> {
-        self.shutdown()
-    }
-
     fn shutdown(&mut self) -> Result<MeetingId> {
+        if let Some(o) = &self.outcome {
+            return o.clone().map_err(Error::Invalid);
+        }
+        let r = self.shutdown_once();
+        self.outcome = Some(r.as_ref().map(|id| id.clone()).map_err(|e| e.to_string()));
+        r
+    }
+
+    fn shutdown_once(&mut self) -> Result<MeetingId> {
         self.done = true;
         let duration = self.elapsed();
         let (writer_err, store_errs) = self.teardown();
@@ -389,15 +493,6 @@ impl RecordingSession {
     }
 }
 
-impl Drop for RecordingSession {
-    /// A session dropped without `stop` still closes its files and finishes the meeting.
-    fn drop(&mut self) {
-        if !self.done {
-            let _ = self.shutdown();
-        }
-    }
-}
-
 /// Seam for Task 8: the finalizer takes over here (transcode, then `Ready`).
 /// Until it exists the `.caf` files are the final media and the meeting is ready immediately.
 fn after_stop(lib: &Library, id: &MeetingId) -> Result<()> {
@@ -414,14 +509,52 @@ struct MonitorCtx {
     stop: Arc<AtomicBool>,
     video: Option<SharedVideo>,
     plans: HashMap<TrackKind, (&'static str, u32, u16)>,
+    dir: std::path::PathBuf,
+    deps: SessionDeps,
+    paused: Arc<AtomicBool>,
+    /// Filled once the session is shared; lets the monitor ask it to stop itself.
+    self_slot: Arc<OnceLock<Weak<Mutex<Inner>>>>,
 }
 
-/// Watches the bus: registers each track on its first frame,
+fn rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+}
+
+/// Stops the session from its own helper thread (the monitor cannot join itself).
+fn spawn_auto_stop(session: Arc<Mutex<Inner>>) {
+    let spawned = std::thread::Builder::new().name("tmee-session-autostop".into()).spawn(move || {
+        let mut g = session.lock().unwrap_or_else(|p| p.into_inner());
+        if !g.done {
+            let _ = g.shutdown();
+            let _ = g.events_tx.send(SessionEvent::Stopped);
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("tmee: cannot start auto-stop thread: {e}");
+    }
+}
+
+/// Watches the bus: registers each track on its first frame, runs the health rules,
 /// and reports a video source that died after starting.
 fn monitor(ctx: MonitorCtx) -> MonitorResult {
     let mut out = MonitorResult { registered: vec![], errors: vec![] };
     let mut video_reported = false;
-    let on_frame = |f: tmee_model::AudioFrame, out: &mut MonitorResult| {
+    let origin = Instant::now();
+    let mut health = HealthMonitor::new(ctx.deps.health.clone());
+    for kind in ctx.plans.keys() {
+        health.expect(*kind, Duration::ZERO);
+    }
+    let mut next_disk = Duration::ZERO;
+    let mut was_paused = false;
+    let mut auto_stop_wanted = false;
+    let mut auto_stop_started = false;
+
+    let on_frame = |f: tmee_model::AudioFrame, out: &mut MonitorResult, health: &mut HealthMonitor| {
+        let frames = (f.samples.len() / f.channels.max(1) as usize) as u64;
+        health.observe(f.track, rms(&f.samples), frames, origin.elapsed());
         if out.registered.contains(&f.track) {
             return;
         }
@@ -444,15 +577,43 @@ fn monitor(ctx: MonitorCtx) -> MonitorResult {
     loop {
         if ctx.stop.load(Ordering::Acquire) {
             while let Ok(f) = ctx.rx.try_recv() {
-                on_frame(f, &mut out);
+                on_frame(f, &mut out, &mut health);
             }
             return out;
         }
         match ctx.rx.recv_timeout(VIDEO_POLL) {
-            Ok(f) => on_frame(f, &mut out),
+            Ok(f) => on_frame(f, &mut out, &mut health),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return out,
         }
+
+        let now = origin.elapsed();
+        let paused = ctx.paused.load(Ordering::Acquire);
+        if paused != was_paused {
+            was_paused = paused;
+            if paused {
+                health.pause(now);
+            } else {
+                health.resume(now);
+            }
+        }
+        if now >= next_disk {
+            next_disk = now + DISK_CHECK_EVERY;
+            health.observe_disk((ctx.deps.disk_free)(&ctx.dir), now);
+        }
+        for w in health.poll(now) {
+            let critical = matches!(w, HealthWarning::DiskCritical { .. });
+            let _ = ctx.events.send(SessionEvent::Health(w));
+            auto_stop_wanted |= critical;
+        }
+        if auto_stop_wanted && !auto_stop_started {
+            // The session may not be shared yet during `start`; retry on the next iteration.
+            if let Some(session) = ctx.self_slot.get().and_then(Weak::upgrade) {
+                auto_stop_started = true;
+                spawn_auto_stop(session);
+            }
+        }
+
         if !video_reported {
             if let Some(v) = &ctx.video {
                 // try_lock: never wait on a video source stuck in start/stop.
