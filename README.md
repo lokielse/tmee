@@ -17,7 +17,7 @@ recording and AI summaries linked to the original audio. Transcription and trans
 [![CI](https://github.com/lokielse/tmee/actions/workflows/ci.yml/badge.svg)](https://github.com/lokielse/tmee/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
-**[Website](https://lokielse.github.io/tmee/)** · [Install](#install) · [Usage](#usage) · [AI and privacy](#summaries) · [Changelog](CHANGELOG.md)
+**[Website](https://tmee.soo.dev/)** · [Install](#install) · [Usage](#usage) · [AI and privacy](#summaries) · [Changelog](CHANGELOG.md)
 
 <img src="site/meeting.png" width="920" alt="A launch planning meeting with an English transcript, Chinese translation and timestamped action items">
 
