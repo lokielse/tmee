@@ -3,6 +3,7 @@
 #
 #   scripts/bundle-macos.sh [--release]
 #
+# Files in the folder $TMEE_EXTRA_RESOURCES, if set, are added to the app's resources.
 # Signs with $TMEE_SIGN_IDENTITY, default "-" (ad-hoc). No entitlements are needed: the app is
 # not sandboxed and does not use the hardened runtime.
 set -euo pipefail
@@ -29,6 +30,18 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp macos/bundle/Info.plist "$app/Contents/Info.plist"
 cp "$out/tmee-app" "$app/Contents/MacOS/Tmee"
+cp LICENSE "$app/Contents/Resources/LICENSE"
+
+# The build number is the commit count, so it always increases.
+version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml)"
+[ -n "$version" ] || { echo "no workspace version in Cargo.toml" >&2; exit 1; }
+plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$(git rev-list --count HEAD)" "$app/Contents/Info.plist"
+
+# Extra files for the bundle; they have to be there before signing.
+if [ -n "${TMEE_EXTRA_RESOURCES:-}" ]; then
+  cp -R "$TMEE_EXTRA_RESOURCES"/. "$app/Contents/Resources/"
+fi
 
 identity="${TMEE_SIGN_IDENTITY:--}"
 codesign --force --sign "$identity" --timestamp=none "$app"
