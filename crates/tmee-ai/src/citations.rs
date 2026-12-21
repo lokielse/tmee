@@ -1,0 +1,160 @@
+//! Turns the line numbers a model cites into links to the sentences.
+
+use tmee_model::AudioPreset;
+use tmee_model::live::{Segment, live_speaker};
+use tmee_store::Citation;
+
+use crate::prompt::timestamp;
+
+/// Rewrites cited line numbers (`[3]`, `[3, 4]`, `[3-5]`, `【3】`) to `[2:00](tmee://cite/3)` and
+/// returns each cited line once, in order of appearance. A range links to its first line; numbers
+/// that are not in the transcript are removed. Code and Markdown links stay as they are.
+pub fn resolve(body: &str, segments: &[Segment], preset: AudioPreset) -> (String, Vec<Citation>) {
+    let mut out = String::with_capacity(body.len());
+    let mut cited: Vec<Citation> = Vec::new();
+    let mut fenced = false;
+    for line in body.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            out += line;
+        } else if fenced {
+            out += line;
+        } else {
+            resolve_line(line, segments, preset, &mut out, &mut cited);
+        }
+    }
+    (out, cited)
+}
+
+fn resolve_line(line: &str, segments: &[Segment], preset: AudioPreset, out: &mut String, cited: &mut Vec<Citation>) {
+    let mut rest = line;
+    while let Some(at) = rest.find(['`', '[', '【']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if rest.starts_with('`') {
+            let ticks = rest.len() - rest.trim_start_matches('`').len();
+            let end = rest[ticks..].find(&rest[..ticks]).map_or(ticks, |e| e + 2 * ticks);
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
+        let (open, close) = if rest.starts_with('[') { ('[', ']') } else { ('【', '】') };
+        let inner_at = open.len_utf8();
+        let Some(end) = rest.find(close) else {
+            out.push_str(&rest[..inner_at]);
+            rest = &rest[inner_at..];
+            continue;
+        };
+        let after = end + close.len_utf8();
+        if open == '[' && rest[after..].starts_with('(') {
+            let stop = rest[after..].find(')').map_or(after, |e| after + e + 1);
+            out.push_str(&rest[..stop]);
+            rest = &rest[stop..];
+            continue;
+        }
+        let Some(numbers) = numbers(&rest[inner_at..end], segments.len()) else {
+            out.push_str(&rest[..inner_at]);
+            rest = &rest[inner_at..];
+            continue;
+        };
+        out.truncate(out.trim_end_matches(' ').len());
+        for n in numbers {
+            let s = &segments[n - 1];
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push(' ');
+            }
+            out.push_str(&format!("[{}](tmee://cite/{n})", timestamp(s.start_ms)));
+            if cited.iter().all(|c| c.n as usize != n) {
+                cited.push(Citation { n: n as u32, start_ms: s.start_ms, speaker: live_speaker(s.track, preset).into(), text: s.text.clone() });
+            }
+        }
+        rest = &rest[after..];
+    }
+    out.push_str(rest);
+}
+
+/// The known lines (1 to `len`) in "3", "3, 4" or "3-5"; `None` when it is something else.
+fn numbers(s: &str, len: usize) -> Option<Vec<usize>> {
+    let number = |s: &str| {
+        let s = s.trim();
+        // Too large to parse is a number all the same, just not a known one.
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<usize>().unwrap_or(usize::MAX))
+    };
+    let mut found = Vec::new();
+    for part in s.split([',', '，', '、']) {
+        let n = match part.split_once(['-', '–', '—']) {
+            Some((a, b)) => {
+                number(b)?;
+                number(a)?
+            }
+            None => number(part)?,
+        };
+        if (1..=len).contains(&n) && !found.contains(&n) {
+            found.push(n);
+        }
+    }
+    Some(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use tmee_model::live::SegmentId;
+    use tmee_model::{MeetingId, TrackKind};
+
+    use super::*;
+
+    fn segments() -> Vec<Segment> {
+        (0..20)
+            .map(|i| Segment {
+                id: SegmentId::new(),
+                meeting: MeetingId::new(),
+                track: TrackKind::System,
+                start_ms: i * 60_000,
+                end_ms: i * 60_000 + 1000,
+                text: format!("line {}", i + 1),
+                translation: None,
+            })
+            .collect()
+    }
+
+    fn body(s: &str) -> String {
+        resolve(s, &segments(), AudioPreset::SystemAndMic).0
+    }
+
+    #[test]
+    fn citations_become_timed_links() {
+        let (text, cited) = resolve("- Ship Monday [3]\n- Again [3][12]", &segments(), AudioPreset::SystemAndMic);
+        assert_eq!(text, "- Ship Monday [2:00](tmee://cite/3)\n- Again [2:00](tmee://cite/3) [11:00](tmee://cite/12)");
+        assert_eq!(
+            cited,
+            vec![
+                Citation { n: 3, start_ms: 120_000, speaker: "Others".into(), text: "line 3".into() },
+                Citation { n: 12, start_ms: 660_000, speaker: "Others".into(), text: "line 12".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_citations_are_dropped() {
+        assert_eq!(body("Ship Monday [99]."), "Ship Monday.");
+        assert_eq!(body("Ship Monday [0] [99999999999999]"), "Ship Monday");
+        assert_eq!(body("Ship [99][3]"), "Ship [2:00](tmee://cite/3)");
+    }
+
+    #[test]
+    fn ranges_and_lists_resolve() {
+        assert_eq!(body("a [3, 4]"), "a [2:00](tmee://cite/3) [3:00](tmee://cite/4)");
+        assert_eq!(body("a [3-5]"), "a [2:00](tmee://cite/3)");
+        assert_eq!(body("a [3–5, 7]"), "a [2:00](tmee://cite/3) [6:00](tmee://cite/7)");
+        assert_eq!(body("决定【3】"), "决定 [2:00](tmee://cite/3)");
+    }
+
+    #[test]
+    fn links_and_code_are_left_alone() {
+        for s in ["see [3](https://a.b)", "see [a 3](https://a.b/[3])", "`x[3]`", "```\nx[3]\n```", "- [ ] task", "[note]"] {
+            assert_eq!(body(s), s);
+        }
+        assert_eq!(body("`a` [3]"), "`a` [2:00](tmee://cite/3)");
+        assert_eq!(body("it's 5` tall [3]"), "it's 5` tall [2:00](tmee://cite/3)");
+    }
+}
