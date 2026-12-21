@@ -6,7 +6,7 @@ use std::sync::Arc;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
-use crate::cli::CliConfig;
+use crate::cli::{CliAgent, CliConfig};
 use crate::{AiError, TextModel, anthropic_api, openai};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -162,7 +162,10 @@ fn endpoint(c: &ProviderConfig, key: Option<ApiKey>) -> Result<Endpoint, AiError
 /// The model to ask. Fails with a sentence that says which setting is missing.
 pub fn build(c: &ProviderConfig, key: Option<ApiKey>) -> Result<Arc<dyn TextModel>, AiError> {
     if c.kind == ProviderKind::Cli {
-        return Err(AiError::NotConfigured("CLI agents are not available yet.".into()));
+        let Some(cli) = &c.cli else {
+            return Err(AiError::NotConfigured(format!("Choose an agent for {} in Settings.", c.name)));
+        };
+        return Ok(Arc::new(CliAgent { name: c.name.clone(), config: cli.clone(), env: None }));
     }
     let e = endpoint(c, key)?;
     if e.model.is_empty() {

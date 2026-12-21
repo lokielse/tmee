@@ -7503,6 +7503,7 @@ name = "tmee-ai"
 version = "0.1.0"
 dependencies = [
  "anthropic",
+ "libc",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
