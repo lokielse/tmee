@@ -372,7 +372,7 @@ pub struct LibraryView {
 impl LibraryView {
     fn new(lib: Library, shortcut: String, route: Option<Route>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subs = vec![
-            window.observe_window_appearance(|window, cx| sync_theme(window, cx)),
+            window.observe_window_appearance(sync_theme),
             cx.observe_window_activation(window, |v, window, cx| {
                 if window.is_window_active() {
                     sync_theme(window, cx);

@@ -172,6 +172,7 @@ impl SummaryPanel {
     }
 
     fn menu(&self, menu: PopupMenu, this: &WeakEntity<Self>, cx: &App) -> PopupMenu {
+        #[allow(clippy::type_complexity)]
         let item = |label: SharedString, f: Box<dyn Fn(&mut Self, &mut Context<Self>)>| {
             let this = this.clone();
             PopupMenuItem::new(label).on_click(move |_, _, cx| {

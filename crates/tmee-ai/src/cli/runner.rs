@@ -100,7 +100,7 @@ fn ended(child: &Child) -> Option<i32> {
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         let r = libc::waitid(libc::P_PID, child.id(), &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT);
-        (r == 0 && info.si_pid != 0).then(|| if info.si_code == libc::CLD_EXITED { info.si_status } else { -1 })
+        (r == 0 && info.si_pid != 0).then_some(if info.si_code == libc::CLD_EXITED { info.si_status } else { -1 })
     }
 }
 

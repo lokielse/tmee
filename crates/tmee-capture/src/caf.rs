@@ -190,6 +190,6 @@ pub fn read_caf(path: &Path) -> io::Result<CafAudio> {
     };
     let frame_bytes = channels as usize * 2;
     raw.truncate(raw.len() / frame_bytes * frame_bytes);
-    let samples = raw.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    let samples = raw.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
     Ok(CafAudio { sample_rate, channels, samples })
 }

@@ -270,7 +270,7 @@ impl MenuTarget {
         }
         // A remembered target that is not listed right now stays visible and checked.
         if let Some(c) = chosen
-            && !targets.iter().any(|t| is_chosen(t))
+            && !targets.iter().any(is_chosen)
         {
             let label = match c.kind {
                 VideoTargetKind::Display => format!("{} (not connected)", c.title),

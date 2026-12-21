@@ -4,6 +4,18 @@ A menu bar app for macOS that records meetings, shows a live transcript with tra
 summarizes them with the AI service of your choice. Speech recognition and translation run on your
 Mac; audio never leaves it.
 
+## Install
+
+Tmee needs macOS 26 or later on a Mac with Apple Silicon.
+
+1. Download the `.dmg` from [Releases](https://github.com/lokielse/tmee/releases/latest), open it and
+   drag Tmee to Applications.
+2. Open Tmee. It isn't notarized by Apple, so macOS blocks it the first time: go to System Settings →
+   Privacy & Security, scroll down and click "Open Anyway".
+3. Look for the icon in the menu bar; Tmee has no Dock icon while its windows are closed.
+
+To update, quit Tmee and replace it with the new version. Your recordings are kept.
+
 ## Usage
 
 Start and stop from the menu bar icon or with ⌃⌥⌘R. While recording you can switch views at any
@@ -66,6 +78,35 @@ the original text, the translation or both.
 - Install Rust via [rustup](https://rustup.rs); the pinned toolchain is picked up from `rust-toolchain.toml`.
 - `cargo build --workspace` builds the `TmeeKit` Swift package (`macos/TmeeKit`) and links it into `tmee-capture`.
 - `cargo test --workspace` runs the test suite.
+- `cargo clippy --workspace --all-targets -- -D warnings` has to pass too.
+- `scripts/bundle-macos.sh [--release]` builds `Tmee.app` in `target/debug` or `target/release`.
+- `scripts/release/package-macos.sh` builds the disk image of a release in `target/dist`. It needs
+  [cargo-about](https://github.com/EmbarkStudios/cargo-about) (`cargo install cargo-about --locked --features cli`)
+  to collect the licenses of the dependencies, and fails on a license that `about.toml` doesn't accept.
+
+### CI and releases
+
+CI runs clippy and the tests on every pull request and every push to `main`, and keeps a disk image as
+a build artifact. Tests that need permissions, audio devices or speech recognition don't run there.
+
+Releases are made by [release-please](https://github.com/googleapis/release-please) from the
+[Conventional Commits](https://www.conventionalcommits.org/) on `main`:
+
+- `fix: …` raises the patch version and `feat: …` the minor version. Before 1.0, a breaking change
+  (`feat!: …`) also raises the minor version. `docs:`, `ci:`, `chore:`, `refactor:` and `test:` don't
+  make a release.
+- Merge pull requests by squashing, with a pull request title in that form: it becomes the commit message.
+- release-please keeps a pull request open with the next version and `CHANGELOG.md`. Merging it creates
+  the tag and a draft release. The release is published once the tests have passed and the disk image
+  is attached. If that fails, the draft stays hidden: re-run the failed jobs.
+
+The repository needs "Allow GitHub Actions to create and approve pull requests" (Settings → Actions →
+General).
+
+Releases are signed with the certificate in the repository secrets `SIGNING_CERT_P12` (Base64) and
+`SIGNING_CERT_PASSWORD`. A self-signed certificate is enough for macOS to recognize updates as the same
+app and keep its permissions; `scripts/release/create-signing-certificate.sh` creates one. Without the
+secrets, releases are ad-hoc signed and macOS asks for all permissions again after each update.
 
 ## License
 
