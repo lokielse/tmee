@@ -132,3 +132,43 @@ fn other_rows_route_to_meeting() {
     assert_eq!(route_for_row(&stale, Some(&rec)), Route::Meeting(stale.id.clone()));
     assert_eq!(route_for_row(&stale, None), Route::Meeting(stale.id.clone()));
 }
+
+#[test]
+fn routes_settle_when_the_library_or_the_recording_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = library(&dir);
+    let inbox = lib.inbox();
+    let nova = lib.create_folder("Nova").unwrap();
+    let m = lib
+        .create_meeting(NewMeeting {
+            folder: nova.clone(),
+            title: "Sync".into(),
+            started_at: 1_766_052_120_000,
+            audio_preset: AudioPreset::MicOnly,
+            video: None,
+        })
+        .unwrap()
+        .id;
+    let model = LibraryModel::load(&lib).unwrap();
+    let page = (Route::Meeting(m.clone()), nova.clone());
+
+    // Live stays while recording, then goes on to the meeting that ended (or back to the folder).
+    assert_eq!(model.settle(Route::Live, &inbox, &inbox, true, None), (Route::Live, inbox.clone()));
+    assert_eq!(model.settle(Route::Live, &inbox, &inbox, false, Some(&m)), page);
+    assert_eq!(model.settle(Route::Live, &nova, &inbox, false, None), (Route::Folder(nova.clone()), nova.clone()));
+    // Other routes stay when a recording ends; a meeting makes its folder current.
+    let other = MeetingId("other".into());
+    assert_eq!(model.settle(Route::Folder(nova.clone()), &inbox, &inbox, false, Some(&m)), (Route::Folder(nova.clone()), nova.clone()));
+    assert_eq!(model.settle(Route::Meeting(m.clone()), &inbox, &inbox, false, Some(&other)), page);
+
+    // A deleted meeting falls back to the current folder.
+    lib.finish_meeting(&m, 1_766_052_180_000, 60_000).unwrap();
+    lib.delete_meeting(&m).unwrap();
+    let model = LibraryModel::load(&lib).unwrap();
+    assert_eq!(model.settle(Route::Meeting(m), &nova, &inbox, false, None), (Route::Folder(nova.clone()), nova.clone()));
+    // A deleted folder falls back to the Inbox.
+    lib.delete_folder(&nova).unwrap();
+    let model = LibraryModel::load(&lib).unwrap();
+    assert_eq!(model.settle(Route::Folder(nova.clone()), &nova, &inbox, false, None), (Route::Folder(inbox.clone()), inbox.clone()));
+    assert_eq!(model.settle(Route::Live, &nova, &inbox, true, None), (Route::Live, inbox));
+}

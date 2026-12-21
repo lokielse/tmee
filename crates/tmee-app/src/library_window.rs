@@ -75,6 +75,28 @@ impl LibraryModel {
         self.sections.iter().find(|s| s.meetings.iter().any(|m| m.id == *meeting)).map(|s| &s.folder.id)
     }
 
+    /// The route to show, and the current folder, once the library or the recording changed:
+    /// - `Live` without a recording: the meeting that just `ended`, else the folder;
+    /// - a deleted meeting: the folder; an existing one makes its folder current;
+    /// - a deleted folder: the Inbox.
+    pub fn settle(&self, route: Route, folder: &FolderId, inbox: &FolderId, recording: bool, ended: Option<&MeetingId>) -> (Route, FolderId) {
+        let folder = match &route {
+            Route::Folder(f) => f,
+            _ => folder,
+        };
+        let folder = if self.sections.iter().any(|s| s.folder.id == *folder) { folder } else { inbox }.clone();
+        let meeting = match route {
+            Route::Live if recording => return (Route::Live, folder),
+            Route::Live => ended.cloned(),
+            Route::Meeting(id) => Some(id),
+            Route::Folder(_) => None,
+        };
+        match meeting.and_then(|id| self.folder_of(&id).cloned().map(|f| (id, f))) {
+            Some((id, f)) => (Route::Meeting(id), f),
+            None => (Route::Folder(folder.clone()), folder),
+        }
+    }
+
     /// No meeting in any folder.
     pub fn is_empty(&self) -> bool {
         self.sections.iter().all(|s| s.meetings.is_empty())
@@ -131,4 +153,4 @@ mod view;
 #[cfg(target_os = "macos")]
 pub use live_view::LiveHandle;
 #[cfg(target_os = "macos")]
-pub use view::{CloseWindow, install, open, open_route, reload, set_live, set_recorder_status, sync_theme};
+pub use view::{CloseWindow, captions_changed, install, open, open_route, reload, set_live, set_recorder_status, sync_theme};

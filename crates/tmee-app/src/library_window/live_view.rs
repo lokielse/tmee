@@ -127,9 +127,12 @@ impl LiveView {
         cx.notify();
     }
 
-    /// The user scrolled up: the list stays put and offers to jump back.
+    /// The user scrolled up: the list stays put and offers to jump back. Never when every line
+    /// fits, or at the end (`is_scrolled_to_end` is `None` while rows are unmeasured; following
+    /// then decides).
     fn scrolled_away(&self) -> bool {
-        !self.list.list.is_following_tail() && self.list.list.is_scrolled_to_end() != Some(true)
+        let list = &self.list.list;
+        !list.is_following_tail() && list.max_offset_for_scrollbar().y > px(0.0) && list.is_scrolled_to_end() != Some(true)
     }
 
     // ---- rendering ----
@@ -308,7 +311,16 @@ fn unavailable_copy(reason: &str) -> String {
 }
 
 impl Render for LiveView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scrolled_away = self.scrolled_away();
+        if scrolled_away {
+            // The list notices that it is back at the end only while laying out this frame.
+            cx.on_next_frame(window, |v, _, cx| {
+                if !v.scrolled_away() {
+                    cx.notify();
+                }
+            });
+        }
         let model = self.handle.model.read(cx);
         let empty = model.lines().is_empty();
         let status = model.status();
@@ -333,7 +345,7 @@ impl Render for LiveView {
                 .flex_1()
                 .min_h_0()
                 .child(self.render_list())
-                .when(self.scrolled_away(), |d| d.child(self.render_pill(cx)))
+                .when(scrolled_away, |d| d.child(self.render_pill(cx)))
                 .into_any_element()
         };
         v_flex().size_full().min_w_0().child(self.render_header(cx)).children(notes).child(body)

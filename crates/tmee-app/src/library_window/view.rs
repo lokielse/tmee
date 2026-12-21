@@ -64,7 +64,10 @@ pub fn install(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("cmd-w", CloseWindow, None)]);
     cx.on_action(|_: &CloseWindow, cx| {
         if let Some(w) = cx.active_window() {
-            let _ = w.update(cx, |_, window, _| window.remove_window());
+            // The action arrives inside the window's own update, where updating it again fails.
+            cx.defer(move |cx| {
+                let _ = w.update(cx, |_, window, _| window.remove_window());
+            });
         }
     });
     cx.on_window_closed(|cx, id| {
@@ -158,6 +161,15 @@ pub fn open_route(lib: Library, shortcut: String, route: Option<Route>, live: Op
         });
         cx.update(|cx| match view {
             Some(view) => {
+                // The recording may have started, stopped or ticked since the view was built.
+                let (handle, status) = LIVE.with(|l| {
+                    let l = l.borrow();
+                    (l.handle.clone(), l.status)
+                });
+                view.update(cx, |v, cx| {
+                    v.set_live(handle, status, cx);
+                    v.set_status(status, cx);
+                });
                 if let Some(r) = pending {
                     view.update(cx, |v, cx| v.navigate(r, cx));
                 }
@@ -202,6 +214,18 @@ pub fn set_recorder_status(status: RecorderStatus, cx: &mut App) {
     LIVE.with(|l| l.borrow_mut().status = status);
     if let Some(v) = open_view() {
         v.update(cx, |v, cx| v.set_status(status, cx));
+    }
+}
+
+/// Redraws the live view's Captions button, whose state is `captions::is_open`. Call it after the
+/// captions panel opened or closed, whoever did it (the button, the menu or the panel's own ×).
+pub fn captions_changed(cx: &mut App) {
+    if let Some(v) = open_view() {
+        v.update(cx, |v, cx| {
+            if let Some(live) = &v.live {
+                live.update(cx, |_, cx| cx.notify());
+            }
+        });
     }
 }
 
@@ -326,6 +350,11 @@ impl LibraryView {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
+        self.reload_after(None, cx);
+    }
+
+    /// Reloads; `ended`: the meeting whose recording just ended (see `LibraryModel::settle`).
+    fn reload_after(&mut self, ended: Option<&MeetingId>, cx: &mut Context<Self>) {
         match LibraryModel::load(&self.lib) {
             Ok(m) => {
                 self.model = m;
@@ -333,38 +362,19 @@ impl LibraryView {
             }
             Err(e) => self.load_error = Some(format!("Couldn't read the library: {e}").into()),
         }
-        self.settle_route();
+        self.settle_route(ended);
         cx.notify();
     }
 
-    /// Falls back to a route that still exists: a deleted folder to the Inbox, a deleted meeting
-    /// to its folder, an ended recording to the folder.
-    fn settle_route(&mut self) {
-        if !self.model.sections().iter().any(|s| s.folder.id == self.folder) {
-            self.folder = self.lib.inbox();
-        }
-        let gone = match &self.route {
-            Route::Folder(f) => *f != self.folder,
-            Route::Meeting(id) => match self.model.folder_of(id) {
-                Some(f) => {
-                    self.folder = f.clone();
-                    false
-                }
-                None => true,
-            },
-            Route::Live => self.live.is_none(),
-        };
-        if gone {
-            self.route = Route::Folder(self.folder.clone());
-        }
+    /// Falls back to a route that still exists (`LibraryModel::settle`); `ended`: the meeting whose
+    /// recording just ended.
+    fn settle_route(&mut self, ended: Option<&MeetingId>) {
+        (self.route, self.folder) = self.model.settle(self.route.clone(), &self.folder, &self.lib.inbox(), self.live.is_some(), ended);
     }
 
     fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
-        if let Route::Folder(f) = &route {
-            self.folder = f.clone();
-        }
         self.route = route;
-        self.settle_route();
+        self.settle_route(None);
         cx.notify();
     }
 
@@ -374,6 +384,7 @@ impl LibraryView {
 
     fn set_live(&mut self, handle: Option<LiveHandle>, status: RecorderStatus, cx: &mut Context<Self>) {
         let current = self.live_meeting(cx);
+        let mut ended = None;
         match handle {
             Some(h) if current.as_ref() == Some(&h.meeting) => {
                 if let Some(v) = &self.live {
@@ -383,13 +394,11 @@ impl LibraryView {
             Some(h) => self.live = Some(cx.new(|cx| LiveView::new(h, status, cx))),
             None => {
                 self.live = None;
-                if let (Route::Live, Some(id)) = (&self.route, current) {
-                    // The recording ended: show what was recorded.
-                    self.route = Route::Meeting(id);
-                }
+                // Showing the live view: go on to what was recorded.
+                ended = current;
             }
         }
-        self.reload(cx);
+        self.reload_after(ended.as_ref(), cx);
     }
 
     fn set_status(&mut self, status: RecorderStatus, cx: &mut Context<Self>) {
@@ -718,19 +727,64 @@ impl LibraryView {
             )
             .on_click(cx.listener(move |v, _, _, cx| v.navigate(route.clone(), cx)))
             .context_menu(move |menu, window, cx| meeting_menu(menu, &menu_ctx, window, cx))
+            // The click that closes the menu must not open the meeting below it.
+            .occlude(true)
             .into_any_element()
     }
 
-    /// The right side: the route's pane.
-    fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
-        match (&self.route, &self.live) {
-            (Route::Live, Some(live)) => div().flex_1().min_w_0().h_full().child(live.clone()).into_any_element(),
+    /// What went wrong, above every route's pane.
+    fn render_banners(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let t = cx.theme().clone();
+        let banner = |id: &'static str, e: SharedString, dismiss: bool, cx: &mut Context<Self>| {
+            h_flex()
+                .flex_none()
+                .mx_5()
+                .mt_2()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .bg(t.danger.alpha(0.1))
+                .border_1()
+                .border_color(t.danger.alpha(0.3))
+                .text_sm()
+                .child(div().flex_1().child(e))
+                .child(if dismiss {
+                    Button::new(id).ghost().xsmall().icon(IconName::Close).tooltip("Dismiss").on_click(cx.listener(|v, _, _, cx| {
+                        v.error = None;
+                        cx.notify();
+                    }))
+                } else {
+                    Button::new(id).ghost().xsmall().label("Try again").on_click(cx.listener(|v, _, _, cx| v.reload(cx)))
+                })
+        };
+        let mut banners = Vec::new();
+        // Without any folder the folder pane itself says what went wrong.
+        if let Some(e) = self.load_error.clone().filter(|_| self.section().is_some()) {
+            banners.push(banner("retry-load", e, false, cx));
+        }
+        if let Some(e) = self.error.clone() {
+            banners.push(banner("dismiss-error", e, true, cx));
+        }
+        banners
+    }
+
+    /// The right side: any banners above the route's pane.
+    fn render_main(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let pane = match (&self.route, &self.live) {
+            (Route::Live, Some(live)) => live.clone().into_any_element(),
             (Route::Meeting(id), _) => match self.model.sections().iter().flat_map(|s| &s.meetings).find(|m| m.id == *id) {
                 Some(m) => self.render_meeting_page(m, cx),
                 None => self.render_folder(cx),
             },
             _ => self.render_folder(cx),
-        }
+        };
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .children(self.render_banners(cx))
+            .child(div().flex().flex_1().min_h_0().w_full().child(pane))
     }
 
     /// The meeting's page (a placeholder until the meeting page exists): back to its folder,
@@ -809,35 +863,6 @@ impl LibraryView {
                         .dropdown_menu(move |menu, _, _| folder_menu(menu, &this, &fid, &fname)),
                 )
             });
-        let banner = |id: &'static str, e: SharedString, dismiss: bool, cx: &mut Context<Self>| {
-            h_flex()
-                .mx_5()
-                .mb_2()
-                .gap_2()
-                .px_3()
-                .py_1p5()
-                .rounded_md()
-                .bg(t.danger.alpha(0.1))
-                .border_1()
-                .border_color(t.danger.alpha(0.3))
-                .text_sm()
-                .child(div().flex_1().child(e))
-                .child(if dismiss {
-                    Button::new(id).ghost().xsmall().icon(IconName::Close).tooltip("Dismiss").on_click(cx.listener(|v, _, _, cx| {
-                        v.error = None;
-                        cx.notify();
-                    }))
-                } else {
-                    Button::new(id).ghost().xsmall().label("Try again").on_click(cx.listener(|v, _, _, cx| v.reload(cx)))
-                })
-        };
-        let mut banners = Vec::new();
-        if let Some(e) = self.load_error.clone() {
-            banners.push(banner("retry-load", e, false, cx));
-        }
-        if let Some(e) = self.error.clone() {
-            banners.push(banner("dismiss-error", e, true, cx));
-        }
         let body = if section.meetings.is_empty() {
             let copy: SharedString = if self.model.is_empty() { self.empty_copy.clone() } else { "No meetings in this folder.".into() };
             div()
@@ -853,7 +878,7 @@ impl LibraryView {
             let rows: Vec<_> = section.meetings.iter().enumerate().map(|(ix, m)| self.render_meeting(ix, m, cx)).collect();
             div().id("meetings").flex_1().min_h_0().px_2().pb_2().overflow_y_scrollbar().child(v_flex().gap_0p5().children(rows)).into_any_element()
         };
-        v_flex().flex_1().min_w_0().h_full().child(header).children(banners).child(body).into_any_element()
+        v_flex().flex_1().min_w_0().h_full().child(header).child(body).into_any_element()
     }
 }
 
@@ -919,5 +944,32 @@ impl Render for LibraryView {
             .text_color(fg)
             .child(self.render_sidebar(cx))
             .child(self.render_main(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{Context, Empty, IntoElement, Render, TestAppContext, Window};
+
+    use super::install;
+
+    struct Blank;
+
+    impl Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            Empty
+        }
+    }
+
+    /// The action arrives inside the window's own update, where the window cannot be updated.
+    #[gpui_kit::test]
+    fn cmd_w_closes_the_key_window(cx: &mut TestAppContext) {
+        cx.update(install);
+        let window = cx.add_window(|_, _| Blank);
+        window.update(cx, |_, window, _| window.activate_window()).unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.active_window()).is_some());
+        cx.simulate_keystrokes(window.into(), "cmd-w");
+        assert_eq!(cx.update(|cx| cx.windows().len()), 0);
     }
 }
