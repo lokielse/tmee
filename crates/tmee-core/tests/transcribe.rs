@@ -78,3 +78,55 @@ fn all_tracks_failing_is_an_error_and_keeps_old_segments() {
     assert_eq!(segs[0].text, "live");
     assert_eq!(l.meeting(&id).unwrap().language, None);
 }
+
+fn segment(id: &MeetingId, track: TrackKind, start_ms: i64, text: &str) -> Segment {
+    Segment { id: SegmentId::new(), meeting: id.clone(), track, start_ms, end_ms: start_ms + 100, text: text.into(), translation: Some("译".into()) }
+}
+
+fn texts(l: &Library, id: &MeetingId) -> Vec<String> {
+    l.segments(id).unwrap().into_iter().map(|s| s.text).collect()
+}
+
+#[test]
+fn a_failed_track_keeps_its_old_segments() {
+    let (_d, l, id) = setup();
+    let kept = segment(&id, TrackKind::System, 5000, "old system");
+    l.add_segment(&kept).unwrap();
+    l.add_segment(&segment(&id, TrackKind::Mic, 100, "old mic")).unwrap();
+    let stt = FakeStt::new().file_result_for("system.m4a", Err("boom".into())).file_result_for("mic.m4a", Ok(vec![upd("new mic", 0.0, 1.0)]));
+    assert_eq!(transcribe_meeting(&l, &id, &stt, "en-US", None).unwrap(), 1);
+    assert_eq!(texts(&l, &id), ["new mic", "old system"]);
+    assert_eq!(l.segments(&id).unwrap()[1], kept, "translation and id included");
+    let json = std::fs::read_to_string(l.meeting_dir(&id).join("transcript.json")).unwrap();
+    assert!(json.contains("old system") && json.contains("new mic"));
+}
+
+/// Its file is gone, so nothing better can be said about that track.
+#[test]
+fn a_track_without_a_file_keeps_its_old_segments() {
+    let (_d, l, id) = setup();
+    l.add_segment(&segment(&id, TrackKind::System, 0, "old system")).unwrap();
+    std::fs::remove_file(l.meeting_dir(&id).join("system.m4a")).unwrap();
+    let stt = FakeStt::new().file_result(vec![upd("new mic", 0.0, 1.0)]);
+    assert_eq!(transcribe_meeting(&l, &id, &stt, "en-US", None).unwrap(), 1);
+    assert_eq!(texts(&l, &id), ["old system", "new mic"]);
+}
+
+#[test]
+fn a_result_without_text_keeps_the_old_transcript() {
+    let (_d, l, id) = setup();
+    l.add_segment(&segment(&id, TrackKind::System, 0, "old system")).unwrap();
+    l.add_segment(&segment(&id, TrackKind::Mic, 100, "old mic")).unwrap();
+    for stt in [FakeStt::new(), FakeStt::new().file_result(vec![upd(" \n", 0.0, 1.0)]), FakeStt::new().file_result_for("mic.m4a", Err("boom".into()))] {
+        assert_eq!(transcribe_meeting(&l, &id, &stt, "en-US", None).unwrap(), 0);
+        assert_eq!(texts(&l, &id), ["old system", "old mic"]);
+    }
+}
+
+#[test]
+fn text_is_trimmed_and_blank_finals_are_dropped() {
+    let (_d, l, id) = setup();
+    let stt = FakeStt::new().file_result_for("system.m4a", Ok(vec![upd(" Hello. ", 0.0, 1.0), upd("  ", 1.0, 2.0), upd("", 2.0, 3.0)]));
+    assert_eq!(transcribe_meeting(&l, &id, &stt, "en-US", None).unwrap(), 1);
+    assert_eq!(texts(&l, &id), ["Hello."]);
+}

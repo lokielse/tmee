@@ -1,6 +1,7 @@
 //! Live transcript pipeline with scripted fakes and frames published by hand.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
@@ -294,4 +295,113 @@ fn dead_analyzer_fails_only_its_track() {
     assert_eq!(log.iter().filter(|e| matches!(e, LiveEvent::SttFailed { .. })).count(), 1, "{log:?}");
     assert!(matches!(log.last(), Some(LiveEvent::Saved)), "{log:?}");
     assert_eq!(l.segments(&id).unwrap()[0].text, "last words");
+}
+
+/// Translates `works` texts, then the service is gone: each call hangs for a while and fails.
+struct DyingTranslator {
+    works: usize,
+    calls: AtomicUsize,
+}
+
+impl DyingTranslator {
+    const HANG: Duration = Duration::from_millis(200);
+
+    fn after(works: usize) -> Arc<Self> {
+        Arc::new(DyingTranslator { works, calls: AtomicUsize::new(0) })
+    }
+}
+
+impl Translator for DyingTranslator {
+    fn translate(&self, text: &str) -> Result<String, String> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) < self.works {
+            return Ok(format!("[zh] {text}"));
+        }
+        std::thread::sleep(Self::HANG);
+        Err("translation stopped responding".into())
+    }
+    fn is_unavailable(&self) -> bool {
+        self.calls.load(Ordering::SeqCst) > self.works
+    }
+}
+
+/// `n` finals of 0.1 s each.
+fn sentences(n: usize) -> Vec<SttUpdate> {
+    (0..n).map(|i| upd(true, &format!("s{i}"), i as f64 * 0.1, (i + 1) as f64 * 0.1)).collect()
+}
+
+#[test]
+fn an_unavailable_translator_is_called_once_and_does_not_hold_up_finish() {
+    let (_d, l, id) = setup();
+    let bus = FrameBus::new();
+    let stt = Arc::new(FakeStt::new().script(sentences(30)));
+    let tr = DyingTranslator::after(1);
+    let live = start(&l, &bus, MediaClock::new(0), &id, stt, Ok(Some(tr.clone())));
+    let rx = live.events();
+    let mut log = Vec::new();
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Listening));
+    publish(&bus, 0.0, 3.0);
+    let t = Instant::now();
+    let log = finish(live, &rx, log);
+
+    assert!(t.elapsed() < DyingTranslator::HANG * 5, "finish took {:?}", t.elapsed());
+    assert_eq!(tr.calls.load(Ordering::SeqCst), 2, "one that worked, one that found out");
+    assert_eq!(log.iter().filter(|e| matches!(e, LiveEvent::TranslationUnavailable(m) if m.contains("stopped responding"))).count(), 1, "{log:?}");
+    assert!(matches!(log.last(), Some(LiveEvent::Saved)));
+    // Left for the meeting page to fill in.
+    let translated: Vec<_> = l.segments(&id).unwrap().iter().map(|s| s.translation.is_some()).collect();
+    assert_eq!(translated.len(), 30);
+    assert_eq!(translated.iter().filter(|t| **t).count(), 1);
+}
+
+/// Fails once in passing, translates one, then is gone for good.
+struct FlakyThenDead(AtomicUsize);
+
+impl Translator for FlakyThenDead {
+    fn translate(&self, text: &str) -> Result<String, String> {
+        match self.0.fetch_add(1, Ordering::SeqCst) {
+            0 => Err("one bad sentence".into()),
+            1 => Ok(format!("[zh] {text}")),
+            _ => Err("gone".into()),
+        }
+    }
+    fn is_unavailable(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 2
+    }
+}
+
+/// The translation in between clears the first hint, so the end of translation is told again.
+#[test]
+fn losing_the_translator_is_reported_even_after_a_single_failure() {
+    let (_d, l, id) = setup();
+    let bus = FrameBus::new();
+    let tr = Arc::new(FlakyThenDead(AtomicUsize::new(0)));
+    let live = start(&l, &bus, MediaClock::new(0), &id, Arc::new(FakeStt::new().script(sentences(5))), Ok(Some(tr.clone())));
+    let rx = live.events();
+    let mut log = Vec::new();
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Listening));
+    publish(&bus, 0.0, 1.0);
+    let log = finish(live, &rx, log);
+    let told: Vec<_> = log.iter().filter_map(|e| if let LiveEvent::TranslationUnavailable(m) = e { Some(m.as_str()) } else { None }).collect();
+    assert_eq!(told, ["one bad sentence", "gone"]);
+    assert_eq!(tr.0.load(Ordering::SeqCst), 3, "no retry at finish either");
+}
+
+#[test]
+fn translate_missing_stops_at_an_unavailable_translator() {
+    let (_d, l, id) = setup();
+    for i in 0..5 {
+        let s = Segment {
+            id: SegmentId::new(),
+            meeting: id.clone(),
+            track: TrackKind::Mic,
+            start_ms: i * 1000,
+            end_ms: i * 1000 + 500,
+            text: format!("s{i}"),
+            translation: None,
+        };
+        l.add_segment(&s).unwrap();
+    }
+    let tr = DyingTranslator::after(1);
+    assert_eq!(translate_missing(&l, &id, &*tr).unwrap(), 1);
+    assert_eq!(tr.calls.load(Ordering::SeqCst), 2);
 }

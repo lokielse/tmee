@@ -8,6 +8,7 @@ use common::{CopyEncoder, FailEncoder, ShortEncoder};
 use tmee_capture::caf::{CafWriter, read_caf, read_caf_info};
 use tmee_capture::writer::TrackWriter;
 use tmee_core::finalize::{Encoder, Finalizer, recover_interrupted, scan_interrupted};
+use tmee_model::live::{Segment, SegmentId};
 use tmee_model::{AudioFrame, AudioPreset, MeetingId, MeetingStatus, TrackKind, VideoTargetKind};
 use tmee_store::{Library, NewMeeting, TrackRecord};
 
@@ -342,4 +343,32 @@ fn finalizing_meeting_is_finished_to_ready_not_recovered() {
     assert_eq!((m.status, m.duration_ms), (MeetingStatus::Ready, Some(1_000)));
     assert_eq!(file_of(&l, &id, TrackKind::Mic), "mic.m4a");
     assert_eq!(file_of(&l, &id, TrackKind::System), "system.m4a");
+}
+
+#[test]
+fn recovery_writes_the_transcript_of_a_crashed_meeting() {
+    let (_d, l) = lib();
+    let (crashed, quiet, broken) = (meeting(&l, None), meeting(&l, None), meeting(&l, None));
+    for id in [&crashed, &broken] {
+        l.add_segment(&Segment {
+            id: SegmentId::new(),
+            meeting: id.clone(),
+            track: TrackKind::Mic,
+            start_ms: 0,
+            end_ms: 500,
+            text: "last words".into(),
+            translation: None,
+        })
+        .unwrap();
+    }
+    // Writing fails: a directory is in the way. The meeting is recovered all the same.
+    std::fs::create_dir(l.meeting_dir(&broken).join("transcript.json")).unwrap();
+    std::fs::write(l.meeting_dir(&broken).join("transcript.json/x"), b"").unwrap();
+
+    let r = scan_interrupted(&l, &Finalizer::new(l.clone(), Arc::new(CopyEncoder))).unwrap();
+    assert_eq!(r.recovered.len(), 3);
+    let json = std::fs::read_to_string(l.meeting_dir(&crashed).join("transcript.json")).unwrap();
+    assert!(json.contains("last words"));
+    assert!(!l.meeting_dir(&quiet).join("transcript.json").exists(), "nothing was heard");
+    assert_eq!(l.meeting(&broken).unwrap().status, MeetingStatus::Recovered);
 }

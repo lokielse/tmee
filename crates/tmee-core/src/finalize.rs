@@ -20,7 +20,8 @@
 //!   real offset); a `screen.mp4` is registered if playable and not registered yet, otherwise the
 //!   meeting is marked as having no video (the file is kept: recovery never deletes user data). The
 //!   duration is the one measured at stop, else the longest audio track (CAF header + file size).
-//!   The meeting is finished; one that was `Recording` is marked `Recovered`, one that was
+//!   Its live transcript, if any, is written to `transcript.json` (a failure is only logged). The
+//!   meeting is finished; one that was `Recording` is marked `Recovered`, one that was
 //!   `Finalizing` keeps that status.
 //! - Phase 2 (`Recovery::finish`, may run while recording): the meetings found in phase 1, and only
 //!   those, are encoded like above. A `Recovered` one keeps its status; a `Finalizing` one is
@@ -313,6 +314,11 @@ fn recover_one(lib: &Library, f: &Finalizer, m: &tmee_store::Meeting) -> Result<
     lib.finish_meeting(&m.id, ended_at, duration_ms)?;
     if m.status == MeetingStatus::Recording {
         lib.set_status(&m.id, MeetingStatus::Recovered)?;
+    }
+    // The pipeline writes the file when it finishes, which it never did.
+    let written = lib.segments(&m.id).and_then(|s| if s.is_empty() { Ok(()) } else { lib.write_transcript_json(&m.id) });
+    if let Err(e) = written {
+        eprintln!("tmee: recovered meeting {}: cannot write transcript.json: {e}", m.id);
     }
     Ok(())
 }

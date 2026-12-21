@@ -44,7 +44,8 @@ pub enum LiveEvent {
     Translated { id: SegmentId, text: String },
     /// `None`: preparing failed, so no track is transcribed.
     SttFailed { track: Option<TrackKind>, reason: String },
-    /// Translation cannot be used; sent at most once per pipeline.
+    /// Translation has a problem. Sent for the first text that failed, and once more when the
+    /// translator is gone for good (nothing is translated after that).
     TranslationUnavailable(String),
     /// Sent by `finish`, always last.
     Saved,
@@ -355,19 +356,8 @@ impl TrackWorker {
             self.shared.emit(LiveEvent::Partial { track: self.track, text: u.text, start_ms });
             return;
         }
-        let text = u.text.trim();
-        if text.is_empty() {
-            return;
-        }
-        let seg = Segment {
-            id: SegmentId::new(),
-            meeting: self.shared.meeting.clone(),
-            track: self.track,
-            start_ms,
-            end_ms: timeline.media_ms(u.end_s).max(start_ms),
-            text: text.to_string(),
-            translation: None,
-        };
+        let end_ms = timeline.media_ms(u.end_s);
+        let Some(seg) = final_segment(&self.shared.meeting, self.track, &u.text, start_ms, end_ms) else { return };
         if let Err(e) = self.shared.lib.add_segment(&seg) {
             eprintln!("tmee: live transcript {}: cannot store segment: {e}", self.shared.meeting);
         }
@@ -380,17 +370,43 @@ impl TrackWorker {
     }
 }
 
-/// FIFO translation worker. Runs until `Job::Finish` (or until every sender is gone).
+/// The stored form of a final result: its text trimmed; `None` when there is none.
+pub(crate) fn final_segment(meeting: &MeetingId, track: TrackKind, text: &str, start_ms: i64, end_ms: i64) -> Option<Segment> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| Segment {
+        id: SegmentId::new(),
+        meeting: meeting.clone(),
+        track,
+        start_ms,
+        end_ms: end_ms.max(start_ms),
+        text: text.to_owned(),
+        translation: None,
+    })
+}
+
+/// FIFO translation worker. Runs until `Job::Finish` (or until every sender is gone), then retries
+/// what failed once. Ends at once when the translator is unavailable for good: later jobs go
+/// nowhere, and their segments stay untranslated in the store (the meeting page fills them in).
 fn run_translator(jobs: Receiver<Job>, t: &dyn Translator, shared: &Shared) {
+    let gone = |reason: String| {
+        eprintln!("tmee: live transcript {}: translation is unavailable, the remaining sentences stay untranslated: {reason}", shared.meeting);
+        shared.emit(LiveEvent::TranslationUnavailable(reason));
+    };
     let mut failed = Vec::new();
     while let Ok(Job::Translate(id, text)) = jobs.recv() {
         if let Err(reason) = translate_one(t, shared, &id, &text) {
+            if t.is_unavailable() {
+                return gone(reason);
+            }
             shared.translation_unavailable(reason);
             failed.push((id, text));
         }
     }
     for (id, text) in failed {
         if let Err(reason) = translate_one(t, shared, &id, &text) {
+            if t.is_unavailable() {
+                return gone(reason);
+            }
             eprintln!("tmee: live transcript {}: translation failed again: {reason}", shared.meeting);
         }
     }
@@ -407,7 +423,7 @@ fn translate_one(t: &dyn Translator, shared: &Shared, id: &SegmentId, text: &str
 }
 
 /// Translates the meeting's segments that have no translation yet; returns how many were filled.
-/// Blocking. Segments whose translation fails stay untranslated.
+/// Blocking. Segments whose translation fails stay untranslated; an unavailable translator ends it.
 pub fn translate_missing(lib: &Library, id: &MeetingId, t: &dyn Translator) -> Result<usize, tmee_store::Error> {
     let mut filled = 0;
     let mut failures = 0;
@@ -422,6 +438,9 @@ pub fn translate_missing(lib: &Library, id: &MeetingId, t: &dyn Translator) -> R
                     eprintln!("tmee: meeting {id}: translation failed: {e}");
                 }
                 failures += 1;
+                if t.is_unavailable() {
+                    break;
+                }
             }
         }
     }

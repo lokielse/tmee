@@ -48,6 +48,12 @@ pub trait SttStream: Send {
 
 pub trait Translator: Send + Sync {
     fn translate(&self, text: &str) -> Result<String, String>;
+
+    /// After a failed `translate`: `true` when every later call will fail too (the translator could
+    /// not be created, or its service hung), `false` when only that text failed.
+    fn is_unavailable(&self) -> bool {
+        false
+    }
 }
 
 /// Live speaker label (spec §5.2).
