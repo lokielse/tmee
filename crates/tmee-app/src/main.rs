@@ -308,8 +308,11 @@ mod app {
                 self.handle(if idle { MenuAction::Start } else { MenuAction::Stop }, cx);
             }
 
-            for ev in self.state.update(cx, |s, _| s.poll()) {
-                if matches!(ev, AppEvent::Finalized { .. } | AppEvent::AutoStopped(_)) {
+            let events = self.state.update(cx, |s, _| s.poll());
+            // Before the reloads, which must know what is still being written.
+            self.sync_finishing(cx);
+            for ev in events {
+                if matches!(ev, AppEvent::Finalized { .. } | AppEvent::AutoStopped(_) | AppEvent::TranscriptSaved(_)) {
                     library_window::reload(cx);
                 }
                 show_event(&ev);
@@ -440,8 +443,14 @@ mod app {
 
         fn stop(&mut self, cx: &mut App) -> tmee_app::app_state::Result<()> {
             let r = self.state.update(cx, |s, _| s.stop()).map(|_| ());
+            self.sync_finishing(cx);
             library_window::reload(cx);
             r
+        }
+
+        fn sync_finishing(&self, cx: &mut App) {
+            let finishing = self.state.read(cx).finishing_meetings();
+            library_window::set_finishing(finishing, cx);
         }
 
         /// Refreshes device and capture-target lists on a background thread (listing windows

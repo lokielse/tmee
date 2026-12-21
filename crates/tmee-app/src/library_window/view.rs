@@ -25,7 +25,8 @@ use tmee_capture::macos::notify::notify;
 use tmee_store::Library;
 
 use super::live_view::{LiveHandle, LiveView, status_glyph, status_text};
-use super::meeting_view::{Back, MeetingView, OpenPlayer, Services, open_player};
+use super::meeting_jobs::{self, Services};
+use super::meeting_view::{Back, MeetingView, OpenPlayer, open_player};
 use super::{FolderSection, LibraryModel, MeetingRow, Route, route_for_row};
 use crate::app_state::RecorderStatus;
 
@@ -239,6 +240,13 @@ pub fn captions_changed(cx: &mut App) {
 /// whenever the settings change; until then a page cannot transcribe.
 pub fn set_services(services: Services, cx: &mut App) {
     cx.set_global(services);
+}
+
+/// The stopped meetings still being encoded or whose live transcript is still being written
+/// (`AppState::finishing_meetings`). Their pages neither transcribe nor translate, and reload when
+/// this changes. Cheap to call on every tick; call it before `reload` after a stop.
+pub fn set_finishing(meetings: Vec<MeetingId>, cx: &mut App) {
+    meeting_jobs::set_finishing(meetings, cx);
 }
 
 /// Follows the system light/dark appearance and accent color.

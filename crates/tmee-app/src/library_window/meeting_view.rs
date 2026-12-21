@@ -4,11 +4,9 @@
 //! reload finds other track files (the .caf → .m4a swap). It belongs to the page: leaving the page
 //! or closing the window drops it, and a player that opens too late is dropped with its task.
 //!
-//! Transcribing and translating (`Jobs`) belong to the app instead: they go on when the page is
-//! left, at most one job runs per meeting, and every open page reloads when a job changes.
+//! Transcribing and translating belong to the app instead (`meeting_jobs`).
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,16 +22,16 @@ use gpui_kit::*;
 use objc2::AnyThread as _;
 use objc2_foundation::{NSLocale, NSString};
 use tmee_capture::macos::player::Player;
-use tmee_core::live::translate_missing;
-use tmee_core::transcribe::transcribe_meeting;
 use tmee_model::{AudioPreset, MeetingId, MeetingStatus, TrackKind};
 use tmee_store::{Library, Meeting};
 
 use super::live_view::{LiveView, line_row};
+use super::meeting_jobs::{
+    Finishing, Jobs, Note, Services, Work, clear_note, is_finishing, note, running, start_transcription, start_translation, wants_translation,
+};
 use super::transcript_list::ListSync;
 use super::{duration_label, started_at_label};
-use crate::app_state::{LiveFactory, format_elapsed, translation_target};
-use crate::settings::Settings;
+use crate::app_state::format_elapsed;
 use crate::transcript::TranscriptModel;
 
 const POLL: Duration = Duration::from_millis(100);
@@ -70,175 +68,6 @@ fn language_name(id: &str) -> String {
     }
     let english = NSLocale::initWithLocaleIdentifier(NSLocale::alloc(), &NSString::from_str("en"));
     english.localizedStringForLocaleIdentifier(&NSString::from_str(&short)).to_string()
-}
-
-/// What transcribing and translating need. `library_window::set_services` replaces it; it is read
-/// each time a job starts.
-#[derive(Clone)]
-pub struct Services {
-    pub live: Arc<dyn LiveFactory>,
-    /// The current settings: meeting language, user language, translation on or off.
-    pub settings: Settings,
-}
-
-impl Global for Services {}
-
-/// The language to transcribe the meeting in (its own, else the current setting) and the one to
-/// translate it to: its own target, so one transcript never mixes two, else the current one.
-/// `None`: translation is off or not needed.
-fn languages(m: &Meeting, s: &Services) -> (String, Option<String>) {
-    let from = m.language.clone().unwrap_or_else(|| s.settings.meeting_language.clone());
-    let to = translation_target(&s.settings, m.translate_to.as_deref(), &*s.live, &from);
-    (from, to)
-}
-
-// ---- background jobs ----
-
-/// What a running job is doing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Work {
-    /// Installing the speech model if it is missing.
-    Preparing,
-    Transcribing,
-    Translating,
-}
-
-/// What the last job left to tell the user.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Note {
-    text: String,
-    /// System Settings can fix it (a translation language to download).
-    settings: bool,
-}
-
-impl Note {
-    fn new(text: impl Into<String>) -> Note {
-        Note { text: text.into(), settings: false }
-    }
-}
-
-enum Job {
-    Running(Work),
-    Done(Note),
-}
-
-/// The jobs running for meetings, and the notes of finished ones.
-#[derive(Default)]
-struct Jobs(HashMap<MeetingId, Job>);
-
-impl Global for Jobs {}
-
-fn running(id: &MeetingId, cx: &App) -> Option<Work> {
-    match cx.try_global::<Jobs>()?.0.get(id)? {
-        Job::Running(w) => Some(*w),
-        Job::Done(_) => None,
-    }
-}
-
-fn note(id: &MeetingId, cx: &App) -> Option<Note> {
-    match cx.try_global::<Jobs>()?.0.get(id)? {
-        Job::Running(_) => None,
-        Job::Done(n) => Some(n.clone()),
-    }
-}
-
-fn set_working(id: &MeetingId, work: Work, cx: &mut App) {
-    cx.default_global::<Jobs>().0.insert(id.clone(), Job::Running(work));
-}
-
-fn finish_job(id: &MeetingId, note: Option<Note>, cx: &mut App) {
-    let jobs = &mut cx.default_global::<Jobs>().0;
-    match note {
-        Some(n) => jobs.insert(id.clone(), Job::Done(n)),
-        None => jobs.remove(id),
-    };
-}
-
-/// Transcribes a saved meeting in the background, then translates it if wanted. Does nothing while
-/// another job runs for this meeting.
-fn start_transcription(lib: &Library, id: &MeetingId, cx: &mut App) {
-    if running(id, cx).is_some() {
-        return;
-    }
-    let Some(services) = cx.try_global::<Services>().cloned() else { return };
-    let meeting = match lib.meeting(id) {
-        Ok(m) => m,
-        Err(e) => return finish_job(id, Some(Note::new(format!("Couldn't transcribe this recording: {e}"))), cx),
-    };
-    let (locale, to) = languages(&meeting, &services);
-    let stt = services.live.stt();
-    set_working(id, Work::Preparing, cx);
-    let (lib, id) = (lib.clone(), id.clone());
-    cx.spawn(async move |cx| {
-        let prepare = cx.background_spawn({
-            let (lib, id, stt, locale) = (lib.clone(), id.clone(), stt.clone(), locale.clone());
-            async move {
-                if meeting.language.is_none() {
-                    // `transcribe_meeting` keeps the target language it finds.
-                    lib.set_meeting_languages(&id, &locale, to.as_deref()).map_err(|e| e.to_string())?;
-                }
-                stt.prepare(&locale, &mut |_| {})
-            }
-        });
-        let mut result = prepare.await.map(|()| 0);
-        if result.is_ok() {
-            cx.update(|cx| set_working(&id, Work::Transcribing, cx));
-            // Translated by the next job, so the transcript shows as soon as it exists.
-            let transcribe = cx.background_spawn({
-                let (lib, id) = (lib.clone(), id.clone());
-                async move { transcribe_meeting(&lib, &id, &*stt, &locale, None) }
-            });
-            result = transcribe.await;
-        }
-        cx.update(|cx| {
-            let note = match result {
-                Ok(0) => Some("No speech was found in this recording.".to_owned()),
-                Ok(_) => None,
-                Err(e) => Some(format!("Couldn't transcribe this recording: {e}")),
-            };
-            let transcribed = note.is_none();
-            finish_job(&id, note.map(Note::new), cx);
-            if transcribed {
-                start_translation(&lib, &id, cx);
-            }
-        });
-    })
-    .detach();
-}
-
-/// Translates the meeting's untranslated lines in the background when translation is on and
-/// needed. Does nothing while another job runs for this meeting.
-fn start_translation(lib: &Library, id: &MeetingId, cx: &mut App) {
-    if running(id, cx).is_some() {
-        return;
-    }
-    let Some(services) = cx.try_global::<Services>().cloned() else { return };
-    let Ok(meeting) = lib.meeting(id) else { return };
-    let (from, Some(to)) = languages(&meeting, &services) else { return };
-    set_working(id, Work::Translating, cx);
-    let (lib, id) = (lib.clone(), id.clone());
-    cx.spawn(async move |cx| {
-        let translate = cx.background_spawn({
-            let id = id.clone();
-            async move { translate(&lib, &meeting, &id, &*services.live, &from, &to) }
-        });
-        let result = translate.await;
-        cx.update(|cx| finish_job(&id, result.err(), cx));
-    })
-    .detach();
-}
-
-/// Blocking, and the Translation framework hangs on the main thread.
-fn translate(lib: &Library, m: &Meeting, id: &MeetingId, live: &dyn LiveFactory, from: &str, to: &str) -> Result<(), Note> {
-    let failed = |e: tmee_store::Error| Note::new(format!("Couldn't translate this transcript: {e}"));
-    let translator = live.translator(from, to).map_err(|text| Note { text, settings: true })?;
-    if m.translate_to.as_deref() != Some(to) {
-        lib.set_meeting_languages(id, from, Some(to)).map_err(failed)?;
-    }
-    if translate_missing(lib, id, &*translator).map_err(failed)? == 0 {
-        return Err(Note::new("Couldn't translate this transcript."));
-    }
-    lib.write_transcript_json(id).map_err(failed)
 }
 
 // ---- playback ----
@@ -337,7 +166,8 @@ pub(super) struct MeetingView {
     left: bool,
     /// Missing translations were asked for since the page opened.
     translated: bool,
-    _jobs: Subscription,
+    /// Jobs, finishing meetings and settings.
+    _globals: [Subscription; 3],
 }
 
 impl EventEmitter<Back> for MeetingView {}
@@ -377,7 +207,11 @@ impl MeetingView {
             current: None,
             left: false,
             translated: false,
-            _jobs: cx.observe_global::<Jobs>(|v, cx| v.reload(v.folder.clone(), cx)),
+            _globals: [
+                cx.observe_global::<Jobs>(|v, cx| v.reload(v.folder.clone(), cx)),
+                cx.observe_global::<Finishing>(|v, cx| v.reload(v.folder.clone(), cx)),
+                cx.observe_global::<Services>(|v, cx| v.reload(v.folder.clone(), cx)),
+            ],
         };
         v.reload(folder, cx);
         v
@@ -388,8 +222,13 @@ impl MeetingView {
     }
 
     /// Still recording or being encoded: its files are about to change.
-    fn busy(&self) -> bool {
+    fn encoding(&self) -> bool {
         self.meeting.as_ref().is_some_and(|m| matches!(m.status, MeetingStatus::Recording | MeetingStatus::Finalizing))
+    }
+
+    /// Still being saved: encoding, or the live transcript is still being written.
+    fn busy(&self, cx: &App) -> bool {
+        self.encoding() || is_finishing(&self.id, cx)
     }
 
     /// Reads the meeting again, keeping the scroll position and playback.
@@ -417,7 +256,7 @@ impl MeetingView {
         let dir = self.lib.meeting_dir(&self.id);
         let audio = tracks.iter().filter(|t| matches!(t.kind, TrackKind::System | TrackKind::Mic));
         let tracks: Vec<_> = audio.map(|t| (dir.join(&t.file_name), t.start_offset_ms)).collect();
-        if self.busy() {
+        if self.encoding() {
             self.close_player();
         } else if matches!(self.player, PlayerState::Waiting) || tracks != self.tracks {
             self.open_player(tracks, cx);
@@ -440,9 +279,17 @@ impl MeetingView {
         self.current = self.model.line_at(self.position_ms);
     }
 
-    /// Fills in missing translations, once per visit.
+    /// Fills in missing translations, once per visit; drops the last job's note when none are
+    /// wanted or missing (any more).
     fn translate_once(&mut self, cx: &mut Context<Self>) {
-        if self.translated || self.busy() || self.meeting.is_none() || self.model.lines().iter().all(|l| l.translation.is_some()) {
+        let Some(meeting) = &self.meeting else { return };
+        if self.model.lines().is_empty() || self.busy(cx) {
+            return;
+        }
+        if self.model.lines().iter().all(|l| l.translation.is_some()) || !wants_translation(meeting, cx) {
+            return clear_note(&self.id, cx);
+        }
+        if self.translated {
             return;
         }
         start_translation(&self.lib, &self.id, cx);
@@ -450,7 +297,7 @@ impl MeetingView {
     }
 
     fn transcribe(&mut self, cx: &mut Context<Self>) {
-        if !self.busy() {
+        if !self.busy(cx) {
             start_transcription(&self.lib, &self.id, cx);
         }
     }
@@ -478,6 +325,7 @@ impl MeetingView {
         self.close_player();
         self.player = PlayerState::Opening;
         self.tracks = tracks.clone();
+        cx.notify();
         let open = self.open.clone();
         self.opening = Some(cx.spawn(async move |this, cx| {
             let opened = cx.background_spawn(async move { open(&tracks) }).await;
@@ -648,6 +496,7 @@ impl MeetingView {
                     .xsmall()
                     .icon(IconName::ChevronLeft)
                     .label(self.folder.clone())
+                    .text_color(t.primary)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(Back))),
             )
             .child(div().mt_1().w_full().truncate().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(title))
@@ -670,7 +519,7 @@ impl MeetingView {
             return body.children(self.error.clone());
         }
         let body = body.children(self.error.clone());
-        if self.busy() {
+        if self.busy(cx) {
             return body.child("Still being saved…");
         }
         match running(&self.id, cx) {
@@ -720,7 +569,15 @@ impl MeetingView {
         let ready = match &self.player {
             PlayerState::Failed(e) => {
                 let text = format!("Can't play this recording: {e}");
-                return bar.child(div().flex_1().min_w_0().truncate().text_xs().text_color(t.muted_foreground).child(text));
+                return bar.child(div().flex_1().min_w_0().truncate().text_xs().text_color(t.muted_foreground).child(text)).child(
+                    div().flex_none().debug_selector(|| "retry-player".into()).child(
+                        Button::new("retry-player")
+                            .outline()
+                            .xsmall()
+                            .label("Try again")
+                            .on_click(cx.listener(|v, _, _, cx| v.open_player(v.tracks.clone(), cx))),
+                    ),
+                );
             }
             PlayerState::Ready(_) => true,
             PlayerState::Waiting | PlayerState::Opening => false,
@@ -817,7 +674,8 @@ pub(super) mod test_support {
     use tmee_model::{AudioPreset, MeetingId, MeetingStatus, TrackKind};
     use tmee_store::{Library, NewMeeting, TrackRecord};
 
-    use super::{OpenPlayer, Playback, Services};
+    use super::super::meeting_jobs::Services;
+    use super::{OpenPlayer, Playback};
     use crate::app_state::LiveFactory;
     use crate::settings::Settings;
 
@@ -829,6 +687,7 @@ pub(super) mod test_support {
         pub playing: AtomicUsize,
         pub position: AtomicI64,
         pub fail: Mutex<Option<String>>,
+        pub rates: Mutex<Vec<f32>>,
     }
 
     pub const DURATION_MS: i64 = 100_000;
@@ -885,7 +744,9 @@ pub(super) mod test_support {
         fn is_playing(&self) -> bool {
             self.0.is_playing()
         }
-        fn set_rate(&self, _: f32) {}
+        fn set_rate(&self, rate: f32) {
+            self.0.rates.lock().unwrap().push(rate);
+        }
     }
 
     impl Drop for FakePlayer {
@@ -902,6 +763,10 @@ pub(super) mod test_support {
         pub silent: bool,
         pub no_model: bool,
         pub no_translation: bool,
+        /// Translators can be made, but every translation fails.
+        pub broken_translator: bool,
+        /// Runs when a translator is made.
+        pub on_translator: Option<Box<dyn Fn() + Send + Sync>>,
         pub translators: AtomicUsize,
     }
 
@@ -934,7 +799,13 @@ pub(super) mod test_support {
         }
         fn translator(&self, _: &str, _: &str) -> Result<Arc<dyn Translator>, String> {
             self.translators.fetch_add(1, Ordering::SeqCst);
-            if self.no_translation { Err("Download Chinese".into()) } else { Ok(Arc::new(FakeTranslator::new())) }
+            if let Some(f) = &self.on_translator {
+                f();
+            }
+            if self.no_translation {
+                return Err("Download Chinese".into());
+            }
+            Ok(Arc::new(if self.broken_translator { FakeTranslator::failing() } else { FakeTranslator::new() }))
         }
         fn preferred_language(&self) -> String {
             "zh-Hans".into()
@@ -994,7 +865,8 @@ mod tests {
     use tmee_store::{Library, Meeting};
 
     use super::test_support::*;
-    use super::{MeetingView, Note, PlayerState, Services, Work, language_name, languages, meta_line, note, running, skip, started_at_label};
+    use super::super::meeting_jobs::{Note, Services, Work, languages, note, running, set_finishing};
+    use super::{MeetingView, PlayerState, language_name, meta_line, skip, started_at_label};
 
     fn a_meeting(language: Option<&str>, translate_to: Option<&str>) -> Meeting {
         Meeting {
@@ -1170,6 +1042,132 @@ mod tests {
         assert_eq!(cx.update(|_, cx| note(&id, cx)), None);
     }
 
+    /// The second line lost its translation.
+    fn untranslate(lib: &Library, id: &MeetingId) {
+        let mut segs = lib.segments(id).unwrap();
+        segs[1].translation = None;
+        lib.replace_segments(id, &segs).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn nothing_is_transcribed_while_the_live_transcript_finishes(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        let engines = Arc::new(Engines::default());
+        cx.update(|cx| {
+            cx.set_global(services(&engines));
+            set_finishing(vec![id.clone()], cx);
+        });
+        let players = Arc::<Players>::default();
+        let (view, cx) = page(cx, &lib, &id, &players);
+        view.update(cx, |v, cx| {
+            assert!(v.busy(cx));
+            v.transcribe(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(engines.files.load(Ordering::SeqCst), 0);
+        // The files are final already.
+        assert_eq!(players.opened(), 1);
+
+        cx.update(|_, cx| set_finishing(Vec::new(), cx));
+        view.update(cx, |v, cx| {
+            assert!(!v.busy(cx));
+            v.transcribe(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(texts(&view, cx).len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn missing_translations_wait_for_the_live_transcript(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        add_lines(&lib, &id, 2);
+        untranslate(&lib, &id);
+        let engines = Arc::new(Engines::default());
+        cx.update(|cx| {
+            cx.set_global(services(&engines));
+            set_finishing(vec![id.clone()], cx);
+        });
+        let (view, cx) = page(cx, &lib, &id, &Arc::default());
+        assert_eq!(texts(&view, cx).len(), 2, "existing lines show");
+        assert_eq!(engines.translators.load(Ordering::SeqCst), 0);
+        // Finished with a gap left: now the page fills it, without another reload.
+        cx.update(|_, cx| set_finishing(Vec::new(), cx));
+        cx.run_until_parked();
+        assert_eq!(texts(&view, cx)[1].1.as_deref(), Some("[zh] line 1"));
+    }
+
+    #[gpui_kit::test]
+    fn nothing_filled_is_a_failure_only_if_lines_are_still_untranslated(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let (id, other) = (meeting(&lib, MeetingStatus::Ready), meeting(&lib, MeetingStatus::Ready));
+        for m in [&id, &other] {
+            add_lines(&lib, m, 2);
+            untranslate(&lib, m);
+        }
+        // Someone else fills the gap first.
+        let (l, i) = (lib.clone(), id.clone());
+        let fill = move || l.set_translation(&l.segments(&i).unwrap()[1].id, "行").unwrap();
+        cx.update(|cx| cx.set_global(services(&Arc::new(Engines { on_translator: Some(Box::new(fill)), ..Default::default() }))));
+        let (view, cx) = page(cx, &lib, &id, &Arc::default());
+        assert_eq!(texts(&view, cx)[1].1.as_deref(), Some("行"));
+        assert_eq!(cx.update(|_, cx| note(&id, cx)), None);
+
+        cx.update(|_, cx| cx.set_global(services(&Arc::new(Engines { broken_translator: true, ..Default::default() }))));
+        let (_view, cx) = page(cx, &lib, &other, &Arc::default());
+        assert_eq!(cx.update(|_, cx| note(&other, cx)).map(|n| n.text), Some("Couldn't translate this transcript.".to_owned()));
+    }
+
+    #[gpui_kit::test]
+    fn a_stale_translation_note_goes_away(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let (filled, off) = (meeting(&lib, MeetingStatus::Ready), meeting(&lib, MeetingStatus::Ready));
+        let engines = Arc::new(Engines { no_translation: true, ..Default::default() });
+        for id in [&filled, &off] {
+            add_lines(&lib, id, 2);
+            untranslate(&lib, id);
+            cx.update(|cx| cx.set_global(services(&engines)));
+            let (view, cx) = page(cx, &lib, id, &Arc::default());
+            assert!(cx.update(|_, cx| note(id, cx)).is_some());
+            if *id == filled {
+                lib.set_translation(&lib.segments(id).unwrap()[1].id, "行").unwrap();
+                reload(&view, cx);
+            } else {
+                let mut s = services(&engines);
+                s.settings.translation_enabled = false;
+                cx.update(|_, cx| cx.set_global(s));
+                cx.run_until_parked();
+            }
+            assert_eq!(cx.update(|_, cx| note(id, cx)), None);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_missing_model_does_not_fix_the_language(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        cx.update(|cx| cx.set_global(services(&Arc::new(Engines { no_model: true, ..Default::default() }))));
+        let (view, cx) = page(cx, &lib, &id, &Arc::default());
+        view.update(cx, |v, cx| v.transcribe(cx));
+        cx.run_until_parked();
+        assert_eq!(lib.meeting(&id).unwrap().language, None);
+    }
+
+    #[gpui_kit::test]
+    fn the_chosen_rate_survives_a_reopen(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        let players = Arc::<Players>::default();
+        let (view, cx) = page(cx, &lib, &id, &players);
+        view.update(cx, |v, cx| v.set_rate(1.5, cx));
+        assert_eq!(*players.rates.lock().unwrap(), [1.0, 1.5]);
+        lib.update_track_file(&id, TrackKind::System, "system.m4a").unwrap();
+        reload(&view, cx);
+        assert_eq!(players.opened(), 2);
+        assert_eq!(*players.rates.lock().unwrap(), [1.0, 1.5, 1.5]);
+    }
+
     #[gpui_kit::test]
     fn a_meeting_being_saved_opens_its_player_once_ready(cx: &mut TestAppContext) {
         let (_d, lib) = library();
@@ -1238,6 +1236,12 @@ mod tests {
         view.read_with(cx, |v, _| assert!(matches!(&v.player, PlayerState::Failed(e) if e == "bad file")));
         reload(&view, cx);
         assert_eq!(players.opened(), 1);
+
+        *players.fail.lock().unwrap() = None;
+        let retry = cx.debug_bounds("retry-player").expect("drawn");
+        cx.simulate_click(retry.center(), Default::default());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(matches!(v.player, PlayerState::Ready(_))));
     }
 
     #[gpui_kit::test]

@@ -426,6 +426,12 @@ impl AppState {
         !self.finishing.is_empty()
     }
 
+    /// The stopped meetings whose `Finalized` or `TranscriptSaved` has not been seen yet: their
+    /// files or segments may still change.
+    pub fn finishing_meetings(&self) -> Vec<MeetingId> {
+        self.finishing.iter().map(|f| f.meeting.clone()).collect()
+    }
+
     /// Drains session and live transcript events. Call it regularly (the UI does a few times per
     /// second).
     pub fn poll(&mut self) -> Vec<AppEvent> {

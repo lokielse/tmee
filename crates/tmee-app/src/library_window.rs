@@ -149,12 +149,14 @@ pub fn started_at_label_at_offset(unix_ms: i64, utc_offset_secs: i64) -> String 
 #[cfg(target_os = "macos")]
 mod live_view;
 #[cfg(target_os = "macos")]
+mod meeting_jobs;
+#[cfg(target_os = "macos")]
 mod meeting_view;
 #[cfg(target_os = "macos")]
 mod view;
 #[cfg(target_os = "macos")]
 pub use live_view::LiveHandle;
 #[cfg(target_os = "macos")]
-pub use meeting_view::Services;
+pub use meeting_jobs::Services;
 #[cfg(target_os = "macos")]
-pub use view::{CloseWindow, captions_changed, install, open, open_route, reload, set_live, set_recorder_status, set_services, sync_theme};
+pub use view::{CloseWindow, captions_changed, install, open, open_route, reload, set_finishing, set_live, set_recorder_status, set_services, sync_theme};

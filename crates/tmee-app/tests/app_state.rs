@@ -556,7 +556,9 @@ fn finishing_waits_for_transcript() {
     let mut app = app(&e);
     app.start_recording().unwrap();
     poll_until(&mut app, |evs| live_events(evs).contains(&&LiveEvent::Listening));
+    assert!(app.finishing_meetings().is_empty());
     let id = app.stop().unwrap();
+    assert_eq!(app.finishing_meetings(), std::slice::from_ref(&id));
 
     let mut finalized = false;
     let mut saved = false;
@@ -575,10 +577,12 @@ fn finishing_waits_for_transcript() {
             break;
         }
         assert!(app.is_finishing(), "finishing until the transcript is saved (finalized: {finalized})");
+        assert_eq!(app.finishing_meetings(), std::slice::from_ref(&id));
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(finalized && saved);
     assert!(!app.is_finishing());
+    assert!(app.finishing_meetings().is_empty());
 }
 
 #[test]
