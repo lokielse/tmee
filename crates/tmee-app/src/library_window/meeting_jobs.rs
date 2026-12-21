@@ -13,6 +13,7 @@ use tmee_model::MeetingId;
 use tmee_store::{Library, Meeting};
 
 use crate::app_state::{LiveFactory, translation_target};
+use crate::ai::Ai;
 use crate::settings::Settings;
 
 /// What transcribing and translating need. `library_window::set_services` replaces it; it is read
@@ -20,8 +21,10 @@ use crate::settings::Settings;
 #[derive(Clone)]
 pub struct Services {
     pub live: Arc<dyn LiveFactory>,
-    /// The current settings: meeting language, user language, translation on or off.
+    /// The current settings: meeting language, user language, translation on or off, AI provider.
     pub settings: Settings,
+    /// What summaries are written with.
+    pub ai: Ai,
 }
 
 impl Global for Services {}

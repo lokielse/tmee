@@ -27,6 +27,7 @@ use tmee_store::Library;
 use super::live_view::{LiveHandle, LiveView, status_glyph, status_text};
 use super::meeting_jobs::{self, Services};
 use super::meeting_view::{Back, MeetingView, OpenPlayer, open_player};
+use super::summary_jobs;
 use super::{FolderSection, LibraryModel, MeetingRow, Route, route_for_row};
 use crate::app_state::RecorderStatus;
 use crate::captions;
@@ -40,6 +41,8 @@ actions!(tmee_library, [
 
 /// Key context of the whole window content. Dialogs are outside it, so Space types in theirs.
 const CONTEXT: &str = "TmeeLibrary";
+
+pub(super) const SIDEBAR_WIDTH: Pixels = px(210.0);
 
 enum Slot {
     Closed,
@@ -142,7 +145,7 @@ pub fn open_route(lib: Library, shortcut: String, route: Option<Route>, live: Op
         None => {}
     }
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(780.0), px(520.0)), cx))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1080.0), px(680.0)), cx))),
         window_min_size: Some(size(px(560.0), px(360.0))),
         titlebar: Some(TitlebarOptions { title: Some("Tmee".into()), ..Default::default() }),
         kind: WindowKind::Normal,
@@ -267,7 +270,12 @@ pub fn sync_theme(window: &mut Window, cx: &mut App) {
             t.button_primary = accent;
             t.button_primary_hover = accent.opacity(0.9);
             t.button_primary_active = accent.opacity(0.8);
+            t.primary_foreground = white();
+            t.button_primary_foreground = white();
             t.ring = accent;
+            t.link = accent;
+            t.link_hover = accent.opacity(0.8);
+            t.link_active = accent.opacity(0.8);
             t.list_active = accent.alpha(0.18);
             t.list_active_border = accent;
         });
@@ -622,6 +630,7 @@ impl LibraryView {
             format!("Delete “{title}”?"),
             "Its recordings are removed from this Mac.",
             move |v, cx| {
+                summary_jobs::cancel(&id, cx);
                 let r = v.lib.delete_meeting(&id);
                 let r = v.changed("delete the meeting", r, cx);
                 v.report(r, cx);
@@ -668,7 +677,7 @@ impl LibraryView {
             row.context_menu(move |menu, _, _| folder_menu(menu, &this, &id, &name)).into_any_element()
         });
         v_flex()
-            .w(px(210.0))
+            .w(SIDEBAR_WIDTH)
             .flex_none()
             .h_full()
             .bg(t.sidebar)
@@ -994,7 +1003,8 @@ mod tests {
     use tmee_model::{AudioPreset, MeetingStatus};
     use tmee_store::Library;
 
-    use super::super::meeting_view::test_support::{Players, add_lines, library, meeting};
+    use super::super::meeting_view::test_support::{Players, add_lines, library, meeting, services};
+    use super::super::summary_jobs;
     use super::{LibraryView, Route, captions, install, only_captions};
     use crate::transcript::TranscriptModel;
 
@@ -1150,5 +1160,23 @@ mod tests {
         cx.simulate_keystrokes("cmd-w");
         cx.run_until_parked();
         assert_eq!((players.is_playing(), players.alive()), (false, 0));
+    }
+
+    #[gpui_kit::test]
+    fn deleting_the_meeting_cancels_its_job(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        add_lines(&lib, &id, 1);
+        cx.update(|cx| cx.set_global(services(&Arc::default())));
+        let (view, cx) = window(cx, &lib, &Arc::default());
+        // Without a provider the job fails at once, which is a state to forget too.
+        cx.update(|_, cx| summary_jobs::start(&lib, &id, None, cx));
+        assert!(cx.update(|_, cx| summary_jobs::state(&id, cx)).is_some());
+        cx.update(|window, cx| view.update(cx, |v, cx| v.delete_meeting(id.clone(), "Sync".into(), window, cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(lib.meeting(&id).is_err());
+        assert_eq!(cx.update(|_, cx| summary_jobs::state(&id, cx)), None);
     }
 }

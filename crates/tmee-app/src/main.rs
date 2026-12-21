@@ -103,7 +103,7 @@ mod app {
             });
             let ai = Ai { backend: Arc::new(SystemAi), keys: Arc::new(Keychain) };
             let settings = state.read(cx).settings().clone();
-            library_window::set_services(Services { live: state.read(cx).live_factory(), settings: settings.clone() }, cx);
+            library_window::set_services(Services { live: state.read(cx).live_factory(), settings: settings.clone(), ai: ai.clone() }, cx);
             let lists = Arc::new(Mutex::new(Lists::default()));
             let model = Rc::new(RefCell::new(MenuModel {
                 status: RecorderStatus::Idle,
@@ -482,7 +482,7 @@ mod app {
             if m.settings != *s.settings() {
                 m.settings = s.settings().clone();
                 m.user_language = s.user_language();
-                let services = Services { live: s.live_factory(), settings: s.settings().clone() };
+                let services = Services { settings: s.settings().clone(), ..cx.global::<Services>().clone() };
                 drop(m);
                 library_window::set_services(services, cx);
             }

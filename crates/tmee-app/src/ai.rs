@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use tmee_ai::cli::{self, AgentModel, AgentStatus, CliConfig};
-use tmee_ai::{AiError, ApiKey, Cancel, ProviderConfig, ProviderKind, Request, TextModel};
+use tmee_ai::{AiError, ApiKey, Cancel, ProviderConfig, ProviderKind, Request, TextModel, default_base_url, sends_key_in_clear};
 
 use crate::keychain::KeyStore;
 
@@ -54,6 +54,25 @@ impl Ai {
     pub fn model(&self, c: &ProviderConfig) -> Result<Arc<dyn TextModel>, AiError> {
         self.backend.build(c, self.key(c)?)
     }
+}
+
+/// The host in `url`, and whether it is this Mac.
+pub fn host(url: &str) -> (String, bool) {
+    let host = url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or_default().to_string();
+    let here = !host.is_empty() && !url.starts_with("https") && !sends_key_in_clear(url);
+    (host, here)
+}
+
+/// One sentence on where a summary by this provider sends the transcript.
+pub fn destination(p: &ProviderConfig) -> String {
+    let url = p.cli.as_ref().map_or(p.base_url.as_str(), |c| c.base_url.as_deref().unwrap_or_default());
+    let (host, here) = host(url);
+    if here && p.cli.is_none() {
+        return format!("Uses {} on this Mac. Nothing is sent anywhere.", p.name);
+    }
+    // Named when it is not the provider's own address.
+    let at = if host.is_empty() || default_base_url(p) == Some(url) { String::new() } else { format!(" at {host}") };
+    format!("Sends the transcript text to {}{at}. Audio stays on this Mac.", p.name)
 }
 
 /// Asks for one word, to see whether the settings work.
@@ -125,5 +144,28 @@ pub(crate) mod test_support {
 
     pub fn ai(backend: &Arc<FakeAi>) -> Ai {
         Ai { backend: backend.clone(), keys: Arc::new(MemoryKeys::default()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tmee_ai::cli::AgentId;
+
+    use super::*;
+
+    #[test]
+    fn the_destination_is_named() {
+        let mut p = tmee_ai::presets().into_iter().find(|p| p.id == "openai").unwrap();
+        assert_eq!(destination(&p), "Sends the transcript text to OpenAI. Audio stays on this Mac.");
+        p.base_url = String::new();
+        assert_eq!(destination(&p), "Sends the transcript text to OpenAI. Audio stays on this Mac.");
+        p.base_url = "https://ai.example.com/v1".into();
+        assert_eq!(destination(&p), "Sends the transcript text to OpenAI at ai.example.com. Audio stays on this Mac.");
+        let ollama = tmee_ai::presets().into_iter().find(|p| p.id == "ollama").unwrap();
+        assert_eq!(destination(&ollama), "Uses Ollama on this Mac. Nothing is sent anywhere.");
+        p.base_url = "http://192.168.1.9:8000/v1".into();
+        assert!(destination(&p).contains("at 192.168.1.9:8000"));
+        let agent = ProviderConfig { id: "claude".into(), kind: ProviderKind::Cli, name: "Claude Code".into(), base_url: String::new(), model: String::new(), cli: Some(CliConfig::new(AgentId::Claude)) };
+        assert_eq!(destination(&agent), "Sends the transcript text to Claude Code. Audio stays on this Mac.");
     }
 }

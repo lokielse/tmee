@@ -11,7 +11,7 @@ use tmee_ai::cli::{AgentId, AgentModel, AgentStatus, CliConfig, SignIn, spec};
 use tmee_ai::{ApiKey, Cancel, ProviderConfig, ProviderKind, default_base_url, normalize_base_url, sends_key_in_clear};
 
 use super::{column, editor_page, field, hint};
-use crate::ai::{Ai, try_out};
+use crate::ai::{Ai, host, try_out};
 
 /// The small text under a provider's name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,8 +61,7 @@ pub(super) fn agent_line(c: &CliConfig, status: Option<&AgentStatus>) -> Line {
 }
 
 pub(super) fn api_line(p: &ProviderConfig, key_saved: bool) -> Line {
-    let host = p.base_url.split("://").nth(1).unwrap_or(&p.base_url).split('/').next().unwrap_or_default().to_string();
-    let is_local = !p.base_url.starts_with("https") && !sends_key_in_clear(&p.base_url) && !host.is_empty();
+    let (host, is_local) = host(&p.base_url);
     let place = if key_saved { "Key saved in Keychain".into() } else if is_local { format!("{host} · on this Mac") } else { format!("{host} · no key") };
     Line { text: format!("{} · {place}", p.model).into(), warn: false, recheck: false, install: None }
 }

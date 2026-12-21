@@ -153,6 +153,10 @@ mod meeting_jobs;
 #[cfg(target_os = "macos")]
 mod meeting_view;
 #[cfg(target_os = "macos")]
+mod summary_jobs;
+#[cfg(target_os = "macos")]
+mod summary_panel;
+#[cfg(target_os = "macos")]
 mod view;
 #[cfg(target_os = "macos")]
 pub use live_view::LiveHandle;
