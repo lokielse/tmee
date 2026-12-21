@@ -1,6 +1,6 @@
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use tmee_model::{FolderId, MeetingId};
+use tmee_model::{FolderId, MeetingId, TemplateId};
 
 use crate::schema::now_ms;
 use crate::{Error, Library, Result};
@@ -13,7 +13,39 @@ pub struct Folder {
     pub created_at: i64,
 }
 
+/// What the user told about a folder's meetings; it goes into their summaries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderContext {
+    /// A few sentences about the project.
+    pub brief: String,
+    /// Names, products and terms, one per line.
+    pub glossary: String,
+    /// `None`: the built-in template.
+    pub template: Option<TemplateId>,
+}
+
 impl Library {
+    pub fn folder_context(&self, id: &FolderId) -> Result<FolderContext> {
+        self.conn()
+            .query_row("SELECT brief, glossary, template_id FROM folders WHERE id = ?1", params![id.0], |r| {
+                Ok(FolderContext { brief: r.get(0)?, glossary: r.get(1)?, template: r.get::<_, Option<String>>(2)?.map(TemplateId) })
+            })
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("folder {id}")))
+    }
+
+    /// Allowed for the Inbox too.
+    pub fn set_folder_context(&self, id: &FolderId, c: &FolderContext) -> Result<()> {
+        let n = self.conn().execute(
+            "UPDATE folders SET brief = ?2, glossary = ?3, template_id = ?4 WHERE id = ?1",
+            params![id.0, c.brief, c.glossary, c.template.as_ref().map(|t| &t.0)],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("folder {id}")));
+        }
+        Ok(())
+    }
+
     pub fn create_folder(&self, name: &str) -> Result<FolderId> {
         let id = FolderId::new();
         self.conn().execute(
