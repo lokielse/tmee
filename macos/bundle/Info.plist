@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.lokielse.tmee</string>
+	<key>CFBundleName</key>
+	<string>Tmee</string>
+	<key>CFBundleDisplayName</key>
+	<string>Tmee</string>
+	<key>CFBundleExecutable</key>
+	<string>Tmee</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>26.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.productivity</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Tmee records your microphone so your own voice is part of the meeting transcript.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Tmee records the sound your Mac plays so the other participants are in the transcript.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Tmee transcribes your meetings on this Mac. Audio never leaves your device.</string>
+</dict>
+</plist>

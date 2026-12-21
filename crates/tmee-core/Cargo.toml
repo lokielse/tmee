@@ -1,0 +1,19 @@
+[package]
+name = "tmee-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+crossbeam-channel = "0.5"
+libc = "0.2"
+thiserror = "2"
+tmee-model = { path = "../tmee-model" }
+tmee-store = { path = "../tmee-store" }
+tmee-capture = { path = "../tmee-capture" }
+
+[dev-dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+tempfile = "3"
+tmee-capture = { path = "../tmee-capture", features = ["test-util"] }
+tmee-model = { path = "../tmee-model", features = ["test-util"] }

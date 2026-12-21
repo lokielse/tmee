@@ -1,0 +1,42 @@
+[package]
+name = "tmee-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tmee-app"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+crossbeam-channel = "0.5"
+tmee-model = { path = "../tmee-model" }
+tmee-store = { path = "../tmee-store" }
+tmee-capture = { path = "../tmee-capture" }
+tmee-core = { path = "../tmee-core" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui-kit = "1.0.0"
+# Metal shaders compiled at runtime: builds with Command Line Tools only (no `metal` compiler).
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
+global-hotkey = "0.11"
+# The captions panel reaches its NSWindow through GPUI's window handle.
+raw-window-handle = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSAttributedString", "NSDictionary", "NSURL", "NSArray", "NSObject", "NSGeometry", "NSLocale"] }
+objc2-app-kit = { version = "0.3.2", features = ["NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSButtonCell", "NSCell", "NSControl", "NSView", "NSResponder", "NSMenu", "NSMenuItem", "NSImage", "NSFont", "NSColor", "NSColorSpace", "NSAttributedString", "NSApplication", "NSFontDescriptor", "NSWorkspace", "NSText", "NSEvent", "NSAccessibilityProtocols", "NSWindow", "NSAppearance"] }
+
+[dev-dependencies]
+tempfile = "3"
+tmee-capture = { path = "../tmee-capture", features = ["test-util"] }
+tmee-model = { path = "../tmee-model", features = ["test-util"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui-kit = { version = "1.0.0", features = ["test-support"] }

@@ -1,0 +1,7 @@
+# Superpowers working files
+docs/superpowers/plans/
+.superpowers/
+
+# Build outputs
+target/
+macos/TmeeKit/.build/

@@ -1,0 +1,55 @@
+//! What the status item menu's language submenus list; pure, so it can be tested without a menu.
+
+use objc2::AnyThread as _;
+use objc2_foundation::{NSLocale, NSString};
+use tmee_capture::macos::speech::{LangStatus, LanguageOption};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LangItem {
+    /// BCP 47.
+    pub id: String,
+    pub title: String,
+    pub enabled: bool,
+    pub checked: bool,
+}
+
+/// "Meeting Language": installed languages first, then those whose speech model is downloaded
+/// when chosen, each by name. A `selected` language that is not listed (the list is still loading,
+/// or macOS dropped it) comes first, disabled; an empty `selected` checks nothing.
+pub fn language_items(opts: &[LanguageOption], selected: &str) -> Vec<LangItem> {
+    items(opts, selected, " — download")
+}
+
+/// "Translate To": like `language_items`, but only the user can download these languages.
+/// Languages the meeting's cannot be translated to are last, disabled.
+pub fn translation_items(opts: &[LanguageOption], selected: &str) -> Vec<LangItem> {
+    items(opts, selected, " — download in System Settings")
+}
+
+fn items(opts: &[LanguageOption], selected: &str, download: &str) -> Vec<LangItem> {
+    let rank = |s: LangStatus| match s {
+        LangStatus::Installed => 0,
+        LangStatus::Downloadable => 1,
+        LangStatus::Unsupported => 2,
+    };
+    let mut opts: Vec<_> = opts.iter().collect();
+    opts.sort_by(|a, b| (rank(a.status), &a.name).cmp(&(rank(b.status), &b.name)));
+    let mut v = Vec::with_capacity(opts.len() + 1);
+    if !selected.is_empty() && !opts.iter().any(|o| o.id == selected) {
+        v.push(LangItem { id: selected.to_owned(), title: language_label(selected), enabled: false, checked: true });
+    }
+    v.extend(opts.into_iter().map(|o| LangItem {
+        id: o.id.clone(),
+        title: if o.status == LangStatus::Downloadable { format!("{}{download}", o.name) } else { o.name.clone() },
+        enabled: o.status != LangStatus::Unsupported,
+        checked: o.id == selected,
+    }));
+    v
+}
+
+/// English name of a BCP 47 language: "English (United States)", "Chinese, Simplified". Only
+/// Foundation, so quick and safe on the main thread.
+pub fn language_label(id: &str) -> String {
+    let english = NSLocale::initWithLocaleIdentifier(NSLocale::alloc(), &NSString::from_str("en"));
+    english.localizedStringForLocaleIdentifier(&NSString::from_str(id)).to_string()
+}

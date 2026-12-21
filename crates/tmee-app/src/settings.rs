@@ -1,0 +1,124 @@
+//! User settings: the last recording choices, stored as JSON next to the library.
+//!
+//! Missing keys take their defaults and unknown keys are ignored, so older and newer versions of
+//! the file both load. A missing or unreadable file yields the defaults (logged when corrupt).
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tmee_model::{AudioPreset, FolderId, VideoTargetKind};
+
+pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Cmd+R";
+pub const DEFAULT_MEETING_LANGUAGE: &str = "en-US";
+
+/// A remembered video target. Display ids are stable while the display stays connected; window ids
+/// are not stable across app launches, so `title` and `app` let the picker find the window again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureTargetRef {
+    pub kind: VideoTargetKind,
+    pub id: u32,
+    pub title: String,
+    pub app: String,
+}
+
+/// What opens when a recording starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartView {
+    /// Only the status item.
+    MenuBarOnly,
+    /// The main window's live view (mode 2).
+    MainWindow,
+    /// The always-on-top captions panel (mode 3).
+    #[default]
+    Captions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub preset: AudioPreset,
+    /// `None`: the system default input.
+    pub mic_device_uid: Option<String>,
+    /// `None`: no video.
+    pub video: Option<CaptureTargetRef>,
+    /// `None`: the Inbox.
+    pub folder: Option<FolderId>,
+    /// Global start/stop shortcut, e.g. `Ctrl+Alt+Cmd+R`.
+    pub hotkey: String,
+    /// Meeting reminder notification (Task 11).
+    pub reminder_enabled: bool,
+    /// The one-time permissions explanation was shown.
+    pub permissions_explained: bool,
+    /// Speech locale of meetings (BCP 47).
+    pub meeting_language: String,
+    /// Translation target. `None`: the OS's first preferred language.
+    pub user_language: Option<String>,
+    /// Translate when the meeting and user languages differ.
+    pub translation_enabled: bool,
+    /// Transcribe while recording.
+    pub live_transcript: bool,
+    pub start_view: StartView,
+    /// Last captions panel frame: x, y, width, height in screen points.
+    pub captions_bounds: Option<[f32; 4]>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            preset: AudioPreset::SystemAndMic,
+            mic_device_uid: None,
+            video: None,
+            folder: None,
+            hotkey: DEFAULT_HOTKEY.to_owned(),
+            reminder_enabled: true,
+            permissions_explained: false,
+            meeting_language: DEFAULT_MEETING_LANGUAGE.to_owned(),
+            user_language: None,
+            translation_enabled: true,
+            live_transcript: true,
+            start_view: StartView::Captions,
+            captions_bounds: None,
+        }
+    }
+}
+
+impl Settings {
+    /// Loads `path`; defaults when it is missing or cannot be parsed.
+    pub fn load(path: &Path) -> Settings {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                eprintln!("tmee: ignoring unreadable settings {}: {e}", path.display());
+                Settings::default()
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Settings::default(),
+            Err(e) => {
+                eprintln!("tmee: cannot read settings {}: {e}", path.display());
+                Settings::default()
+            }
+        }
+    }
+
+    /// Writes atomically (synced temporary file + rename), creating the directory if needed.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&json)?;
+            // On disk before the rename, so a power loss never leaves an empty settings file.
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)
+    }
+}
+
+/// `~/Library/Application Support/Tmee/settings.json`
+pub fn default_settings_path() -> Option<PathBuf> {
+    tmee_store::default_db_path().ok()?.parent().map(|d| d.join("settings.json"))
+}

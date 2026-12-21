@@ -1,0 +1,95 @@
+//! Local library: SQLite index, folders, and per-meeting directories.
+
+mod folders;
+mod meetings;
+mod paths;
+mod schema;
+mod segments;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use rusqlite::Connection;
+use tmee_model::FolderId;
+
+pub use folders::Folder;
+pub use meetings::{Meeting, NewMeeting, TrackRecord};
+pub use paths::{default_db_path, default_media_root};
+
+#[derive(Debug)]
+pub enum Error {
+    Sqlite(rusqlite::Error),
+    Io(std::io::Error),
+    Json(serde_json::Error),
+    /// The operation is not allowed (e.g. deleting the Inbox).
+    Forbidden(&'static str),
+    NotFound(String),
+    /// Stored data could not be decoded.
+    Corrupt(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Sqlite(e) => write!(f, "database error: {e}"),
+            Error::Io(e) => write!(f, "io error: {e}"),
+            Error::Json(e) => write!(f, "json error: {e}"),
+            Error::Forbidden(m) => write!(f, "not allowed: {m}"),
+            Error::NotFound(m) => write!(f, "not found: {m}"),
+            Error::Corrupt(m) => write!(f, "corrupt data: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Error::Sqlite(e)
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+impl From<serde_json::Error> for Error {
+    fn from(e: serde_json::Error) -> Self {
+        Error::Json(e)
+    }
+}
+
+/// Handle to the library. Cheap to clone; all clones share one connection.
+#[derive(Clone)]
+pub struct Library {
+    conn: Arc<Mutex<Connection>>,
+    media_root: Arc<Path>,
+    inbox: FolderId,
+}
+
+impl Library {
+    pub fn open(db_path: &Path, media_root: &Path) -> Result<Library> {
+        if let Some(dir) = db_path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::create_dir_all(media_root.join("meetings"))?;
+        let mut conn = Connection::open(db_path)?;
+        let inbox = schema::init(&mut conn)?;
+        Ok(Library { conn: Arc::new(Mutex::new(conn)), media_root: media_root.into(), inbox })
+    }
+
+    /// Opens the library at the default locations under Application Support.
+    pub fn open_default() -> Result<Library> {
+        Library::open(&default_db_path()?, &default_media_root()?)
+    }
+
+    pub fn inbox(&self) -> FolderId {
+        self.inbox.clone()
+    }
+
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}

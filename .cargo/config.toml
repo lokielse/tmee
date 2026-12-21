@@ -1,0 +1,7 @@
+[env]
+# Tmee requires macOS 26 (LSMinimumSystemVersion 26.0, SwiftPM .macOS(.v26)). Linking with rustc's
+# default 11.0 makes ld pick the back-deployment `@rpath/libswift_Concurrency.dylib` for TmeeKit,
+# which fails to load in crates that depend on tmee-capture (build.rs rpath args only apply to
+# tmee-capture's own targets). With 26.0 the OS copy in /usr/lib/swift is linked directly.
+# `force` also overrides a MACOSX_DEPLOYMENT_TARGET set in the shell.
+MACOSX_DEPLOYMENT_TARGET = { value = "26.0", force = true }
