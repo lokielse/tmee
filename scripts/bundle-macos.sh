@@ -31,6 +31,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp macos/bundle/Info.plist "$app/Contents/Info.plist"
 cp "$out/tmee-app" "$app/Contents/MacOS/Tmee"
 cp LICENSE "$app/Contents/Resources/LICENSE"
+cp macos/bundle/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 
 # The build number is the commit count, so it always increases.
 version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml)"

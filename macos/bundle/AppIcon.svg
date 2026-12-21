@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- A caption line with a voice under it: the letter T. After a change, run scripts/make-icon.sh. -->
+  <defs>
+    <linearGradient id="ground" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FF7B5C"/>
+      <stop offset="1" stop-color="#DB3829"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="190" fill="url(#ground)"/>
+  <g fill="#fff">
+    <rect x="232" y="268" width="560" height="112" rx="56"/>
+    <rect x="248" y="428" width="72" height="72" rx="36"/>
+    <rect x="354" y="428" width="72" height="150" rx="36"/>
+    <rect x="460" y="428" width="104" height="340" rx="52"/>
+    <rect x="598" y="428" width="72" height="150" rx="36"/>
+    <rect x="704" y="428" width="72" height="72" rx="36"/>
+  </g>
+</svg>

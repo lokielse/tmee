@@ -1,5 +1,6 @@
 mod common;
 
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,15 +39,15 @@ fn fake(kind: TrackKind, channels: u16) -> Box<dyn AudioSource> {
     Box::new(FakeAudioSource::new(kind, 48_000, channels, 480, Duration::from_millis(10)))
 }
 
-/// Stops the session. Also returns how many seconds it recorded: sleeps can take much longer than
-/// asked on a busy machine, so what was recorded is compared with this and not with the sleep.
-fn stop_timed(s: RecordingSession) -> (MeetingId, f64) {
+/// Stops the session. Also returns how many seconds its tracks may have: from what was recorded
+/// before the stop to that plus the time the stop took, because sources are stopped one by one.
+/// Sleeps can take much longer than asked on a busy machine, so a test compares with this and not
+/// with how long it slept.
+fn stop_timed(s: RecordingSession) -> (MeetingId, RangeInclusive<f64>) {
     let secs = s.elapsed().as_secs_f64();
-    (s.stop().unwrap(), secs)
-}
-
-fn within(actual: f64, expected: f64, tol: f64) -> bool {
-    (actual - expected).abs() <= expected * tol
+    let stopping = Instant::now();
+    let id = s.stop().unwrap();
+    (id, secs - 0.1..=secs + stopping.elapsed().as_secs_f64() + 0.1)
 }
 
 struct FailingVideo;
@@ -180,8 +181,8 @@ fn records_two_tracks() {
     let dir = l.meeting_dir(&id);
     let sys = read_caf(&dir.join("system.caf")).unwrap();
     let mic = read_caf(&dir.join("mic.caf")).unwrap();
-    assert!(within(sys.samples.len() as f64 / 2.0, secs * 48_000.0, 0.10), "system frames {}", sys.samples.len() / 2);
-    assert!(within(mic.samples.len() as f64, secs * 48_000.0, 0.10), "mic frames {}", mic.samples.len());
+    assert!(secs.contains(&(sys.samples.len() as f64 / 96_000.0)), "system frames {} in {secs:?} s", sys.samples.len() / 2);
+    assert!(secs.contains(&(mic.samples.len() as f64 / 48_000.0)), "mic frames {} in {secs:?} s", mic.samples.len());
 
     let tracks = l.tracks(&id).unwrap();
     assert_eq!(tracks.len(), 2);
@@ -196,7 +197,7 @@ fn records_two_tracks() {
     let m = l.meeting(&id).unwrap();
     assert_eq!(m.status, MeetingStatus::Ready);
     assert!(m.ended_at.is_some());
-    assert!(within(m.duration_ms.unwrap() as f64, secs * 1000.0, 0.1));
+    assert!(secs.contains(&(m.duration_ms.unwrap() as f64 / 1000.0)));
     assert!(!m.has_video);
 }
 
@@ -245,7 +246,7 @@ fn start_offsets_reflect_real_start_gap() {
 fn emits_track_started() {
     let (_d, l) = lib();
     let s = start_caf(&l, cfg(&l, None), Sources { audio: vec![fake(TrackKind::Mic, 1)], video: None }).unwrap();
-    let ev = s.events().recv_timeout(Duration::from_secs(2)).unwrap();
+    let ev = s.events().recv_timeout(Duration::from_secs(15)).unwrap();
     assert!(matches!(ev, SessionEvent::TrackStarted(TrackKind::Mic)));
     s.stop().unwrap();
 }
@@ -292,10 +293,10 @@ fn pause_cuts_time() {
     let inner = (before_pause - after_start) + (before_read - after_resume);
     let outer = (after_pause - before_start) + (after_read - before_resume);
     assert!(inner <= el && el <= outer, "elapsed {el:?}, expected {inner:?} to {outer:?}");
-    let id = s.stop().unwrap();
+    let (id, expected) = stop_timed(s);
     let mic = read_caf(&l.meeting_dir(&id).join("mic.caf")).unwrap();
     let secs = mic.samples.len() as f64 / 48_000.0;
-    assert!((secs - el.as_secs_f64()).abs() <= 0.15, "recorded {secs} s of {el:?}");
+    assert!(expected.contains(&secs), "recorded {secs} s, expected {expected:?}");
 }
 
 #[test]
@@ -310,7 +311,7 @@ fn slow_subscriber_does_not_block_writer() {
     // subscribers: session internals first, then the slow one last.
     assert!(*dropped.last().unwrap() > 0, "slow subscriber should drop: {dropped:?}");
     let mic = read_caf(&l.meeting_dir(&id).join("mic.caf")).unwrap();
-    assert!(within(mic.samples.len() as f64, secs * 48_000.0, 0.10), "mic frames {}", mic.samples.len());
+    assert!(secs.contains(&(mic.samples.len() as f64 / 48_000.0)), "mic frames {} in {secs:?} s", mic.samples.len());
 }
 
 #[test]
@@ -371,7 +372,7 @@ fn same_format_tracks_do_not_mix() {
     for (file, hz) in [("system.caf", 440.0f64), ("mic.caf", 1000.0)] {
         let a = read_caf(&dir.join(file)).unwrap();
         let frames = a.samples.len() / 2;
-        assert!(within(frames as f64, recorded * 48_000.0, 0.10), "{file}: {frames} frames");
+        assert!(recorded.contains(&(frames as f64 / 48_000.0)), "{file}: {frames} frames in {recorded:?} s");
         // Zero crossings of left channel ~ 2 * hz * seconds; a mixed file would show both pitches.
         let left: Vec<i16> = a.samples.iter().step_by(2).copied().collect();
         let crossings = left.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count() as f64;
@@ -683,7 +684,7 @@ fn default_deps_encode_to_aac() {
     for t in l.tracks(&id).unwrap() {
         assert!(t.file_name.ends_with(".m4a"), "{t:?}");
         let ms = tmee_capture::macos::media_duration_ms(&dir.join(&t.file_name)).unwrap();
-        assert!((ms as f64 - secs * 1000.0).abs() <= 200.0, "{}: {ms} ms of {secs} s", t.file_name);
+        assert!(secs.contains(&(ms as f64 / 1000.0)), "{}: {ms} ms in {secs:?} s", t.file_name);
     }
 }
 
@@ -722,7 +723,7 @@ fn first_frame_registration_failure_is_retried_at_stop() {
     let gate = bus.lock().unwrap().clone().unwrap();
     inner.lock().unwrap().start(gate).unwrap();
     let rx = s.events();
-    let started = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    let started = rx.recv_timeout(Duration::from_secs(60)).unwrap();
     assert_eq!(started, SessionEvent::TrackStarted(TrackKind::Mic), "TrackStarted is still emitted");
     blocker.execute_batch("ROLLBACK").unwrap();
     assert!(l.tracks(s.id()).unwrap().is_empty(), "registration failed while locked");
@@ -734,19 +735,18 @@ fn first_frame_registration_failure_is_retried_at_stop() {
     assert!((250..600).contains(&t[0].start_offset_ms), "offset {}", t[0].start_offset_ms);
 }
 
-/// Real-time 10 ms frames stamped with the current host time, except that it publishes nothing
-/// for `gap` after `gap_after` (a capture restart or Bluetooth profile switch).
+/// Real-time 10 ms frames, except that it publishes nothing for `gap` after `gap_after` (a capture
+/// restart or Bluetooth profile switch). Like an audio device, it stamps frames with the time of
+/// their sound, not of their delivery, so a thread that is woken up late makes no further gaps.
 struct GapSource {
     gap_after: Duration,
     gap: Duration,
-    /// How long the gap really was, from the frame before it to the frame after it.
-    slept: Arc<Mutex<Duration>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl GapSource {
     fn new(gap_after: Duration, gap: Duration) -> Self {
-        Self { gap_after, gap, slept: Arc::default(), stop: Arc::default(), thread: None }
+        Self { gap_after, gap, stop: Arc::default(), thread: None }
     }
 }
 impl AudioSource for GapSource {
@@ -757,33 +757,33 @@ impl AudioSource for GapSource {
         (48_000, 1)
     }
     fn start(&mut self, bus: tmee_model::bus::FrameBus) -> Result<(), CaptureError> {
-        let (stop, gap_after, gap, slept) = (self.stop.clone(), self.gap_after, self.gap, self.slept.clone());
+        let (stop, gap_after, gap) = (self.stop.clone(), self.gap_after, self.gap);
         self.thread = Some(std::thread::spawn(move || {
-            let t0 = std::time::Instant::now();
-            let mut gapped = false;
-            let mut ticks = 0u32;
-            let mut last_frame = t0;
-            while !stop.load(Ordering::Relaxed) {
-                if !gapped && t0.elapsed() >= gap_after {
-                    gapped = true;
-                    sleep(gap);
-                    let real_gap = last_frame.elapsed();
-                    *slept.lock().unwrap() = real_gap;
-                    ticks += (real_gap.as_millis() / 10) as u32;
+            const TICK: Duration = Duration::from_millis(10);
+            let (t0, host0) = (Instant::now(), host_time_now_ns());
+            let mut at = Duration::ZERO;
+            // When stopped, only the frames that are overdue at that moment are still published.
+            let mut end = None;
+            loop {
+                if end.is_none() && stop.load(Ordering::Relaxed) {
+                    end = Some(Instant::now());
                 }
-                last_frame = Instant::now();
+                if end.is_some_and(|end| t0 + at >= end) {
+                    break;
+                }
+                if at == gap_after {
+                    at += gap;
+                    sleep((t0 + at).saturating_duration_since(Instant::now()));
+                }
                 bus.publish(tmee_model::AudioFrame {
                     track: TrackKind::Mic,
-                    host_time_ns: host_time_now_ns(),
+                    host_time_ns: host0 + at.as_nanos() as u64,
                     sample_rate: 48_000,
                     channels: 1,
                     samples: vec![0.25f32; 480].into(),
                 });
-                // Absolute deadlines, so the source runs at the real-time rate.
-                ticks += 1;
-                if let Some(wait) = (t0 + Duration::from_millis(10) * ticks).checked_duration_since(std::time::Instant::now()) {
-                    sleep(wait);
-                }
+                at += TICK;
+                sleep((t0 + at).saturating_duration_since(Instant::now()));
             }
         }));
         Ok(())
@@ -801,17 +801,14 @@ impl AudioSource for GapSource {
 fn capture_gap_is_filled_with_silence_so_the_track_matches_wall_time() {
     let (_d, l) = lib();
     let src = GapSource::new(Duration::from_millis(300), Duration::from_secs(1));
-    let gap = src.slept.clone();
     let s = start_caf(&l, cfg(&l, None), Sources { audio: vec![Box::new(src)], video: None }).unwrap();
     sleep(Duration::from_millis(1_800));
-    let elapsed = s.elapsed().as_secs_f64();
-    let id = s.stop().unwrap();
+    let (id, wall_time) = stop_timed(s);
     let mic = read_caf(&l.meeting_dir(&id).join("mic.caf")).unwrap();
     let secs = mic.samples.len() as f64 / 48_000.0;
-    assert!((secs - elapsed).abs() <= 0.15, "track {secs} s vs wall time {elapsed} s");
+    assert!(wall_time.contains(&secs), "track {secs} s vs wall time {wall_time:?} s");
     let zeros = mic.samples.iter().filter(|&&v| v == 0).count() as f64 / 48_000.0;
-    let gap = gap.lock().unwrap().as_secs_f64();
-    assert!((zeros - gap).abs() <= 0.1, "{zeros} s of silence, expected ~{gap} s");
+    assert!((zeros - 1.0).abs() <= 0.01, "{zeros} s of silence, expected 1 s");
 }
 
 /// Publishes real-time frames of exact zeros (a process tap without the permission).

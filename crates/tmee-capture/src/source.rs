@@ -59,6 +59,7 @@ mod fake {
 
     /// Publishes a sine (440 Hz by default), `frames_per_tick` frames every `tick`, from its own thread.
     /// Host times start at `host_time_now_ns()` when `start` is called and advance by the audio duration.
+    /// The frames cover the time from `start` to `stop`, also when the thread is woken up late.
     pub struct FakeAudioSource {
         kind: TrackKind,
         sample_rate: u32,
@@ -114,15 +115,22 @@ mod fake {
             let (kind, rate, ch, n, tick, hz, amp) =
                 (self.kind, self.sample_rate, self.channels, self.frames_per_tick, self.tick, self.frequency, self.amplitude);
             let stop = self.stop.clone();
-            let base = host_time_now_ns();
+            let (t0, base) = (Instant::now(), host_time_now_ns());
             self.thread = Some(
                 std::thread::Builder::new()
                     .name("tmee-fake-audio".into())
                     .spawn(move || {
-                        let t0 = Instant::now();
                         let mut emitted: u64 = 0;
                         let mut ticks: u32 = 0;
-                        while !stop.load(Ordering::Relaxed) {
+                        // When stopped, only the frames that are overdue at that moment are still published.
+                        let mut end = None;
+                        loop {
+                            if end.is_none() && stop.load(Ordering::Relaxed) {
+                                end = Some(Instant::now());
+                            }
+                            if end.is_some_and(|end| tick.is_zero() || t0 + tick * ticks >= end) {
+                                break;
+                            }
                             let mut samples = Vec::with_capacity(n * ch as usize);
                             for i in 0..n as u64 {
                                 let t = (emitted + i) as f32 / rate as f32;
