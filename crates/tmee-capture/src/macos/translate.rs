@@ -91,7 +91,7 @@ impl Translator for AppleTranslator {
             self.dead.store(true, Ordering::SeqCst);
         }
         out.ok_or_else(|| match err {
-            ffi::TMEE_ERR_UNAVAILABLE => "translation stopped responding".to_owned(),
+            ffi::TMEE_ERR_UNAVAILABLE => "Translation stopped responding".to_owned(),
             ffi::TMEE_ERR_NOT_INSTALLED => "the translation languages are no longer installed".to_owned(),
             ffi::TMEE_ERR_UNSUPPORTED => "the translation language pair is not supported".to_owned(),
             _ => format!("translation failed (code {err})"),

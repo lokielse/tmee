@@ -80,6 +80,9 @@ fn translated_fills_line() {
     assert_eq!(m.translation_hint(), None);
     assert!(m.apply(&LiveEvent::TranslationUnavailable("Download Chinese".into())));
     assert_eq!(m.translation_hint(), Some("Download Chinese"));
+    // It works after all.
+    assert!(m.apply(&LiveEvent::Translated { id: b.id.clone(), text: "再见".into() }));
+    assert_eq!(m.translation_hint(), None);
 }
 
 #[test]
@@ -135,4 +138,36 @@ fn model_handles_20k_lines_quickly() {
     assert_eq!(m.lines().len(), 20_000);
     assert!(m.lines().windows(2).all(|w| w[0].start_ms <= w[1].start_ms));
     assert_eq!(m.line_at(12_345_678), Some(12_345));
+}
+
+fn failed(track: TrackKind, reason: &str) -> LiveEvent {
+    LiveEvent::SttFailed { track: Some(track), reason: reason.into() }
+}
+
+#[test]
+fn the_only_track_failing_is_a_failure() {
+    let mut m = TranscriptModel::new(AudioPreset::MicOnly);
+    m.apply(&LiveEvent::Listening);
+    assert!(m.apply(&failed(TrackKind::Mic, "died")));
+    assert_eq!(m.status(), LiveStatus::Failed("died".into()));
+}
+
+#[test]
+fn both_tracks_failing_is_a_failure() {
+    let mut m = TranscriptModel::new(AudioPreset::SystemAndMic);
+    m.apply(&LiveEvent::Listening);
+    m.apply(&failed(TrackKind::System, "first"));
+    m.apply(&failed(TrackKind::System, "first again"));
+    assert_eq!(m.status(), LiveStatus::Listening, "the microphone is still transcribed");
+    assert!(m.apply(&failed(TrackKind::Mic, "second")));
+    assert_eq!(m.status(), LiveStatus::Failed("second".into()));
+}
+
+/// A track can fail before the pipeline says it is listening.
+#[test]
+fn listening_after_every_track_failed_is_ignored() {
+    let mut m = TranscriptModel::new(AudioPreset::MicOnly);
+    m.apply(&failed(TrackKind::Mic, "died"));
+    assert!(!m.apply(&LiveEvent::Listening));
+    assert_eq!(m.status(), LiveStatus::Failed("died".into()));
 }

@@ -12,7 +12,7 @@ use tmee_core::live::LiveEvent;
 use tmee_model::MeetingId;
 
 use crate::app_state::{AppEvent, AppState};
-use crate::captions;
+use crate::captions::{self, Ended};
 use crate::library_window::{self, LiveHandle, Route};
 use crate::menu_action::MenuAction;
 use crate::settings::StartView;
@@ -75,7 +75,8 @@ impl LiveUi {
         }
         if let Some(ended) = self.meeting.take() {
             library_window::set_live(None, cx);
-            captions::set_ended(Some(ended), cx);
+            let ok = !self.state.read(cx).stop_failed(&ended);
+            captions::set_ended(Some(Ended { meeting: ended, ok }), cx);
         }
         if let Some(meeting) = current {
             self.started(meeting, cx);
@@ -95,8 +96,9 @@ impl LiveUi {
         self.meeting = Some(meeting.clone());
         let live = LiveHandle { meeting, model: self.transcript.clone(), actions: self.actions.clone() };
         library_window::set_live(Some(live), cx);
-        // A panel left open from the last recording goes on with this one.
-        if settings.start_view == StartView::Captions || captions::is_open(cx) {
+        // Without a live transcript there is nothing to caption; "Show Captions" then says why. A
+        // panel left open from the last recording goes on with this one either way.
+        if (settings.start_view == StartView::Captions && settings.live_transcript) || captions::is_open(cx) {
             self.open_captions(cx);
         }
         if settings.start_view == StartView::MainWindow {
@@ -201,7 +203,7 @@ mod tests {
 
     use super::LiveUi;
     use crate::app_state::{AppDeps, AppEvent, AppState, LiveFactory, MicDevice, SourceFactory};
-    use crate::captions;
+    use crate::captions::{self, Ended};
     use crate::library_window::{self, Route, shown_route};
     use crate::menu_action::MenuAction;
     use crate::settings::{CaptureTargetRef, StartView};
@@ -317,7 +319,7 @@ mod tests {
         e.stop(cx);
         // The last sentence arrives after the stop.
         cx.update(|cx| {
-            assert_eq!(captions::ended(cx), Some(first.clone()));
+            assert_eq!(captions::ended(cx).map(|e| e.meeting), Some(first.clone()));
             e.ui.apply(&[fin(&first, "two")], cx);
         });
         assert_eq!(e.texts(cx), vec![("Me", "one".to_owned()), ("Me", "two".to_owned())]);
@@ -368,6 +370,29 @@ mod tests {
         cx.update(|cx| assert_eq!(shown_route(cx), Some(Route::Meeting(id))));
     }
 
+    #[gpui_kit::test]
+    fn the_captions_say_whether_the_recording_was_saved(cx: &mut TestAppContext) {
+        let mut e = env(StartView::Captions, cx);
+        let ended = |meeting: &MeetingId, ok: bool| Some(Ended { meeting: meeting.clone(), ok });
+        let good = e.start(cx);
+        e.stop(cx);
+        cx.update(|cx| assert_eq!(captions::ended(cx), ended(&good, true)));
+
+        // Stopping fails: the meeting is gone from the library.
+        let bad = e.start(cx);
+        cx.update(|cx| {
+            e.state.read(cx).library().delete_meeting(&bad).unwrap();
+            assert!(e.state.update(cx, |s, _| s.stop()).is_err());
+            e.ui.sync(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(captions::ended(cx), ended(&bad, false)));
+
+        let next = e.start(cx);
+        e.stop(cx);
+        cx.update(|cx| assert_eq!(captions::ended(cx), ended(&next, true)));
+    }
+
     /// A stop nobody asked for updates the UI like any other.
     #[gpui_kit::test]
     fn an_auto_stop_ends_the_live_view_and_the_captions(cx: &mut TestAppContext) {
@@ -390,7 +415,7 @@ mod tests {
         cx.run_until_parked();
         cx.update(|cx| {
             assert_eq!(shown_route(cx), Some(Route::Meeting(id.clone())));
-            assert_eq!(captions::ended(cx), Some(id));
+            assert_eq!(captions::ended(cx), Some(Ended { meeting: id, ok: true }));
         });
     }
 
@@ -427,7 +452,12 @@ mod tests {
             let events = e.state.update(cx, |s, _| s.poll());
             assert!(e.ui.apply(&events, cx).is_empty());
             assert!(matches!(e.ui.transcript().read(cx).status(), LiveStatus::Failed(r) if r.contains("turned off")));
+            assert!(!captions::is_open(cx), "nothing to caption");
+            // Asked for, they say why.
+            e.ui.toggle_captions(cx);
+            assert!(captions::is_open(cx));
         });
+        cx.run_until_parked();
         e.stop(cx);
     }
 }

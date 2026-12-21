@@ -183,11 +183,7 @@ impl LiveView {
     /// Shown instead of lines: preparing, listening, failed or not started.
     fn render_status(status: &LiveStatus, t: &Theme) -> Div {
         let row = h_flex().gap_2().text_sm().text_color(t.muted_foreground);
-        match status {
-            LiveStatus::Preparing => row.child(Spinner::new().xsmall()).child("Downloading speech model…"),
-            LiveStatus::Listening | LiveStatus::Idle => row.child("Listening…"),
-            LiveStatus::Failed(reason) => row.child(unavailable_copy(reason)),
-        }
+        row.when(*status == LiveStatus::Preparing, |d| d.child(Spinner::new().xsmall())).child(status_copy(status))
     }
 
     /// Notes under the header once lines exist: live transcript failed, translation hint.
@@ -306,6 +302,15 @@ pub(super) fn line_row(line: &Line, t: &Theme) -> Div {
         )
 }
 
+fn status_copy(status: &LiveStatus) -> String {
+    match status {
+        LiveStatus::Idle => "Starting live transcript…".into(),
+        LiveStatus::Preparing => "Downloading speech model…".into(),
+        LiveStatus::Listening => "Listening…".into(),
+        LiveStatus::Failed(reason) => unavailable_copy(reason),
+    }
+}
+
 fn unavailable_copy(reason: &str) -> String {
     format!("Live transcript unavailable: {reason}. Recording continues.")
 }
@@ -356,7 +361,15 @@ impl Render for LiveView {
 mod tests {
     use std::time::Duration;
 
-    use super::{RecorderStatus, status_text};
+    use super::{LiveStatus, RecorderStatus, status_copy, status_text};
+
+    #[test]
+    fn every_status_has_its_own_text() {
+        assert_eq!(status_copy(&LiveStatus::Idle), "Starting live transcript…");
+        assert_eq!(status_copy(&LiveStatus::Preparing), "Downloading speech model…");
+        assert_eq!(status_copy(&LiveStatus::Listening), "Listening…");
+        assert_eq!(status_copy(&LiveStatus::Failed("no model".into())), "Live transcript unavailable: no model. Recording continues.");
+    }
 
     #[test]
     fn status_text_shows_state_and_elapsed() {

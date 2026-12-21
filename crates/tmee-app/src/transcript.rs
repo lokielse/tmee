@@ -4,8 +4,9 @@
 //! Layout of `lines`: every final, sorted by `start_ms` (equal starts keep arrival order), then at
 //! most one partial per track. A track's `Final` removes that track's partial.
 //!
-//! Status: `SttFailed` without a track means nothing is transcribed (`Failed`); a single track
-//! failing only drops its partial, since the other track keeps listening.
+//! Status: `SttFailed` without a track, or for every track of the preset, means nothing is
+//! transcribed (`Failed`, for good). While another track keeps listening, a failed one only drops
+//! its partial.
 
 use tmee_core::live::LiveEvent;
 use tmee_model::live::{Segment, SegmentId, live_speaker};
@@ -45,12 +46,13 @@ pub struct TranscriptModel {
     /// `lines[..finals]` are finals, the rest partials.
     finals: usize,
     status: LiveStatus,
+    failed_tracks: Vec<TrackKind>,
     translation_hint: Option<String>,
 }
 
 impl TranscriptModel {
     pub fn new(preset: AudioPreset) -> Self {
-        TranscriptModel { preset, lines: Vec::new(), finals: 0, status: LiveStatus::Idle, translation_hint: None }
+        TranscriptModel { preset, lines: Vec::new(), finals: 0, status: LiveStatus::Idle, failed_tracks: Vec::new(), translation_hint: None }
     }
 
     /// The stored transcript of a meeting.
@@ -92,6 +94,8 @@ impl TranscriptModel {
     pub fn apply(&mut self, ev: &LiveEvent) -> bool {
         match ev {
             LiveEvent::Preparing => self.set_status(LiveStatus::Preparing),
+            // A track may fail before the pipeline says that it listens.
+            LiveEvent::Listening if matches!(self.status, LiveStatus::Failed(_)) => false,
             LiveEvent::Listening => self.set_status(LiveStatus::Listening),
             LiveEvent::Partial { track, text, start_ms } => {
                 if let Some(i) = self.partial_index(*track) {
@@ -123,6 +127,8 @@ impl TranscriptModel {
                 true
             }
             LiveEvent::Translated { id, text } => {
+                // It works (again).
+                let hinted = self.translation_hint.take().is_some();
                 // Translations follow their final closely: search from the newest line.
                 let key = LineKey::Segment(id.clone());
                 match self.lines[..self.finals].iter_mut().rev().find(|l| l.key == key) {
@@ -130,10 +136,21 @@ impl TranscriptModel {
                         l.translation = Some(text.clone());
                         true
                     }
-                    None => false,
+                    None => hinted,
                 }
             }
-            LiveEvent::SttFailed { track: Some(track), .. } => self.remove_partial(*track),
+            LiveEvent::SttFailed { track: Some(track), reason } => {
+                if !self.failed_tracks.contains(track) {
+                    self.failed_tracks.push(*track);
+                }
+                let removed = self.remove_partial(*track);
+                let expected: &[TrackKind] = match self.preset {
+                    AudioPreset::SystemAndMic => &[TrackKind::System, TrackKind::Mic],
+                    AudioPreset::MicOnly => &[TrackKind::Mic],
+                };
+                let all = expected.iter().all(|t| self.failed_tracks.contains(t));
+                (all && self.set_status(LiveStatus::Failed(reason.clone()))) || removed
+            }
             LiveEvent::SttFailed { track: None, reason } => {
                 self.lines.truncate(self.finals);
                 self.set_status(LiveStatus::Failed(reason.clone()))

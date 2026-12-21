@@ -24,8 +24,8 @@
 //! Main thread: every `AppState` method may run on the UI's main thread, so none of them calls
 //! into the Translation framework (which answers through the main queue and would hang there).
 //! The translator is created lazily by the pipeline's translation thread on its first sentence
-//! (`LazyTranslator`); when that fails, every `translate` returns the error and the pipeline
-//! reports it once as `TranslationUnavailable`.
+//! (`LazyTranslator`); when that fails, the translator is unavailable for the whole recording and
+//! the pipeline reports it as `TranslationUnavailable`.
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -169,6 +169,11 @@ struct LazyTranslator {
 }
 
 impl Translator for LazyTranslator {
+    /// Not once `translate` found that it cannot be made, or the one made is gone.
+    fn is_unavailable(&self) -> bool {
+        self.made.get().is_some_and(|m| m.as_ref().map_or(true, |t| t.is_unavailable()))
+    }
+
     fn translate(&self, text: &str) -> std::result::Result<String, String> {
         match self.made.get_or_init(|| self.live.translator(&self.from, &self.to)) {
             Ok(t) => t.translate(text),
@@ -200,6 +205,8 @@ pub struct AppState {
     /// The recording started last, whose live events are forwarded.
     newest: Option<MeetingId>,
     finishing: Vec<Finishing>,
+    /// The last recording whose stop failed.
+    failed_stop: Option<MeetingId>,
     warnings: Vec<HealthWarning>,
     pending: Vec<AppEvent>,
 }
@@ -217,6 +224,7 @@ impl AppState {
             active: None,
             newest: None,
             finishing: Vec::new(),
+            failed_stop: None,
             warnings: Vec::new(),
             pending: Vec::new(),
         }
@@ -400,6 +408,7 @@ impl AppState {
                 Ok(id)
             }
             Err(e) => {
+                self.failed_stop = Some(meeting.clone());
                 self.push_finishing(meeting, None, live);
                 Err(e.into())
             }
@@ -410,6 +419,11 @@ impl AppState {
         if events.is_some() || live.is_some() {
             self.finishing.push(Finishing { meeting, events, live });
         }
+    }
+
+    /// Stopping this meeting, the last one recorded, ended with an error.
+    pub fn stop_failed(&self, meeting: &MeetingId) -> bool {
+        self.failed_stop.as_ref() == Some(meeting)
     }
 
     pub fn status(&self) -> RecorderStatus {
@@ -490,6 +504,7 @@ impl AppState {
                 Err(e) => {
                     eprintln!("tmee: recording stopped itself with an error: {e}");
                     out.push(AppEvent::StopFailed(e.to_string()));
+                    self.failed_stop = Some(meeting.clone());
                     self.push_finishing(meeting, None, live);
                 }
             }
@@ -631,4 +646,65 @@ pub fn quit_ready(status: RecorderStatus, finishing: bool, waited: Duration) -> 
 pub fn format_elapsed(d: Duration) -> String {
     let s = d.as_secs();
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{:02}:{:02}", s / 60, s % 60) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tmee_model::fake::FakeStt;
+
+    use super::*;
+
+    /// Makes one translator (or fails to), which works until `dead`.
+    struct Factory {
+        made: std::result::Result<Arc<Mortal>, String>,
+    }
+
+    #[derive(Default)]
+    struct Mortal {
+        dead: AtomicBool,
+    }
+
+    impl Translator for Mortal {
+        fn translate(&self, text: &str) -> std::result::Result<String, String> {
+            if self.is_unavailable() { Err("dead".into()) } else { Ok(text.into()) }
+        }
+        fn is_unavailable(&self) -> bool {
+            self.dead.load(Ordering::SeqCst)
+        }
+    }
+
+    impl LiveFactory for Factory {
+        fn stt(&self) -> Arc<dyn SttEngine> {
+            Arc::new(FakeStt::new())
+        }
+        fn translator(&self, _: &str, _: &str) -> std::result::Result<Arc<dyn Translator>, String> {
+            self.made.clone().map(|t| t as Arc<dyn Translator>)
+        }
+        fn preferred_language(&self) -> String {
+            "zh-Hans".into()
+        }
+    }
+
+    fn lazy(made: std::result::Result<Arc<Mortal>, String>) -> LazyTranslator {
+        LazyTranslator { live: Arc::new(Factory { made }), from: "en".into(), to: "zh-Hans".into(), made: OnceLock::new() }
+    }
+
+    #[test]
+    fn a_lazy_translator_that_cannot_be_made_is_unavailable() {
+        let t = lazy(Err("Download Chinese".into()));
+        assert!(!t.is_unavailable(), "not tried yet");
+        assert_eq!(t.translate("hi"), Err("Download Chinese".into()));
+        assert!(t.is_unavailable());
+    }
+
+    #[test]
+    fn a_lazy_translator_is_as_available_as_the_one_it_made() {
+        let made = Arc::<Mortal>::default();
+        let t = lazy(Ok(made.clone()));
+        assert!(t.translate("hi").is_ok() && !t.is_unavailable());
+        made.dead.store(true, Ordering::SeqCst);
+        assert!(t.translate("hi").is_err() && t.is_unavailable());
+    }
 }

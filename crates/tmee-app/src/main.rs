@@ -337,7 +337,11 @@ mod app {
                 let name = language_label(&locale);
                 match result {
                     Ok(()) => notify_model(&locale, &format!("{name} is ready")),
-                    Err(e) => notify_model(&locale, &format!("Tmee couldn't download the {name} speech model. {e}")),
+                    Err(e) => {
+                        eprintln!("tmee: speech model {locale}: {e}");
+                        let body = format!("Tmee couldn't download the {name} speech model. Check your internet connection, then pick the language again.");
+                        notify_model(&locale, &body);
+                    }
                 }
             }
         }

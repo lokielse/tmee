@@ -52,6 +52,20 @@ fn line_style() -> LineStyle {
     }
 }
 
+/// How the recording the panel showed ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ended {
+    pub meeting: MeetingId,
+    /// `false`: stopping it failed, so parts may be missing.
+    pub ok: bool,
+}
+
+impl Ended {
+    fn copy(&self) -> &'static str {
+        if self.ok { "Recording saved" } else { "Recording stopped with an error" }
+    }
+}
+
 type OnBounds = Rc<dyn Fn([f32; 4], &mut App)>;
 type OnOpenMeeting = Rc<dyn Fn(MeetingId, &mut App)>;
 type OnShowMain = Rc<dyn Fn(&mut App)>;
@@ -60,7 +74,7 @@ enum Slot {
     Closed,
     /// `open_window` was called and has not finished yet. Set meanwhile: `ended`, a later
     /// `open`'s model and callbacks (`latest`), and `close`.
-    Opening { ended: Option<MeetingId>, latest: Option<(Entity<TranscriptModel>, Callbacks)>, closed: bool },
+    Opening { ended: Option<Ended>, latest: Option<(Entity<TranscriptModel>, Callbacks)>, closed: bool },
     Open(AnyWindowHandle, WeakEntity<CaptionsView>),
 }
 
@@ -217,24 +231,24 @@ pub fn is_open(_cx: &App) -> bool {
     })
 }
 
-/// `Some(meeting)`: the recording ended and was saved; the panel shows "Recording saved · Open
-/// transcript", which opens `meeting` through `on_open_meeting`. `None` hides that footer again
-/// (a new recording started).
-pub fn set_ended(meeting: Option<MeetingId>, cx: &mut App) {
+/// `Some`: the recording ended; the panel shows "Recording saved" (or that it stopped with an
+/// error) and "Open transcript", which opens the meeting through `on_open_meeting`. `None` hides
+/// that footer again (a new recording started).
+pub fn set_ended(how: Option<Ended>, cx: &mut App) {
     if let Some((_, view)) = open_view() {
-        view.update(cx, |v, cx| v.set_ended(meeting, cx));
+        view.update(cx, |v, cx| v.set_ended(how, cx));
         return;
     }
     PANEL.with(|p| {
         if let Slot::Opening { ended, .. } = &mut *p.borrow_mut() {
-            *ended = meeting;
+            *ended = how;
         }
     });
 }
 
-/// The meeting whose "Recording saved" footer the open panel shows.
+/// What the footer of the open panel is about.
 #[cfg(test)]
-pub(crate) fn ended(cx: &App) -> Option<MeetingId> {
+pub(crate) fn ended(cx: &App) -> Option<Ended> {
     open_view().and_then(|(_, v)| v.read(cx).ended.clone())
 }
 
@@ -283,7 +297,7 @@ struct Callbacks {
 pub struct CaptionsView {
     model: Entity<TranscriptModel>,
     callbacks: Callbacks,
-    ended: Option<MeetingId>,
+    ended: Option<Ended>,
     /// Hovered: the controls show and every line scrolls (`list`); otherwise the latest lines.
     hovered: bool,
     list: ListSync,
@@ -316,8 +330,8 @@ impl CaptionsView {
         cx.notify();
     }
 
-    fn set_ended(&mut self, meeting: Option<MeetingId>, cx: &mut Context<Self>) {
-        self.ended = meeting;
+    fn set_ended(&mut self, how: Option<Ended>, cx: &mut Context<Self>) {
+        self.ended = how;
         cx.notify();
     }
 
@@ -492,15 +506,15 @@ impl Render for CaptionsView {
                         .child(Self::link("translation-settings", "Open Settings", |cx| cx.open_url(TRANSLATION_SETTINGS_URL))),
                 )
             })
-            .when_some(self.ended.clone(), |d, id| {
+            .when_some(self.ended.clone(), |d, ended| {
                 d.child(
                     Self::note()
                         .mt(px(10.0))
                         .pt(px(9.0))
                         .justify_between()
                         .text_color(WHITE.opacity(0.7))
-                        .child("Recording saved")
-                        .child(Self::link("open-transcript", "Open transcript", move |cx| on_open_meeting(id.clone(), cx))),
+                        .child(ended.copy())
+                        .child(Self::link("open-transcript", "Open transcript", move |cx| on_open_meeting(ended.meeting.clone(), cx))),
                 )
             })
             .when(self.hovered, |d| {
@@ -520,7 +534,13 @@ impl Render for CaptionsView {
 
 #[cfg(test)]
 mod tests {
-    use super::unavailable_copy;
+    use super::{Ended, MeetingId, unavailable_copy};
+
+    #[test]
+    fn a_failed_stop_is_not_called_saved() {
+        let copy = |ok| Ended { meeting: MeetingId("m".into()), ok }.copy();
+        assert_eq!((copy(true), copy(false)), ("Recording saved", "Recording stopped with an error"));
+    }
 
     #[test]
     fn unavailable_copy_says_recording_continues() {
