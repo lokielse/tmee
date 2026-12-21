@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/lokielse/tmee/compare/v0.1.0...v0.2.0) (2026-12-21)
+
+
+### Features
+
+* add an app icon ([#5](https://github.com/lokielse/tmee/issues/5)) ([08b988e](https://github.com/lokielse/tmee/commit/08b988ea938810733bcf50326f5d938259c11bc7))
+
 ## 0.1.0 (2026-12-21)
 
 
