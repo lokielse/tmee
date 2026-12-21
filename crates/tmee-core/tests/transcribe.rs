@@ -130,3 +130,14 @@ fn text_is_trimmed_and_blank_finals_are_dropped() {
     assert_eq!(transcribe_meeting(&l, &id, &stt, "en-US", None).unwrap(), 1);
     assert_eq!(texts(&l, &id), ["Hello."]);
 }
+
+#[test]
+fn a_track_without_text_keeps_its_old_segments_when_the_other_has_text() {
+    let (_d, l, id) = setup();
+    l.replace_segments(&id, &[segment(&id, TrackKind::System, 100, "old system"), segment(&id, TrackKind::Mic, 200, "old mic")]).unwrap();
+    for nothing in [vec![], vec![upd("  ", 0.0, 1.0)]] {
+        let stt = FakeStt::new().file_result_for("system.m4a", Ok(nothing)).file_result_for("mic.m4a", Ok(vec![upd("new mic", 1.0, 2.0)]));
+        assert_eq!(transcribe_meeting(&l, &id, &stt, "en-US", None), Ok(1));
+        assert_eq!(texts(&l, &id), ["old system", "new mic"]);
+    }
+}
