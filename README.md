@@ -1,4 +1,6 @@
-# tmee
+<img src="macos/bundle/AppIcon.svg" width="112" alt="">
+
+# Tmee
 
 A menu bar app for macOS that records meetings, shows a live transcript with translation and
 summarizes them with the AI service of your choice. Speech recognition and translation run on your

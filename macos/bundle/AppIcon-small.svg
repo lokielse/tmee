@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- AppIcon.svg with fewer and thicker bars, for 16 and 32 pixels. After a change, run scripts/make-icon.sh. -->
+  <defs>
+    <linearGradient id="ground" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FF7B5C"/>
+      <stop offset="1" stop-color="#DB3829"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="190" fill="url(#ground)"/>
+  <g fill="#fff">
+    <rect x="224" y="264" width="576" height="128" rx="64"/>
+    <rect x="448" y="440" width="128" height="336" rx="64"/>
+    <rect x="272" y="440" width="112" height="144" rx="56"/>
+    <rect x="640" y="440" width="112" height="144" rx="56"/>
+  </g>
+</svg>
