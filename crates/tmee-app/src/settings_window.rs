@@ -155,7 +155,7 @@ impl SettingsView {
                 }
             }),
             cx.observe(&state, |_, _, cx| cx.notify()),
-            window.observe_window_appearance(|window, cx| sync_theme(window, cx)),
+            window.observe_window_appearance(sync_theme),
         ];
         let mut v = SettingsView { state, ai, lib, tab, page: Page::List, user_name, agents: HashMap::new(), error: None, _subscriptions: subscriptions };
         v.check_agents(cx);

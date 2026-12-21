@@ -56,7 +56,7 @@ fn deps(cx: &mut TestAppContext, backend: FakeAi) -> T {
     T { dir, backend, deps }
 }
 
-fn window<'a>(cx: &'a mut TestAppContext, backend: FakeAi) -> (T, Entity<SettingsView>, &'a mut VisualTestContext) {
+fn window(cx: &mut TestAppContext, backend: FakeAi) -> (T, Entity<SettingsView>, &mut VisualTestContext) {
     cx.update(gpui_kit::init);
     let t = deps(cx, backend);
     let d = t.deps.clone();
@@ -317,7 +317,7 @@ fn templates_are_copied_edited_and_deleted(cx: &mut TestAppContext) {
     cx.update(|window, cx| name.update(cx, |i, cx| i.set_value("Mine", window, cx)));
     e.update(cx, |e, cx| e.save(cx));
     cx.run_until_parked();
-    assert_eq!(lib.templates().unwrap(), [copy.clone()]);
+    assert_eq!(lib.templates().unwrap(), std::slice::from_ref(&copy));
     assert!(is_list(&view, cx));
     view.update(cx, |v, cx| v.show(Tab::Templates, cx));
     cx.run_until_parked();

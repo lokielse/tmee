@@ -72,6 +72,7 @@ pub(super) fn choice_label(p: &ProviderConfig) -> SharedString {
     if model.is_empty() { p.name.clone().into() } else { format!("{} · {model}", p.name).into() }
 }
 
+#[allow(clippy::large_enum_variant)] // Emitted once per click.
 pub(super) enum EditorEvent {
     /// With the key, if one was typed.
     Save(ProviderConfig, Option<ApiKey>),

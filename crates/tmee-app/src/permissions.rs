@@ -166,7 +166,7 @@ pub fn open(show_screen: bool, cx: &mut App) {
     cx.activate(true);
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
         sync_theme(window, cx);
-        let appearance = window.observe_window_appearance(|window, cx| sync_theme(window, cx));
+        let appearance = window.observe_window_appearance(sync_theme);
         cx.new(|_| PermissionsView { show_screen, _appearance: appearance })
     });
     cx.spawn(async move |_| {

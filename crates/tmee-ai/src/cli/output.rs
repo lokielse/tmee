@@ -55,6 +55,7 @@ impl Failure {
 }
 
 /// Follows an agent's stdout.
+#[allow(clippy::large_enum_variant)] // One per run, never stored in bulk.
 pub(crate) enum Reader {
     Claude { lines: Lines, text: String, model: Option<String>, result: Option<Value>, failure: Failure },
     Antigravity,

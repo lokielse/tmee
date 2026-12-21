@@ -196,8 +196,7 @@ mod app {
                 }
                 library_window::stop_summaries(cx);
                 // CLI agents run on their own when Tmee is gone; this is enough to end them.
-                let moment = cx.background_executor().timer(Duration::from_millis(100));
-                async move { moment.await }
+                cx.background_executor().timer(Duration::from_millis(100))
             })
             .detach();
 
@@ -506,8 +505,14 @@ mod app {
                     self.start(cx);
                     Ok(())
                 }
-                MenuAction::Pause => Ok(self.state.update(cx, |s, _| s.pause())),
-                MenuAction::Resume => Ok(self.state.update(cx, |s, _| s.resume())),
+                MenuAction::Pause => {
+                    self.state.update(cx, |s, _| s.pause());
+                    Ok(())
+                }
+                MenuAction::Resume => {
+                    self.state.update(cx, |s, _| s.resume());
+                    Ok(())
+                }
                 MenuAction::Stop => {
                     let r = self.stop(cx);
                     if let Err(e) = &r {
