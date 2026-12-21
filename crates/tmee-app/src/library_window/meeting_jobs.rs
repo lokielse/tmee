@@ -44,18 +44,20 @@ pub(super) enum Work {
     Translating,
 }
 
+/// What a note is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum About {
+    Transcription,
+    Translation,
+    /// A translation language to download: System Settings can fix it.
+    TranslationLanguage,
+}
+
 /// What the last job left to tell the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Note {
     pub text: String,
-    /// System Settings can fix it (a translation language to download).
-    pub settings: bool,
-}
-
-impl Note {
-    fn new(text: impl Into<String>) -> Note {
-        Note { text: text.into(), settings: false }
-    }
+    pub about: About,
 }
 
 enum Job {
@@ -83,9 +85,9 @@ pub(super) fn note(id: &MeetingId, cx: &App) -> Option<Note> {
     }
 }
 
-/// Forgets what the last job reported, once it no longer applies.
-pub(super) fn clear_note(id: &MeetingId, cx: &mut App) {
-    if note(id, cx).is_some() {
+/// Forgets what the last translation reported, once nothing is left to translate.
+pub(super) fn clear_translation_note(id: &MeetingId, cx: &mut App) {
+    if note(id, cx).is_some_and(|n| n.about != About::Transcription) {
         finish_job(id, None, cx);
     }
 }
@@ -114,9 +116,10 @@ pub(super) fn start_transcription(lib: &Library, id: &MeetingId, cx: &mut App) {
         return;
     }
     let Some(services) = cx.try_global::<Services>().cloned() else { return };
+    let failed = |e: String| Note { text: format!("Couldn't transcribe this recording: {e}"), about: About::Transcription };
     let meeting = match lib.meeting(id) {
         Ok(m) => m,
-        Err(e) => return finish_job(id, Some(Note::new(format!("Couldn't transcribe this recording: {e}"))), cx),
+        Err(e) => return finish_job(id, Some(failed(e.to_string())), cx),
     };
     let (locale, to) = languages(&meeting, &services);
     let stt = services.live.stt();
@@ -145,12 +148,16 @@ pub(super) fn start_transcription(lib: &Library, id: &MeetingId, cx: &mut App) {
         }
         cx.update(|cx| {
             let note = match result {
-                Ok(0) => Some("No speech was found in this recording.".to_owned()),
+                Ok(0) => {
+                    let kept = lib.segments(&id).is_ok_and(|s| !s.is_empty());
+                    let text = if kept { "No speech was found, so the current transcript was kept." } else { "No speech was found in this recording." };
+                    Some(Note { text: text.into(), about: About::Transcription })
+                }
                 Ok(_) => None,
-                Err(e) => Some(format!("Couldn't transcribe this recording: {e}")),
+                Err(e) => Some(failed(e)),
             };
             let transcribed = note.is_none();
-            finish_job(&id, note.map(Note::new), cx);
+            finish_job(&id, note, cx);
             if transcribed {
                 start_translation(&lib, &id, cx);
             }
@@ -183,14 +190,14 @@ pub(super) fn start_translation(lib: &Library, id: &MeetingId, cx: &mut App) {
 
 /// Blocking, and the Translation framework hangs on the main thread.
 fn translate(lib: &Library, m: &Meeting, id: &MeetingId, live: &dyn LiveFactory, from: &str, to: &str) -> Result<(), Note> {
-    let failed = |e: tmee_store::Error| Note::new(format!("Couldn't translate this transcript: {e}"));
-    let translator = live.translator(from, to).map_err(|text| Note { text, settings: true })?;
+    let failed = |e: tmee_store::Error| Note { text: format!("Couldn't translate this transcript: {e}"), about: About::Translation };
+    let translator = live.translator(from, to).map_err(|text| Note { text, about: About::TranslationLanguage })?;
     if m.translate_to.as_deref() != Some(to) {
         lib.set_meeting_languages(id, from, Some(to)).map_err(failed)?;
     }
     let filled = translate_missing(lib, id, &*translator).map_err(failed)?;
     if filled == 0 && lib.segments(id).map_err(failed)?.iter().any(|s| s.translation.is_none()) {
-        return Err(Note::new("Couldn't translate this transcript."));
+        return Err(Note { text: "Couldn't translate this transcript.".into(), about: About::Translation });
     }
     lib.write_transcript_json(id).map_err(failed)
 }

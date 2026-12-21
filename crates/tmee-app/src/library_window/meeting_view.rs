@@ -16,7 +16,7 @@ use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tmee_capture::macos::player::Player;
@@ -25,7 +25,7 @@ use tmee_store::{Library, Meeting};
 
 use super::live_view::{LiveView, line_row};
 use super::meeting_jobs::{
-    Finishing, Jobs, Note, Services, Work, clear_note, is_finishing, note, running, start_transcription, start_translation, wants_translation,
+    About, Finishing, Jobs, Note, Services, Work, clear_translation_note, is_finishing, note, running, start_transcription, start_translation, wants_translation,
 };
 use super::transcript_list::ListSync;
 use super::{duration_label, started_at_label};
@@ -117,6 +117,14 @@ enum PlayerState {
     Opening,
     Ready(Box<dyn Playback>),
     Failed(String),
+}
+
+fn work_label(work: Work) -> &'static str {
+    match work {
+        Work::Preparing => "Preparing the speech model…",
+        Work::Transcribing => "Transcribing…",
+        Work::Translating => "Translating…",
+    }
 }
 
 /// The back button was clicked.
@@ -276,15 +284,15 @@ impl MeetingView {
         self.current = self.model.line_at(self.position_ms);
     }
 
-    /// Fills in missing translations, once per visit; drops the last job's note when none are
-    /// wanted or missing (any more).
+    /// Fills in missing translations, once per visit; drops the last translation's note when
+    /// none are wanted or missing (any more).
     fn translate_once(&mut self, cx: &mut Context<Self>) {
         let Some(meeting) = &self.meeting else { return };
         if self.model.lines().is_empty() || self.busy(cx) {
             return;
         }
         if self.model.lines().iter().all(|l| l.translation.is_some()) || !wants_translation(meeting, cx) {
-            return clear_note(&self.id, cx);
+            return clear_translation_note(&self.id, cx);
         }
         if self.translated {
             return;
@@ -293,10 +301,32 @@ impl MeetingView {
         self.translated = running(&self.id, cx).is_some();
     }
 
+    /// Engines are there, the meeting is saved and no job runs for it.
+    fn can_transcribe(&self, cx: &App) -> bool {
+        cx.has_global::<Services>() && !self.busy(cx) && running(&self.id, cx).is_none()
+    }
+
     fn transcribe(&mut self, cx: &mut Context<Self>) {
-        if !self.busy(cx) {
+        if self.can_transcribe(cx) {
             start_transcription(&self.lib, &self.id, cx);
         }
+    }
+
+    /// Asks before replacing the transcript with a new one.
+    fn confirm_transcribe_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .confirm()
+                .title("Transcribe this recording again?")
+                .description("The current transcript and its translation are replaced.")
+                .ok_text("Transcribe again")
+                .on_ok(move |_, _, cx| {
+                    let _ = this.update(cx, |v, cx| v.transcribe(cx));
+                    true
+                })
+        });
     }
 
     // ---- playback ----
@@ -328,6 +358,16 @@ impl MeetingView {
             let opened = cx.background_spawn(async move { open(&tracks) }).await;
             let _ = this.update(cx, |v, cx| v.opened(opened, cx));
         }));
+    }
+
+    /// Tries again to open the player, with the files the meeting has now.
+    fn retry_player(&mut self, cx: &mut Context<Self>) {
+        let failed = std::mem::replace(&mut self.player, PlayerState::Waiting);
+        self.reload(self.folder.clone(), cx);
+        // The meeting could not be read: it can be tried again.
+        if self.error.is_some() && matches!(self.player, PlayerState::Waiting) {
+            self.player = failed;
+        }
     }
 
     fn opened(&mut self, opened: Result<Box<dyn Playback>, String>, cx: &mut Context<Self>) {
@@ -474,7 +514,10 @@ impl MeetingView {
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
-        let translating = running(&self.id, cx) == Some(Work::Translating);
+        let has_lines = !self.model.lines().is_empty();
+        // Without lines the page itself says so.
+        let working = running(&self.id, cx).filter(|w| has_lines || *w == Work::Translating).map(work_label);
+        let can_transcribe = self.can_transcribe(cx);
         let (title, meta) = match &self.meeting {
             Some(m) => (m.title.clone(), meta_line(m, language_name)),
             None => Default::default(),
@@ -496,14 +539,33 @@ impl MeetingView {
                     .text_color(t.primary)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(Back))),
             )
-            .child(div().mt_1().w_full().truncate().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(
+                h_flex()
+                    .mt_1()
+                    .w_full()
+                    .gap_3()
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(title))
+                    .when(has_lines, |d| {
+                        d.child(
+                            div().flex_none().debug_selector(|| "transcribe-again".into()).child(
+                                Button::new("transcribe-again")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Transcribe again")
+                                    .tooltip("Replace the transcript with a new one made from the recording")
+                                    .disabled(!can_transcribe)
+                                    .on_click(cx.listener(|v, _, window, cx| v.confirm_transcribe_again(window, cx))),
+                            ),
+                        )
+                    }),
+            )
             .child(
                 h_flex()
                     .gap_2()
                     .text_xs()
                     .text_color(t.muted_foreground)
                     .child(meta)
-                    .when(translating, |d| d.child(Spinner::new().xsmall()).child("Translating…")),
+                    .when_some(working, |d, label| d.child(Spinner::new().xsmall()).child(label)),
             )
     }
 
@@ -520,8 +582,7 @@ impl MeetingView {
             return body.child("Still being saved…");
         }
         match running(&self.id, cx) {
-            Some(Work::Preparing) => body.child(working("Preparing the speech model…")),
-            Some(_) => body.child(working("Transcribing…")),
+            Some(work) => body.child(working(work_label(work))),
             None => body
                 .child("No transcript yet")
                 .when_some(note, |d, n| d.child(div().max_w(px(360.0)).text_center().text_xs().child(n.text)))
@@ -530,7 +591,7 @@ impl MeetingView {
                         .primary()
                         .small()
                         .label("Transcribe")
-                        .disabled(!cx.has_global::<Services>())
+                        .disabled(!self.can_transcribe(cx))
                         .on_click(cx.listener(|v, _, _, cx| v.transcribe(cx))),
                 ),
         }
@@ -572,7 +633,7 @@ impl MeetingView {
                             .outline()
                             .xsmall()
                             .label("Try again")
-                            .on_click(cx.listener(|v, _, _, cx| v.open_player(v.tracks.clone(), cx))),
+                            .on_click(cx.listener(|v, _, _, cx| v.retry_player(cx))),
                     ),
                 );
             }
@@ -647,7 +708,7 @@ impl Render for MeetingView {
             page.child(self.render_empty(note, cx))
         } else {
             let (hint, mut problem) = match note {
-                Some(n) if n.settings => (Some(n.text), None),
+                Some(n) if n.about == About::TranslationLanguage => (Some(n.text), None),
                 n => (None, n.map(|n| n.text)),
             };
             if self.error.is_some() {
@@ -856,13 +917,13 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use gpui_kit::component::Root;
+    use gpui_kit::component::{Root, WindowExt as _};
     use gpui_kit::{AppContext as _, Entity, ListOffset, TestAppContext, VisualTestContext, px};
     use tmee_model::{AudioPreset, FolderId, MeetingId, MeetingStatus, TrackKind};
     use tmee_store::{Library, Meeting};
 
     use super::test_support::*;
-    use super::super::meeting_jobs::{Note, Services, Work, languages, note, running, set_finishing};
+    use super::super::meeting_jobs::{About, Note, Services, Work, languages, note, running, set_finishing};
     use super::{MeetingView, PlayerState, language_name, meta_line, skip, started_at_label};
 
     fn a_meeting(language: Option<&str>, translate_to: Option<&str>) -> Meeting {
@@ -1026,7 +1087,7 @@ mod tests {
         let (view, cx) = page(cx, &lib, &id, &Arc::default());
         reload(&view, cx);
         assert_eq!(engines.translators.load(Ordering::SeqCst), 1);
-        assert_eq!(cx.update(|_, cx| note(&id, cx)), Some(Note { text: "Download Chinese".into(), settings: true }));
+        assert_eq!(cx.update(|_, cx| note(&id, cx)), Some(Note { text: "Download Chinese".into(), about: About::TranslationLanguage }));
 
         // The next visit tries again.
         cx.update(|_, cx| cx.set_global(services(&Arc::default())));
@@ -1239,6 +1300,94 @@ mod tests {
         cx.simulate_click(retry.center(), Default::default());
         cx.run_until_parked();
         view.read_with(cx, |v, _| assert!(matches!(v.player, PlayerState::Ready(_))));
+    }
+
+    /// The files were swapped since the page read them.
+    #[gpui_kit::test]
+    fn trying_again_opens_the_current_files(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        let players = Arc::<Players>::default();
+        *players.fail.lock().unwrap() = Some("no such file".into());
+        let (view, cx) = page(cx, &lib, &id, &players);
+        lib.update_track_file(&id, TrackKind::System, "system.m4a").unwrap();
+        *players.fail.lock().unwrap() = None;
+        let retry = cx.debug_bounds("retry-player").expect("drawn");
+        cx.simulate_click(retry.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(players.opened.lock().unwrap()[1..], [vec![(lib.meeting_dir(&id).join("system.m4a"), 0)]]);
+        view.read_with(cx, |v, _| assert!(matches!(v.player, PlayerState::Ready(_))));
+    }
+
+    /// Clicks "Transcribe again"; `true` when it asks.
+    fn ask_again(cx: &mut VisualTestContext) -> bool {
+        let button = cx.debug_bounds("transcribe-again").expect("drawn");
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.has_active_dialog(cx))
+    }
+
+    #[gpui_kit::test]
+    fn a_transcript_can_be_replaced_after_asking(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        add_lines(&lib, &id, 1);
+        let engines = Arc::new(Engines::default());
+        cx.update(|cx| cx.set_global(services(&engines)));
+        let (view, cx) = page(cx, &lib, &id, &Arc::default());
+
+        assert!(ask_again(cx));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!((engines.files.load(Ordering::SeqCst), texts(&view, cx).len()), (0, 1), "cancelled");
+
+        assert!(ask_again(cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(engines.files.load(Ordering::SeqCst), 1);
+        assert_eq!(texts(&view, cx), [("one".to_owned(), Some("[zh] one".to_owned())), ("two".to_owned(), Some("[zh] two".to_owned()))]);
+    }
+
+    #[gpui_kit::test]
+    fn transcribing_again_waits_for_running_work(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        add_lines(&lib, &id, 1);
+        cx.update(|cx| {
+            cx.set_global(services(&Arc::default()));
+            set_finishing(vec![id.clone()], cx);
+        });
+        let (view, cx) = page(cx, &lib, &id, &Arc::default());
+        assert!(!ask_again(cx), "still being saved");
+        cx.update(|_, cx| set_finishing(Vec::new(), cx));
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            assert!(v.can_transcribe(cx));
+            v.transcribe(cx);
+            assert!(!v.can_transcribe(cx), "a job runs");
+        });
+        cx.run_until_parked();
+        assert!(ask_again(cx));
+    }
+
+    /// The old lines stay, and so does the reason, although nothing is left to translate.
+    #[gpui_kit::test]
+    fn a_failed_second_transcription_is_explained(cx: &mut TestAppContext) {
+        for (engines, expected) in [
+            (Engines { no_model: true, ..Default::default() }, "Couldn't transcribe this recording: no network"),
+            (Engines { silent: true, ..Default::default() }, "No speech was found, so the current transcript was kept."),
+        ] {
+            let (_d, lib) = library();
+            let id = meeting(&lib, MeetingStatus::Ready);
+            add_lines(&lib, &id, 2);
+            cx.update(|cx| cx.set_global(services(&Arc::new(engines))));
+            let (view, cx) = page(cx, &lib, &id, &Arc::default());
+            view.update(cx, |v, cx| v.transcribe(cx));
+            cx.run_until_parked();
+            reload(&view, cx);
+            assert_eq!(texts(&view, cx).len(), 2);
+            assert_eq!(cx.update(|_, cx| note(&id, cx)).map(|n| n.text), Some(expected.to_owned()));
+        }
     }
 
     #[gpui_kit::test]
