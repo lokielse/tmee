@@ -19,8 +19,6 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use objc2::AnyThread as _;
-use objc2_foundation::{NSLocale, NSString};
 use tmee_capture::macos::player::Player;
 use tmee_model::{AudioPreset, MeetingId, MeetingStatus, TrackKind};
 use tmee_store::{Library, Meeting};
@@ -32,6 +30,7 @@ use super::meeting_jobs::{
 use super::transcript_list::ListSync;
 use super::{duration_label, started_at_label};
 use crate::app_state::format_elapsed;
+use crate::menu_model::language_label;
 use crate::transcript::TranscriptModel;
 
 const POLL: Duration = Duration::from_millis(100);
@@ -58,16 +57,14 @@ pub fn skip(position_ms: i64, delta_ms: i64, duration_ms: i64) -> i64 {
     position_ms.saturating_add(delta_ms).clamp(0, duration_ms.max(0))
 }
 
-/// English name of a BCP 47 language without its region: "English", "Chinese, Simplified". Only
-/// Foundation, so quick and safe on the main thread.
+/// English name of a BCP 47 language without its region: "English", "Chinese, Simplified".
 fn language_name(id: &str) -> String {
     let mut parts = id.split(['-', '_']);
     let mut short = parts.next().unwrap_or_default().to_owned();
     if let Some(script) = parts.next().filter(|p| p.len() == 4) {
         short += &format!("-{script}");
     }
-    let english = NSLocale::initWithLocaleIdentifier(NSLocale::alloc(), &NSString::from_str("en"));
-    english.localizedStringForLocaleIdentifier(&NSString::from_str(&short)).to_string()
+    language_label(&short)
 }
 
 // ---- playback ----

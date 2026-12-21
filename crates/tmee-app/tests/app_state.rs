@@ -585,6 +585,26 @@ fn finishing_waits_for_transcript() {
     assert!(app.finishing_meetings().is_empty());
 }
 
+/// Without a meeting id in `AppEvent::Live`, an older meeting's events would end up in the newest
+/// recording's transcript.
+#[test]
+fn only_the_newest_recordings_live_events_are_forwarded() {
+    let mut e = env();
+    e.live.stt = Arc::new(FakeStt::new().slow_finish(Duration::from_millis(300)));
+    let mut app = app(&e);
+    let mut record = || {
+        app.start_recording().unwrap();
+        poll_until(&mut app, |evs| live_events(evs).contains(&&LiveEvent::Listening));
+        app.stop().unwrap()
+    };
+    let (first, second) = (record(), record());
+    let events = poll_until_settled(&mut app);
+    for id in [first, second] {
+        assert!(events.contains(&AppEvent::TranscriptSaved(id)), "events: {events:?}");
+    }
+    assert_eq!(live_events(&events).iter().filter(|l| ***l == LiveEvent::Saved).count(), 1, "events: {events:?}");
+}
+
 #[test]
 fn old_settings_file_loads_with_new_defaults() {
     let e = env();

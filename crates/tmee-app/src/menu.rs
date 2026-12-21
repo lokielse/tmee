@@ -14,18 +14,25 @@ use objc2_app_kit::{NSControlStateValueOff, NSControlStateValueOn, NSEventModifi
 use objc2_foundation::NSString;
 use tmee_app::app_state::RecorderStatus;
 pub use tmee_app::menu_action::MenuAction;
-use tmee_app::settings::{CaptureTargetRef, Settings};
+use tmee_app::menu_model::{LangItem, language_items, translation_items};
+use tmee_app::settings::{CaptureTargetRef, Settings, StartView};
+use tmee_capture::macos::speech::LanguageOption;
 use tmee_capture::macos::{CaptureTarget, InputDevice};
 use tmee_model::{AudioPreset, VideoTargetKind};
 use tmee_store::Library;
 
 pub const BLUETOOTH_NOTE: &str = "Using a Bluetooth headset mic lowers its audio quality";
 
-/// Device and capture-target lists, refreshed off the main thread (listing windows can block).
+/// What the submenus list, refreshed off the main thread: listing windows and languages can block.
 #[derive(Default)]
 pub struct Lists {
     pub devices: Vec<InputDevice>,
     pub targets: Vec<CaptureTarget>,
+    /// Speech languages; `None` until loaded.
+    pub speech: Option<Vec<LanguageOption>>,
+    /// The meeting language these translation languages are for, and the languages; `None` until
+    /// loaded.
+    pub translation: Option<(String, Vec<LanguageOption>)>,
 }
 
 pub struct MenuModel {
@@ -34,6 +41,9 @@ pub struct MenuModel {
     pub quitting: bool,
     pub warnings: Vec<String>,
     pub settings: Settings,
+    /// `AppState::user_language`: the saved one, else the OS's.
+    pub user_language: String,
+    pub captions_open: bool,
     /// The global shortcut could not be registered.
     pub hotkey_unavailable: bool,
     pub screen_granted: bool,
@@ -168,6 +178,11 @@ impl MenuTarget {
                 menu.addItem(&sep());
             }
         }
+        if !idle {
+            menu.addItem(&self.item("Show Captions", MenuAction::ToggleCaptions, true, m.captions_open));
+            menu.addItem(&self.item("Show Main Window", MenuAction::ShowMainWindow, true, false));
+            menu.addItem(&sep());
+        }
         match m.status {
             RecorderStatus::Idle => menu.addItem(&self.item("Start recording", MenuAction::Start, true, false)),
             RecorderStatus::Recording { .. } => menu.addItem(&self.item("Pause", MenuAction::Pause, true, false)),
@@ -180,16 +195,28 @@ impl MenuTarget {
         menu.addItem(&sep());
 
         // Choices apply to the next recording, so they are locked while one runs.
-        let (audio, video) = {
+        let (audio, video, meeting_language, translate_to) = {
             let lists = m.lists.lock().unwrap_or_else(|p| p.into_inner());
-            (self.audio_items(&m, &lists.devices), self.video_items(&m, &lists.targets))
+            (
+                self.audio_items(&m, &lists.devices),
+                self.video_items(&m, &lists.targets),
+                self.meeting_language_items(&m, lists.speech.as_deref()),
+                self.translate_to_items(&m, &lists),
+            )
         };
         menu.addItem(&self.submenu("Audio", idle, audio));
         menu.addItem(&self.submenu("Video", idle, video));
         menu.addItem(&self.submenu("Save to", idle, self.folder_items(&m)));
         menu.addItem(&sep());
 
-        menu.addItem(&self.item("Open library…", MenuAction::OpenLibrary, true, false));
+        let live = m.settings.live_transcript;
+        menu.addItem(&self.submenu("Meeting Language", idle, meeting_language));
+        menu.addItem(&self.submenu("Translate To", idle, translate_to));
+        menu.addItem(&self.item("Live Transcript", MenuAction::SetLiveTranscript(!live), idle, live));
+        menu.addItem(&self.submenu("When Recording Starts", true, self.start_view_items(&m)));
+        menu.addItem(&sep());
+
+        menu.addItem(&self.item("Open Tmee Window", MenuAction::OpenLibrary, true, false));
         menu.addItem(&self.item("Remind me to record", MenuAction::SetReminder(!m.settings.reminder_enabled), true, m.settings.reminder_enabled));
         menu.addItem(&self.item("Permissions…", MenuAction::ShowPermissions, true, false));
         menu.addItem(&sep());
@@ -255,6 +282,39 @@ impl MenuTarget {
             v.push(self.note(hint, None));
         }
         v
+    }
+
+    fn meeting_language_items(&self, m: &MenuModel, speech: Option<&[LanguageOption]>) -> Vec<Retained<NSMenuItem>> {
+        let items = language_items(speech.unwrap_or_default(), &m.settings.meeting_language);
+        self.language_menu(items, speech, MenuAction::SetMeetingLanguage)
+    }
+
+    fn translate_to_items(&self, m: &MenuModel, lists: &Lists) -> Vec<Retained<NSMenuItem>> {
+        let on = m.settings.translation_enabled;
+        let mut v = vec![self.item("Off", MenuAction::SetTranslation(false), true, !on), NSMenuItem::separatorItem(self.mtm())];
+        // Which languages are available depends on the meeting language.
+        let languages = lists.translation.as_ref().filter(|(from, _)| *from == m.settings.meeting_language).map(|(_, l)| l.as_slice());
+        let items = translation_items(languages.unwrap_or_default(), if on { &m.user_language } else { "" });
+        v.extend(self.language_menu(items, languages, |id| MenuAction::SetUserLanguage(Some(id))));
+        v
+    }
+
+    /// `items`, and a note when `loaded` has no languages (yet).
+    fn language_menu(&self, items: Vec<LangItem>, loaded: Option<&[LanguageOption]>, action: impl Fn(String) -> MenuAction) -> Vec<Retained<NSMenuItem>> {
+        let mut v: Vec<_> = items.into_iter().map(|i| self.item(&i.title, action(i.id), i.enabled, i.checked)).collect();
+        match loaded {
+            None => v.push(self.note("Loading…", None)),
+            Some([]) => v.push(self.note("Languages couldn't be loaded", None)),
+            Some(_) => {}
+        }
+        v
+    }
+
+    fn start_view_items(&self, m: &MenuModel) -> Vec<Retained<NSMenuItem>> {
+        [(StartView::MenuBarOnly, "Menu bar only"), (StartView::MainWindow, "Open main window"), (StartView::Captions, "Show captions")]
+            .into_iter()
+            .map(|(view, title)| self.item(title, MenuAction::SetStartView(view), true, m.settings.start_view == view))
+            .collect()
     }
 
     fn folder_items(&self, m: &MenuModel) -> Vec<Retained<NSMenuItem>> {

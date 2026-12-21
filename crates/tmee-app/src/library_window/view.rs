@@ -29,6 +29,7 @@ use super::meeting_jobs::{self, Services};
 use super::meeting_view::{Back, MeetingView, OpenPlayer, open_player};
 use super::{FolderSection, LibraryModel, MeetingRow, Route, route_for_row};
 use crate::app_state::RecorderStatus;
+use crate::captions;
 
 actions!(tmee_library, [
     /// Closes the key window (File → Close Window, Cmd-W).
@@ -66,7 +67,7 @@ fn open_view() -> Option<Entity<LibraryView>> {
 }
 
 /// Call once at launch: Space plays a meeting page, Cmd-W closes the key window, and closing the last window hides the
-/// Dock icon again (the permissions window counts too).
+/// Dock icon again (the permissions window counts too, the captions panel does not).
 pub fn install(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("cmd-w", CloseWindow, None), KeyBinding::new("space", TogglePlayback, Some(CONTEXT))]);
     cx.on_action(|_: &CloseWindow, cx| {
@@ -85,17 +86,17 @@ pub fn install(cx: &mut App) {
             }
             matches!(&*w, Slot::Opening { .. })
         });
-        if cx.windows().is_empty() && !opening {
+        captions::window_closed(id, cx);
+        if only_captions(cx) && !opening {
             cx.set_activation_policy(ActivationPolicy::Accessory);
         }
     })
     .detach();
 }
 
-/// Opens the main window on its last route (a new window: the Inbox), or brings the open one to
-/// the front.
-pub fn open(lib: Library, shortcut: String, cx: &mut App) {
-    open_route(lib, shortcut, None, None, cx);
+/// No window but the captions panel, which needs no Dock icon.
+fn only_captions(cx: &App) -> bool {
+    cx.windows().into_iter().all(captions::is_panel)
 }
 
 /// Opens the main window, or brings the open one to the front, and shows `route` (`None`: the
@@ -182,7 +183,7 @@ pub fn open_route(lib: Library, shortcut: String, route: Option<Route>, live: Op
                 }
             }
             None => {
-                if cx.windows().is_empty() {
+                if only_captions(cx) {
                     cx.set_activation_policy(ActivationPolicy::Accessory);
                 }
             }
@@ -224,8 +225,8 @@ pub fn set_recorder_status(status: RecorderStatus, cx: &mut App) {
     }
 }
 
-/// Redraws the live view's Captions button, whose state is `captions::is_open`. Call it after the
-/// captions panel opened or closed, whoever did it (the button, the menu or the panel's own ×).
+/// Redraws the live view's Captions button, whose state is `captions::is_open`. The captions panel
+/// calls it whenever it opened or closed, whoever did it (the button, the menu or its own ×).
 pub fn captions_changed(cx: &mut App) {
     if let Some(v) = open_view() {
         v.update(cx, |v, cx| {
@@ -234,6 +235,12 @@ pub fn captions_changed(cx: &mut App) {
             }
         });
     }
+}
+
+/// What the open main window shows.
+#[cfg(test)]
+pub(crate) fn shown_route(cx: &App) -> Option<Route> {
+    open_view().map(|v| v.read(cx).route.clone())
 }
 
 /// The engines and settings meeting pages transcribe and translate with. Call it at launch and
@@ -984,11 +991,12 @@ mod tests {
 
     use gpui_kit::component::{Root, WindowExt as _};
     use gpui_kit::{AppContext as _, Context, Empty, Entity, IntoElement, Render, TestAppContext, VisualTestContext, Window};
-    use tmee_model::MeetingStatus;
+    use tmee_model::{AudioPreset, MeetingStatus};
     use tmee_store::Library;
 
     use super::super::meeting_view::test_support::{Players, add_lines, library, meeting};
-    use super::{LibraryView, Route, install};
+    use super::{LibraryView, Route, captions, install, only_captions};
+    use crate::transcript::TranscriptModel;
 
     struct Blank;
 
@@ -1008,6 +1016,38 @@ mod tests {
         assert!(cx.update(|cx| cx.active_window()).is_some());
         cx.simulate_keystrokes(window.into(), "cmd-w");
         assert_eq!(cx.update(|cx| cx.windows().len()), 0);
+    }
+
+    /// The Dock icon goes with the last real window; the captions panel keeps none.
+    #[gpui_kit::test]
+    fn the_captions_panel_does_not_count_as_a_window(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            install(cx);
+            let model = cx.new(|_| TranscriptModel::new(AudioPreset::SystemAndMic));
+            captions::open(model, None, |_, _| {}, |_, _| {}, |_| {}, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert!(cx.windows().len() == 1 && only_captions(cx)));
+        cx.add_window(|_, _| Blank);
+        cx.update(|cx| assert!(!only_captions(cx)));
+    }
+
+    /// Closed without `captions::close`, e.g. by Cmd-W.
+    #[gpui_kit::test]
+    fn a_panel_whose_window_is_gone_is_closed(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            install(cx);
+            let model = cx.new(|_| TranscriptModel::new(AudioPreset::SystemAndMic));
+            captions::open(model, None, |_, _| {}, |_, _| {}, |_| {}, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let panel = cx.windows()[0];
+            panel.update(cx, |_, window, _| window.remove_window()).unwrap();
+            assert!(!captions::is_open(cx));
+        });
     }
 
     /// The main window's content with fake players.

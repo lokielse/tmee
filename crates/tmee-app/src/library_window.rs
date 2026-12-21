@@ -158,5 +158,7 @@ mod view;
 pub use live_view::LiveHandle;
 #[cfg(target_os = "macos")]
 pub use meeting_jobs::Services;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use view::shown_route;
 #[cfg(target_os = "macos")]
-pub use view::{CloseWindow, captions_changed, install, open, open_route, reload, set_finishing, set_live, set_recorder_status, set_services, sync_theme};
+pub use view::{CloseWindow, captions_changed, install, open_route, reload, set_finishing, set_live, set_recorder_status, set_services, sync_theme};

@@ -18,8 +18,8 @@
 //! Live transcript: each recording stores its languages (the meeting language, and the user
 //! language as `translate_to` when translation is on and the primary subtags differ) and, when
 //! the live transcript is on, runs a `LiveTranscript` over the session's bus. Its events reach the
-//! UI as `AppEvent::Live`; those of a stopped meeting still finishing are forwarded only while no
-//! newer recording runs (they carry no meeting id), `TranscriptSaved` always.
+//! UI as `AppEvent::Live`; those of a stopped meeting still finishing are forwarded only until a
+//! newer recording starts (they carry no meeting id), `TranscriptSaved` always.
 //!
 //! Main thread: every `AppState` method may run on the UI's main thread, so none of them calls
 //! into the Translation framework (which answers through the main queue and would hang there).
@@ -197,6 +197,8 @@ pub struct AppState {
     session_deps: Box<dyn Fn() -> SessionDeps>,
     live: Arc<dyn LiveFactory>,
     active: Option<Active>,
+    /// The recording started last, whose live events are forwarded.
+    newest: Option<MeetingId>,
     finishing: Vec<Finishing>,
     warnings: Vec<HealthWarning>,
     pending: Vec<AppEvent>,
@@ -213,6 +215,7 @@ impl AppState {
             session_deps: deps.session_deps,
             live: deps.live,
             active: None,
+            newest: None,
             finishing: Vec::new(),
             warnings: Vec::new(),
             pending: Vec::new(),
@@ -367,6 +370,7 @@ impl AppState {
             self.pending.push(AppEvent::VideoFailed(reason));
         }
         self.warnings.clear();
+        self.newest = Some(id);
         self.active = Some(Active { session, events, live });
         Ok(())
     }
@@ -490,8 +494,7 @@ impl AppState {
                 }
             }
         }
-        // Without a meeting id, a finishing transcript's events would mix into a newer recording's.
-        let forward = self.active.is_none();
+        let newest = self.newest.as_ref();
         self.finishing.retain_mut(|f| {
             if let Some(rx) = &f.events {
                 let done = loop {
@@ -511,6 +514,8 @@ impl AppState {
                 }
             }
             if let Some(rx) = &f.live {
+                // Without a meeting id, an older transcript's events would mix into the newest one's.
+                let forward = newest == Some(&f.meeting);
                 let done = loop {
                     match rx.try_recv() {
                         Ok(ev) => {

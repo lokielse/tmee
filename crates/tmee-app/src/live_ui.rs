@@ -1,0 +1,433 @@
+//! Keeps the live UI (captions panel, main window, transcript model) in step with the recorder.
+//!
+//! `sync` compares the meeting being recorded with the one shown, so every way a recording starts
+//! or ends (menu, hotkey, a window's button, reminder, auto-stop, failed stop) updates the UI
+//! alike. `apply` feeds the pipeline's events to the transcript; those arriving after the stop
+//! (last sentences, translations) still reach it, until the next recording starts a new one.
+
+use crossbeam_channel::Sender;
+use gpui_kit::{App, AppContext as _, Entity};
+use tmee_capture::macos::translate::TRANSLATION_SETTINGS_URL;
+use tmee_core::live::LiveEvent;
+use tmee_model::MeetingId;
+
+use crate::app_state::{AppEvent, AppState};
+use crate::captions;
+use crate::library_window::{self, LiveHandle, Route};
+use crate::menu_action::MenuAction;
+use crate::settings::StartView;
+use crate::transcript::TranscriptModel;
+
+/// Why there is no transcript when the setting is off ("Live captions unavailable: ...").
+const LIVE_OFF: &str = "Live Transcript is turned off in the Tmee menu";
+
+/// Something about the live transcript to notify the user of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub id: &'static str,
+    pub body: String,
+    /// Opened on click.
+    pub url: Option<&'static str>,
+}
+
+pub struct LiveUi {
+    state: Entity<AppState>,
+    /// The start/stop shortcut the main window shows, e.g. "⌃⌥⌘R".
+    shortcut: String,
+    /// Buttons inside windows send actions: GPUI cannot update a window that is dispatching.
+    actions: Sender<MenuAction>,
+    /// Of the current recording, or the last one; each recording gets its own.
+    transcript: Entity<TranscriptModel>,
+    /// The recording the UI shows as running.
+    meeting: Option<MeetingId>,
+    /// Told once per recording.
+    stt_failure_told: bool,
+    translation_told: bool,
+}
+
+impl LiveUi {
+    pub fn new(state: Entity<AppState>, shortcut: String, actions: Sender<MenuAction>, cx: &mut App) -> Self {
+        let preset = state.read(cx).settings().preset;
+        LiveUi {
+            state,
+            shortcut,
+            actions,
+            transcript: cx.new(|_| TranscriptModel::new(preset)),
+            meeting: None,
+            stt_failure_told: false,
+            translation_told: false,
+        }
+    }
+
+    pub fn transcript(&self) -> &Entity<TranscriptModel> {
+        &self.transcript
+    }
+
+    /// Brings the windows in line with the recorder. Call it after everything that may start or
+    /// stop a recording, and after each `AppState::poll`; cheap when nothing changed.
+    pub fn sync(&mut self, cx: &mut App) {
+        let s = self.state.read(cx);
+        let (current, finishing) = (s.current_meeting(), s.finishing_meetings());
+        // Before the reloads below, which must know what is still being written.
+        library_window::set_finishing(finishing, cx);
+        if current == self.meeting {
+            return;
+        }
+        if let Some(ended) = self.meeting.take() {
+            library_window::set_live(None, cx);
+            captions::set_ended(Some(ended), cx);
+        }
+        if let Some(meeting) = current {
+            self.started(meeting, cx);
+        }
+    }
+
+    fn started(&mut self, meeting: MeetingId, cx: &mut App) {
+        let settings = self.state.read(cx).settings().clone();
+        self.transcript = cx.new(|_| {
+            let mut m = TranscriptModel::new(settings.preset);
+            if !settings.live_transcript {
+                m.apply(&LiveEvent::SttFailed { track: None, reason: LIVE_OFF.into() });
+            }
+            m
+        });
+        (self.stt_failure_told, self.translation_told) = (false, false);
+        self.meeting = Some(meeting.clone());
+        let live = LiveHandle { meeting, model: self.transcript.clone(), actions: self.actions.clone() };
+        library_window::set_live(Some(live), cx);
+        // A panel left open from the last recording goes on with this one.
+        if settings.start_view == StartView::Captions || captions::is_open(cx) {
+            self.open_captions(cx);
+        }
+        if settings.start_view == StartView::MainWindow {
+            self.open_main(Some(Route::Live), cx);
+        }
+    }
+
+    /// Feeds the live events to the transcript, redrawing once, and returns what to notify the
+    /// user of.
+    pub fn apply(&mut self, events: &[AppEvent], cx: &mut App) -> Vec<Notice> {
+        let live: Vec<_> = events.iter().filter_map(|ev| if let AppEvent::Live(l) = ev { Some(l) } else { None }).collect();
+        if live.is_empty() {
+            return Vec::new();
+        }
+        self.transcript.update(cx, |m, cx| {
+            let mut changed = false;
+            for ev in &live {
+                changed |= m.apply(ev);
+            }
+            if changed {
+                cx.notify();
+            }
+        });
+        let mut notices = Vec::new();
+        for ev in live {
+            match ev {
+                LiveEvent::SttFailed { reason, .. } if !std::mem::replace(&mut self.stt_failure_told, true) => {
+                    let reason = reason.trim_end_matches('.');
+                    let body = format!("The live transcript has a problem; the recording isn't affected. {reason}.");
+                    notices.push(Notice { id: "live-failed", body, url: None });
+                }
+                LiveEvent::TranslationUnavailable(hint) if !std::mem::replace(&mut self.translation_told, true) => {
+                    let body = format!("Live translation isn't available, so captions show the original only. {hint}");
+                    notices.push(Notice { id: "translation-unavailable", body, url: Some(TRANSLATION_SETTINGS_URL) });
+                }
+                _ => {}
+            }
+        }
+        notices
+    }
+
+    /// Shows or hides the captions panel; there is nothing to show without a recording.
+    pub fn toggle_captions(&self, cx: &mut App) {
+        if captions::is_open(cx) {
+            captions::close(cx);
+        } else if self.meeting.is_some() {
+            self.open_captions(cx);
+        }
+    }
+
+    fn open_captions(&self, cx: &mut App) {
+        let bounds = self.state.read(cx).settings().captions_bounds;
+        let state = self.state.clone();
+        let (open_meeting, show_main) = (self.actions.clone(), self.actions.clone());
+        captions::open(
+            self.transcript.clone(),
+            bounds,
+            move |b, cx| {
+                if let Err(e) = state.update(cx, |s, _| s.set_captions_bounds(Some(b))) {
+                    eprintln!("tmee: {e}");
+                }
+            },
+            move |id, _| {
+                let _ = open_meeting.send(MenuAction::OpenMeeting(id));
+            },
+            move |_| {
+                let _ = show_main.send(MenuAction::ShowMainWindow);
+            },
+            cx,
+        );
+        captions::set_ended(None, cx);
+    }
+
+    /// Opens the main window, or brings it to the front; `None`: on its last route.
+    pub fn open_main(&self, route: Option<Route>, cx: &mut App) {
+        let lib = self.state.read(cx).library().clone();
+        library_window::open_route(lib, self.shortcut.clone(), route, None, cx);
+    }
+
+    /// The main window, on the live view while recording.
+    pub fn show_main(&self, cx: &mut App) {
+        self.open_main(self.meeting.is_some().then_some(Route::Live), cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use crossbeam_channel::{Receiver, unbounded};
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+    use tmee_capture::source::{AudioSource, FakeAudioSource, VideoSource};
+    use tmee_core::live::LiveEvent;
+    use tmee_core::session::SessionDeps;
+    use tmee_model::fake::{FakeStt, FakeTranslator};
+    use tmee_model::live::{Segment, SegmentId, SttEngine, Translator};
+    use tmee_model::{AudioPreset, MeetingId, TrackKind};
+    use tmee_store::Library;
+
+    use super::LiveUi;
+    use crate::app_state::{AppDeps, AppEvent, AppState, LiveFactory, MicDevice, SourceFactory};
+    use crate::captions;
+    use crate::library_window::{self, Route, shown_route};
+    use crate::menu_action::MenuAction;
+    use crate::settings::{CaptureTargetRef, StartView};
+    use crate::transcript::LiveStatus;
+
+    struct Fakes;
+
+    impl SourceFactory for Fakes {
+        fn system_audio(&self) -> Box<dyn AudioSource> {
+            Box::new(FakeAudioSource::new(TrackKind::System, 48_000, 2, 480, Duration::from_millis(10)))
+        }
+        fn mic(&self, _: Option<&str>, _: bool) -> Box<dyn AudioSource> {
+            Box::new(FakeAudioSource::new(TrackKind::Mic, 48_000, 1, 480, Duration::from_millis(10)))
+        }
+        fn video(&self, _: &CaptureTargetRef) -> Result<Box<dyn VideoSource>, String> {
+            Err("no video".into())
+        }
+        fn input_devices(&self) -> Vec<MicDevice> {
+            Vec::new()
+        }
+    }
+
+    impl LiveFactory for Fakes {
+        fn stt(&self) -> Arc<dyn SttEngine> {
+            Arc::new(FakeStt::new())
+        }
+        fn translator(&self, _: &str, _: &str) -> Result<Arc<dyn Translator>, String> {
+            Ok(Arc::new(FakeTranslator::new()))
+        }
+        fn preferred_language(&self) -> String {
+            "zh-Hans".into()
+        }
+    }
+
+    struct Env {
+        _dir: tempfile::TempDir,
+        state: Entity<AppState>,
+        ui: LiveUi,
+        _actions: Receiver<MenuAction>,
+    }
+
+    fn env(view: StartView, cx: &mut TestAppContext) -> Env {
+        env_with_disk(view, Arc::new(AtomicU64::new(u64::MAX)), cx)
+    }
+
+    /// `free`: what the recorder sees as free disk space.
+    fn env_with_disk(view: StartView, free: Arc<AtomicU64>, cx: &mut TestAppContext) -> Env {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("tmee.sqlite"), &dir.path().join("media")).unwrap();
+        let deps = AppDeps {
+            library: lib,
+            settings_path: dir.path().join("settings.json"),
+            sources: Box::new(Fakes),
+            session_deps: Box::new(move || {
+                let free = free.clone();
+                SessionDeps { encoder: None, disk_free: Box::new(move |_: &Path| free.load(Ordering::Relaxed)), ..SessionDeps::default() }
+            }),
+            live: Arc::new(Fakes),
+        };
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            library_window::install(cx);
+            let state = cx.new(|_| AppState::new(deps));
+            state.update(cx, |s, _| s.set_start_view(view)).unwrap();
+            let (tx, actions) = unbounded();
+            let ui = LiveUi::new(state.clone(), String::new(), tx, cx);
+            Env { _dir: dir, state, ui, _actions: actions }
+        })
+    }
+
+    impl Env {
+        fn start(&mut self, cx: &mut TestAppContext) -> MeetingId {
+            cx.update(|cx| {
+                self.state.update(cx, |s, _| s.start_recording()).unwrap();
+                self.ui.sync(cx);
+            });
+            cx.run_until_parked();
+            cx.update(|cx| self.state.read(cx).current_meeting().unwrap())
+        }
+        fn stop(&mut self, cx: &mut TestAppContext) {
+            cx.update(|cx| {
+                self.state.update(cx, |s, _| s.stop()).unwrap();
+                self.ui.sync(cx);
+            });
+            cx.run_until_parked();
+        }
+        fn texts(&self, cx: &mut TestAppContext) -> Vec<(&'static str, String)> {
+            cx.update(|cx| self.ui.transcript().read(cx).lines().iter().map(|l| (l.speaker, l.text.clone())).collect())
+        }
+    }
+
+    fn fin(meeting: &MeetingId, text: &str) -> AppEvent {
+        AppEvent::Live(LiveEvent::Final(Segment {
+            id: SegmentId::new(),
+            meeting: meeting.clone(),
+            track: TrackKind::Mic,
+            start_ms: 0,
+            end_ms: 500,
+            text: text.into(),
+            translation: None,
+        }))
+    }
+
+    #[gpui_kit::test]
+    fn a_recording_opens_the_captions_and_the_next_one_starts_afresh(cx: &mut TestAppContext) {
+        let mut e = env(StartView::Captions, cx);
+        let first = e.start(cx);
+        cx.update(|cx| {
+            assert!(captions::is_open(cx));
+            assert_eq!(cx.windows().len(), 1, "only the panel");
+            e.ui.apply(&[fin(&first, "one")], cx);
+        });
+        e.stop(cx);
+        // The last sentence arrives after the stop.
+        cx.update(|cx| {
+            assert_eq!(captions::ended(cx), Some(first.clone()));
+            e.ui.apply(&[fin(&first, "two")], cx);
+        });
+        assert_eq!(e.texts(cx), vec![("Me", "one".to_owned()), ("Me", "two".to_owned())]);
+
+        cx.update(|cx| e.state.update(cx, |s, _| s.set_preset(AudioPreset::MicOnly)).unwrap());
+        let second = e.start(cx);
+        cx.update(|cx| {
+            assert_eq!((captions::ended(cx), cx.windows().len()), (None, 1));
+            e.ui.apply(&[fin(&second, "three")], cx);
+        });
+        assert_eq!(e.texts(cx), vec![("Room", "three".to_owned())]);
+        e.stop(cx);
+    }
+
+    #[gpui_kit::test]
+    fn closed_captions_stay_closed_until_asked_for(cx: &mut TestAppContext) {
+        let mut e = env(StartView::Captions, cx);
+        e.start(cx);
+        cx.update(captions::close);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            e.ui.sync(cx);
+            assert!(!captions::is_open(cx) && cx.windows().is_empty());
+            e.ui.toggle_captions(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert!(captions::is_open(cx)));
+        cx.update(|cx| e.ui.toggle_captions(cx));
+        cx.run_until_parked();
+        cx.update(|cx| assert!(!captions::is_open(cx)));
+        e.stop(cx);
+        // Nothing to caption.
+        cx.update(|cx| {
+            e.ui.toggle_captions(cx);
+            assert!(!captions::is_open(cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_main_window_goes_from_live_to_the_meeting(cx: &mut TestAppContext) {
+        let mut e = env(StartView::MainWindow, cx);
+        let id = e.start(cx);
+        cx.update(|cx| {
+            assert!(!captions::is_open(cx));
+            assert_eq!(shown_route(cx), Some(Route::Live));
+        });
+        e.stop(cx);
+        cx.update(|cx| assert_eq!(shown_route(cx), Some(Route::Meeting(id))));
+    }
+
+    /// A stop nobody asked for updates the UI like any other.
+    #[gpui_kit::test]
+    fn an_auto_stop_ends_the_live_view_and_the_captions(cx: &mut TestAppContext) {
+        let free = Arc::new(AtomicU64::new(u64::MAX));
+        let mut e = env_with_disk(StartView::MainWindow, free.clone(), cx);
+        let id = e.start(cx);
+        cx.update(|cx| e.ui.toggle_captions(cx));
+        cx.run_until_parked();
+        free.store(0, Ordering::Relaxed);
+        for _ in 0..750 {
+            cx.update(|cx| {
+                e.state.update(cx, |s, _| s.poll());
+                e.ui.sync(cx);
+            });
+            if cx.update(|cx| e.state.read(cx).current_meeting()).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(shown_route(cx), Some(Route::Meeting(id.clone())));
+            assert_eq!(captions::ended(cx), Some(id));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn menu_bar_only_opens_nothing(cx: &mut TestAppContext) {
+        let mut e = env(StartView::MenuBarOnly, cx);
+        e.start(cx);
+        cx.update(|cx| assert!(!captions::is_open(cx) && cx.windows().is_empty()));
+        e.stop(cx);
+    }
+
+    #[gpui_kit::test]
+    fn failures_are_told_once_per_recording(cx: &mut TestAppContext) {
+        let mut e = env(StartView::MenuBarOnly, cx);
+        let failed = || AppEvent::Live(LiveEvent::SttFailed { track: Some(TrackKind::Mic), reason: "it broke".into() });
+        let hint = || AppEvent::Live(LiveEvent::TranslationUnavailable("Download German".into()));
+        for _ in 0..2 {
+            e.start(cx);
+            cx.update(|cx| {
+                let ids: Vec<_> = e.ui.apply(&[failed(), hint(), failed()], cx).iter().map(|n| n.id).collect();
+                assert_eq!(ids, ["live-failed", "translation-unavailable"]);
+                assert!(e.ui.apply(&[failed(), hint()], cx).is_empty());
+            });
+            e.stop(cx);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn live_transcript_off_is_explained_without_a_notification(cx: &mut TestAppContext) {
+        let mut e = env(StartView::Captions, cx);
+        cx.update(|cx| e.state.update(cx, |s, _| s.set_live_transcript(false)).unwrap());
+        e.start(cx);
+        cx.update(|cx| {
+            let events = e.state.update(cx, |s, _| s.poll());
+            assert!(e.ui.apply(&events, cx).is_empty());
+            assert!(matches!(e.ui.transcript().read(cx).status(), LiveStatus::Failed(r) if r.contains("turned off")));
+        });
+        e.stop(cx);
+    }
+}

@@ -30,5 +30,7 @@
 	<string>Tmee records your microphone so your own voice is part of the meeting transcript.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Tmee records the sound your Mac plays so the other participants are in the transcript.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Tmee transcribes your meetings on this Mac. Audio never leaves your device.</string>
 </dict>
 </plist>

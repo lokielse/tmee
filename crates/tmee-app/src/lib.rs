@@ -5,6 +5,10 @@ pub mod app_state;
 #[cfg(target_os = "macos")]
 pub mod captions;
 pub mod library_window;
+#[cfg(target_os = "macos")]
+pub mod live_ui;
 pub mod menu_action;
+#[cfg(target_os = "macos")]
+pub mod menu_model;
 pub mod settings;
 pub mod transcript;

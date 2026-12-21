@@ -1,5 +1,5 @@
-//! Tmee menu bar app (mode 1): status item, menu, global hotkey, notifications and the
-//! permissions and library windows around a UI-agnostic `AppState`.
+//! Tmee menu bar app: status item, menu, global hotkey, notifications, the permissions window and
+//! the live UI (main window and captions panel) around a UI-agnostic `AppState`.
 
 #[cfg(target_os = "macos")]
 mod hotkey;
@@ -24,26 +24,33 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod app {
     use std::cell::RefCell;
+    use std::collections::HashSet;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use crossbeam_channel::{Receiver, TryRecvError, bounded, unbounded};
+    use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
     use gpui_kit::*;
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2_app_kit::NSMenu;
-    use tmee_app::library_window::{self, Services};
     use tmee_app::app_state::{AppDeps, AppEvent, AppState, MacLiveFactory, MacSourceFactory, RecorderStatus, quit_ready};
+    use tmee_app::captions;
+    use tmee_app::library_window::{self, Route, Services};
+    use tmee_app::live_ui::LiveUi;
+    use tmee_app::menu_model::language_label;
     use tmee_app::settings::default_settings_path;
     use tmee_capture::macos::notify::{self, NotifyAction, notify};
+    use tmee_capture::macos::speech::{AppleSpeech, LangStatus, LanguageOption, speech_locales};
+    use tmee_capture::macos::translate::translation_languages;
     use tmee_capture::macos::{list_capture_targets, list_input_devices, processes_using_mic};
     use tmee_core::finalize::{Finalizer, default_encoder, scan_interrupted};
     use tmee_core::health::{HealthConfig, HealthWarning};
     use tmee_core::reminder::{ReminderPolicy, app_name};
     use tmee_core::session::SessionDeps;
     use tmee_model::TrackKind;
+    use tmee_model::live::SttEngine;
     use tmee_store::Library;
 
     use crate::hotkey::Hotkey;
@@ -97,6 +104,8 @@ mod app {
                 quitting: false,
                 warnings: Vec::new(),
                 settings: settings.clone(),
+                user_language: state.read(cx).user_language(),
+                captions_open: false,
                 hotkey_unavailable: false,
                 screen_granted: permissions::screen_capture_granted(),
                 lib: lib.clone(),
@@ -122,6 +131,7 @@ mod app {
                 Menu { name: "Tmee".into(), items: vec![MenuItem::action("Quit Tmee", QuitTmee)], disabled: false },
                 Menu { name: "File".into(), items: vec![MenuItem::action("Close Window", library_window::CloseWindow)], disabled: false },
             ]);
+            let live = LiveUi::new(state.clone(), shortcut_symbols(&settings.hotkey), tx.clone(), cx);
             let target = MenuTarget::new(mtm, model.clone(), tx);
             let menu = target.root_menu(mtm);
             let status = StatusItem::new(mtm, &menu);
@@ -136,6 +146,8 @@ mod app {
 
             let mut ui = Ui {
                 state: state.clone(),
+                live,
+                languages: Languages::start(lists.clone()),
                 status,
                 _target: target,
                 _menu: menu,
@@ -149,7 +161,7 @@ mod app {
                 quit_requested: None,
                 reminder: Reminder::start(settings.reminder_enabled),
             };
-            ui.refresh_lists();
+            ui.refresh_lists(cx);
 
             if !settings.permissions_explained {
                 permissions::open(settings.video.is_some(), cx);
@@ -212,6 +224,8 @@ mod app {
 
     struct Ui {
         state: Entity<AppState>,
+        live: LiveUi,
+        languages: Languages,
         status: StatusItem,
         _target: Retained<MenuTarget>,
         _menu: Retained<NSMenu>,
@@ -227,6 +241,111 @@ mod app {
         /// When Quit was chosen: quit once nothing is recording or finishing, or at the deadline.
         quit_requested: Option<Instant>,
         reminder: Reminder,
+    }
+
+    /// A finished speech model download: the locale, and why it failed.
+    type Download = (String, Result<(), String>);
+
+    /// Loads the language lists and downloads speech models on its own threads. These calls can
+    /// block for long, and Apple Translation hangs when used on the main thread. Each list has its
+    /// thread, so neither delays the other or the device and window lists.
+    struct Languages {
+        lists: Arc<Mutex<Lists>>,
+        speech: Sender<()>,
+        /// The meeting language to translate from.
+        translation: Sender<String>,
+        downloading: HashSet<String>,
+        done_tx: Sender<Download>,
+        done: Receiver<Download>,
+    }
+
+    /// Keeps the last good list when a query failed (it returns an empty list then).
+    fn usable(new: &[LanguageOption], old: Option<&Vec<LanguageOption>>) -> bool {
+        !new.is_empty() || old.is_none_or(|o| o.is_empty())
+    }
+
+    /// Runs `run` on its own thread with the newest request; older ones that waited are skipped.
+    fn on_latest<T: Send + 'static>(name: &str, run: impl Fn(T) + Send + 'static) -> Sender<T> {
+        let (tx, rx) = unbounded();
+        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+            while let Ok(first) = rx.recv() {
+                run(rx.try_iter().last().unwrap_or(first));
+            }
+        });
+        if let Err(e) = spawned {
+            eprintln!("tmee: cannot start {name}: {e}");
+        }
+        tx
+    }
+
+    impl Languages {
+        fn start(lists: Arc<Mutex<Lists>>) -> Self {
+            let l = lists.clone();
+            let speech = on_latest("tmee-speech-list", move |()| {
+                let new = speech_locales();
+                let mut l = l.lock().unwrap_or_else(|p| p.into_inner());
+                if usable(&new, l.speech.as_ref()) {
+                    l.speech = Some(new);
+                }
+            });
+            let l = lists.clone();
+            let translation = on_latest("tmee-translation-list", move |from: String| {
+                let new = translation_languages(&from);
+                let mut l = l.lock().unwrap_or_else(|p| p.into_inner());
+                if usable(&new, l.translation.as_ref().filter(|(f, _)| *f == from).map(|(_, o)| o)) {
+                    l.translation = Some((from, new));
+                }
+            });
+            let (done_tx, done) = unbounded();
+            Self { lists, speech, translation, downloading: HashSet::new(), done_tx, done }
+        }
+
+        fn refresh(&self, meeting_language: &str) {
+            let _ = self.speech.send(());
+            self.refresh_translation(meeting_language);
+        }
+
+        fn refresh_translation(&self, meeting_language: &str) {
+            let _ = self.translation.send(meeting_language.to_owned());
+        }
+
+        /// Downloads the locale's speech model if it is known to be missing, telling the user.
+        fn download_if_missing(&mut self, locale: &str) {
+            let missing = {
+                let l = self.lists.lock().unwrap_or_else(|p| p.into_inner());
+                l.speech.iter().flatten().any(|o| o.id == locale && o.status == LangStatus::Downloadable)
+            };
+            if !missing || !self.downloading.insert(locale.to_owned()) {
+                return;
+            }
+            notify_model(locale, &format!("Downloading {} speech model…", language_label(locale)));
+            let (id, tx) = (locale.to_owned(), self.done_tx.clone());
+            let spawned = std::thread::Builder::new().name("tmee-speech-model".into()).spawn(move || {
+                let r = AppleSpeech.prepare(&id, &mut |_| {});
+                let _ = tx.send((id, r));
+            });
+            if let Err(e) = spawned {
+                let _ = self.done_tx.send((locale.to_owned(), Err(e.to_string())));
+            }
+        }
+
+        /// Reports finished downloads.
+        fn tick(&mut self) {
+            while let Ok((locale, result)) = self.done.try_recv() {
+                self.downloading.remove(&locale);
+                let _ = self.speech.send(());
+                let name = language_label(&locale);
+                match result {
+                    Ok(()) => notify_model(&locale, &format!("{name} is ready")),
+                    Err(e) => notify_model(&locale, &format!("Tmee couldn't download the {name} speech model. {e}")),
+                }
+            }
+        }
+    }
+
+    /// A download's notifications replace each other.
+    fn notify_model(locale: &str, body: &str) {
+        notify(&format!("speech-model.{locale}"), "Tmee", body, None, None);
     }
 
     /// Polls Core Audio for processes using the microphone every 2 s on its own thread (never the
@@ -309,14 +428,18 @@ mod app {
             }
 
             let events = self.state.update(cx, |s, _| s.poll());
-            // Before the reloads, which must know what is still being written.
-            self.sync_finishing(cx);
-            for ev in events {
-                if matches!(ev, AppEvent::Finalized { .. } | AppEvent::AutoStopped(_) | AppEvent::TranscriptSaved(_)) {
-                    library_window::reload(cx);
-                }
-                show_event(&ev);
+            // The recording may have stopped itself. Also before the reload, which must know what is
+            // still being written.
+            self.live.sync(cx);
+            for n in self.live.apply(&events, cx) {
+                notify(n.id, "Tmee", &n.body, n.url, None);
             }
+            if events.iter().any(|ev| matches!(ev, AppEvent::Finalized { .. } | AppEvent::AutoStopped(_) | AppEvent::TranscriptSaved(_))) {
+                library_window::reload(cx);
+            }
+            events.iter().for_each(show_event);
+            self.languages.tick();
+            library_window::set_recorder_status(self.state.read(cx).status(), cx);
 
             let s = self.state.read(cx);
             self.reminder.tick(s.settings().reminder_enabled, s.status() != RecorderStatus::Idle);
@@ -342,9 +465,11 @@ mod app {
             let mut m = self.model.borrow_mut();
             m.status = status;
             m.quitting = quitting;
+            m.captions_open = captions::is_open(cx);
             m.warnings = s.warnings().iter().map(warning_line).collect();
             if m.settings != *s.settings() {
                 m.settings = s.settings().clone();
+                m.user_language = s.user_language();
                 let services = Services { live: s.live_factory(), settings: s.settings().clone() };
                 drop(m);
                 library_window::set_services(services, cx);
@@ -366,8 +491,30 @@ mod app {
                     }
                     r
                 }
-                // Task 13 opens or closes the captions panel.
-                MenuAction::ToggleCaptions => Ok(()),
+                MenuAction::ToggleCaptions => {
+                    self.live.toggle_captions(cx);
+                    Ok(())
+                }
+                MenuAction::ShowMainWindow => {
+                    self.live.show_main(cx);
+                    Ok(())
+                }
+                MenuAction::OpenMeeting(id) => {
+                    self.live.open_main(Some(Route::Meeting(id)), cx);
+                    Ok(())
+                }
+                MenuAction::SetMeetingLanguage(id) => {
+                    self.languages.download_if_missing(&id);
+                    self.languages.refresh_translation(&id);
+                    self.state.update(cx, |s, _| s.set_meeting_language(id))
+                }
+                MenuAction::SetUserLanguage(id) => self.state.update(cx, |s, _| {
+                    s.set_user_language(id)?;
+                    s.set_translation_enabled(true)
+                }),
+                MenuAction::SetTranslation(on) => self.state.update(cx, |s, _| s.set_translation_enabled(on)),
+                MenuAction::SetLiveTranscript(on) => self.state.update(cx, |s, _| s.set_live_transcript(on)),
+                MenuAction::SetStartView(v) => self.state.update(cx, |s, _| s.set_start_view(v)),
                 MenuAction::SetPreset(p) => self.state.update(cx, |s, _| s.set_preset(p)),
                 MenuAction::SetMic(uid) => self.state.update(cx, |s, _| s.set_mic_device(uid)),
                 MenuAction::SetVideo(t) => {
@@ -380,9 +527,7 @@ mod app {
                 }
                 MenuAction::SetFolder(f) => self.state.update(cx, |s, _| s.set_folder(f)),
                 MenuAction::OpenLibrary => {
-                    let shortcut = shortcut_symbols(&self.state.read(cx).settings().hotkey);
-                    let lib = self.model.borrow().lib.clone();
-                    library_window::open(lib, shortcut, cx);
+                    self.live.open_main(None, cx);
                     Ok(())
                 }
                 MenuAction::SetReminder(on) => self.state.update(cx, |s, _| s.set_reminder_enabled(on)),
@@ -410,7 +555,7 @@ mod app {
                     Ok(())
                 }
                 MenuAction::Opened => {
-                    self.refresh_lists();
+                    self.refresh_lists(cx);
                     self.model.borrow_mut().screen_granted = permissions::screen_capture_granted();
                     Ok(())
                 }
@@ -432,6 +577,7 @@ mod app {
             let started = self.state.update(cx, |s, _| s.start_recording());
             // The new meeting shows in the library as recording.
             library_window::reload(cx);
+            self.live.sync(cx);
             if let Err(e) = started {
                 eprintln!("tmee: cannot start recording: {e}");
                 notify("start-failed", "Tmee couldn't start recording", &e.to_string(), None, None);
@@ -443,26 +589,25 @@ mod app {
 
         fn stop(&mut self, cx: &mut App) -> tmee_app::app_state::Result<()> {
             let r = self.state.update(cx, |s, _| s.stop()).map(|_| ());
-            self.sync_finishing(cx);
+            self.live.sync(cx);
             library_window::reload(cx);
             r
         }
 
-        fn sync_finishing(&self, cx: &mut App) {
-            let finishing = self.state.read(cx).finishing_meetings();
-            library_window::set_finishing(finishing, cx);
-        }
-
-        /// Refreshes device and capture-target lists on a background thread (listing windows
-        /// waits on ScreenCaptureKit). The menu shows the new lists the next time it opens.
-        fn refresh_lists(&self) {
+        /// Refreshes the language, device and capture-target lists on background threads (listing
+        /// windows waits on ScreenCaptureKit). The menu shows the new lists the next time it opens.
+        fn refresh_lists(&self, cx: &App) {
+            self.languages.refresh(&self.state.read(cx).settings().meeting_language);
             if self.refreshing.swap(true, Ordering::AcqRel) {
                 return;
             }
             let (lists, refreshing) = (self.lists.clone(), self.refreshing.clone());
             let spawned = std::thread::Builder::new().name("tmee-lists".into()).spawn(move || {
                 let (devices, targets) = (list_input_devices(), list_capture_targets());
-                *lists.lock().unwrap_or_else(|p| p.into_inner()) = Lists { devices, targets };
+                {
+                    let mut l = lists.lock().unwrap_or_else(|p| p.into_inner());
+                    (l.devices, l.targets) = (devices, targets);
+                }
                 refreshing.store(false, Ordering::Release);
             });
             if spawned.is_err() {
@@ -571,7 +716,7 @@ mod app {
                 );
             }
             AppEvent::Finalized { ok: true, .. } => {}
-            // Shown by the captions panel and the main window (later tasks).
+            // `LiveUi` shows these.
             AppEvent::Live(_) | AppEvent::TranscriptSaved(_) => {}
         }
     }

@@ -20,6 +20,7 @@ use tmee_capture::macos::notify::notify;
 use tmee_capture::macos::translate::TRANSLATION_SETTINGS_URL;
 use tmee_model::MeetingId;
 
+use crate::library_window::captions_changed;
 use crate::library_window::transcript_list::{LineStyle, ListSync, caption_lines, line_turn, speaker_color};
 use crate::transcript::{LiveStatus, TranscriptModel};
 
@@ -104,6 +105,7 @@ pub fn open(
         *p = Slot::Opening { ended: None, latest: None, closed: false };
         false
     });
+    captions_changed(cx);
     if pending {
         return;
     }
@@ -154,6 +156,7 @@ pub fn open(
         }
         Err(e) => {
             PANEL.with(|p| *p.borrow_mut() = Slot::Closed);
+            cx.update(captions_changed);
             notify("captions-failed", "Tmee couldn't show live captions", &e.to_string(), None, None);
         }
     })
@@ -171,9 +174,30 @@ pub fn close(cx: &mut App) {
             Slot::Closed => {}
         }
     });
+    captions_changed(cx);
     if let Some((handle, _)) = open {
         remove_panel(handle, cx);
     }
+}
+
+/// Any window was closed: forgets the panel if it was that one (e.g. by Cmd-W, not `close`).
+pub(crate) fn window_closed(id: WindowId, cx: &mut App) {
+    let ours = PANEL.with(|p| {
+        let mut p = p.borrow_mut();
+        let ours = matches!(&*p, Slot::Open(h, _) if h.window_id() == id);
+        if ours {
+            *p = Slot::Closed;
+        }
+        ours
+    });
+    if ours {
+        captions_changed(cx);
+    }
+}
+
+/// `window` is a captions panel, also while it is opening or closing.
+pub(crate) fn is_panel(window: AnyWindowHandle) -> bool {
+    window.downcast::<CaptionsView>().is_some()
 }
 
 /// Removes the panel's window. Deferred: while GPUI dispatches an event to a window (the × button
@@ -206,6 +230,12 @@ pub fn set_ended(meeting: Option<MeetingId>, cx: &mut App) {
             *ended = meeting;
         }
     });
+}
+
+/// The meeting whose "Recording saved" footer the open panel shows.
+#[cfg(test)]
+pub(crate) fn ended(cx: &App) -> Option<MeetingId> {
+    open_view().and_then(|(_, v)| v.read(cx).ended.clone())
 }
 
 /// The remembered bounds when they are still on the main display, else the default place. The
