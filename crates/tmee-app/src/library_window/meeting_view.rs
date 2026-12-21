@@ -722,7 +722,7 @@ impl Render for MeetingView {
 
 /// Fakes shared with the main window's tests.
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -751,7 +751,7 @@ pub(super) mod test_support {
     pub const DURATION_MS: i64 = 100_000;
 
     impl Players {
-        pub fn opener(self: &Arc<Self>) -> OpenPlayer {
+        pub(in crate::library_window) fn opener(self: &Arc<Self>) -> OpenPlayer {
             let players = self.clone();
             Arc::new(move |tracks| {
                 players.opened.lock().unwrap().push(tracks.to_vec());

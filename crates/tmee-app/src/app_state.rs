@@ -40,7 +40,7 @@ use tmee_model::live::{SttEngine, Translator, needs_translation};
 use tmee_model::{AudioPreset, FolderId, MeetingId, TrackKind};
 use tmee_store::Library;
 
-use crate::settings::{CaptureTargetRef, Settings, StartView};
+use crate::settings::{AiSettings, CaptureTargetRef, Settings, StartView};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -291,6 +291,10 @@ impl AppState {
 
     pub fn set_captions_bounds(&mut self, bounds: Option<[f32; 4]>) -> Result<()> {
         self.update(|s| s.captions_bounds = bounds)
+    }
+
+    pub fn set_ai(&mut self, ai: AiSettings) -> Result<()> {
+        self.update(|s| s.ai = ai)
     }
 
     /// The speech and translation engines, for work outside a recording.

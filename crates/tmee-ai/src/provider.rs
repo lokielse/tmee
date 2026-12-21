@@ -90,8 +90,9 @@ pub fn default_base_url(c: &ProviderConfig) -> Option<&'static str> {
     default_url(&c.id, c.kind)
 }
 
+/// `id`: a preset's, or that of another one of its kind, like "ollama-2".
 fn default_url(id: &str, kind: ProviderKind) -> Option<&'static str> {
-    match (kind, id) {
+    match (kind, id.split('-').next().unwrap_or(id)) {
         (ProviderKind::Anthropic, _) => Some("https://api.anthropic.com"),
         (ProviderKind::OpenAi, _) => Some("https://api.openai.com/v1"),
         (ProviderKind::Gemini, _) => Some("https://generativelanguage.googleapis.com/v1beta/openai"),

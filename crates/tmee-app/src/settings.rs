@@ -3,6 +3,7 @@
 //! Missing keys take their defaults and unknown keys are ignored, so older and newer versions of
 //! the file both load. A missing or unreadable file yields the defaults (logged when corrupt).
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -47,6 +48,9 @@ pub struct AiSettings {
     pub user_name: Option<String>,
     /// Summarize each meeting once its transcript is there. Off until the user turns it on.
     pub auto_summarize: bool,
+    /// Ids of the providers with a key in the Keychain. Looking there could ask the user for
+    /// permission, only to draw a list.
+    pub saved_keys: BTreeSet<String>,
 }
 
 impl AiSettings {

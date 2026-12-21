@@ -1,0 +1,566 @@
+//! The settings window: AI providers, and summary templates.
+//!
+//! The AI tab keeps the two modes apart: subscriptions (CLI agents signed in with a plan) and API
+//! keys. What an agent reports, model lists and tests run in the background; keys go straight to
+//! the Keychain and are never read back into a field.
+
+mod providers;
+mod templates;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use gpui_kit::component::button::Button;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::TabBar;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use tmee_ai::cli::{AgentId, AgentStatus, CliConfig, spec, specs};
+use tmee_ai::{ApiKey, ProviderConfig, ProviderKind, presets};
+use tmee_store::Library;
+
+use self::providers::{EditorEvent, Line, ProviderEditor, agent_line, api_line, choice_label};
+use self::templates::TemplateEditor;
+use crate::ai::Ai;
+use crate::app_state::AppState;
+use crate::library_window::sync_theme;
+use crate::settings::AiSettings;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Ai,
+    Templates,
+}
+
+/// What the window works on; `install` sets it once at launch.
+#[derive(Clone)]
+struct Deps {
+    state: Entity<AppState>,
+    ai: Ai,
+}
+
+impl Global for Deps {}
+
+pub fn install(state: Entity<AppState>, ai: Ai, cx: &mut App) {
+    cx.set_global(Deps { state, ai });
+}
+
+enum Slot {
+    Closed,
+    /// The window is being opened; the tab to show once it is there.
+    Opening(Tab),
+    Open(AnyWindowHandle, WeakEntity<SettingsView>),
+}
+
+thread_local! {
+    static WINDOW: RefCell<Slot> = const { RefCell::new(Slot::Closed) };
+}
+
+/// Opens the settings at `tab`, or brings the open window to the front.
+pub fn open(tab: Tab, cx: &mut App) {
+    let Some(deps) = cx.try_global::<Deps>().cloned() else { return };
+    let current = WINDOW.with(|w| match &mut *w.borrow_mut() {
+        Slot::Opening(t) => {
+            *t = tab;
+            Some(None)
+        }
+        Slot::Open(handle, view) => Some(Some((*handle, view.clone()))),
+        Slot::Closed => None,
+    });
+    match current {
+        Some(None) => return,
+        Some(Some((handle, view))) => {
+            let shown = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                view.update(cx, |v, cx| v.show(tab, cx)).is_ok()
+            });
+            if shown.unwrap_or(false) {
+                cx.activate(true);
+                return;
+            }
+        }
+        None => {}
+    }
+    WINDOW.with(|w| *w.borrow_mut() = Slot::Opening(tab));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(640.0), px(640.0)), cx))),
+        window_min_size: Some(size(px(560.0), px(420.0))),
+        titlebar: Some(TitlebarOptions { title: Some("Tmee Settings".into()), ..Default::default() }),
+        focus: true,
+        ..Default::default()
+    };
+    // Shows the app menu, for Cmd-W and Cmd-Q. The library window's rule takes it away again.
+    cx.set_activation_policy(ActivationPolicy::Regular);
+    cx.activate(true);
+    let task = gpui_kit::open_window(options, cx, move |window, cx| {
+        sync_theme(window, cx);
+        cx.new(|cx| SettingsView::new(deps, tab, window, cx))
+    });
+    cx.spawn(async move |cx| {
+        let opened = task.await;
+        cx.update(|cx| {
+            let slot = match opened {
+                Ok((handle, view)) => {
+                    let tab = WINDOW.with(|w| if let Slot::Opening(t) = &*w.borrow() { *t } else { tab });
+                    view.update(cx, |v, cx| v.show(tab, cx));
+                    Slot::Open(handle, view.downgrade())
+                }
+                Err(e) => {
+                    eprintln!("tmee: cannot open the settings: {e}");
+                    Slot::Closed
+                }
+            };
+            WINDOW.with(|w| *w.borrow_mut() = slot);
+        });
+    })
+    .detach();
+}
+
+/// What the window shows below its tabs.
+enum Page {
+    List,
+    Provider { editor: Entity<ProviderEditor>, _events: Subscription },
+    Template { editor: Entity<TemplateEditor>, _events: Subscription },
+}
+
+pub struct SettingsView {
+    state: Entity<AppState>,
+    ai: Ai,
+    lib: Library,
+    tab: Tab,
+    page: Page,
+    user_name: Entity<InputState>,
+    /// What each agent reported; `None` while it is asked.
+    agents: HashMap<AgentId, Option<AgentStatus>>,
+    error: Option<SharedString>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SettingsView {
+    fn new(deps: Deps, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let Deps { state, ai } = deps;
+        let (lib, name) = {
+            let s = state.read(cx);
+            (s.library().clone(), s.settings().ai.user_name.clone().unwrap_or_default())
+        };
+        let user_name = cx.new(|cx| InputState::new(window, cx).default_value(name).placeholder("As others call you in meetings"));
+        let subscriptions = vec![
+            cx.subscribe(&user_name, |v, input, ev: &InputEvent, cx| {
+                if let InputEvent::Change = ev {
+                    let name = input.read(cx).value().trim().to_owned();
+                    v.change(|ai| ai.user_name = (!name.is_empty()).then_some(name), cx);
+                }
+            }),
+            cx.observe(&state, |_, _, cx| cx.notify()),
+            window.observe_window_appearance(|window, cx| sync_theme(window, cx)),
+        ];
+        let mut v = SettingsView { state, ai, lib, tab, page: Page::List, user_name, agents: HashMap::new(), error: None, _subscriptions: subscriptions };
+        v.check_agents(cx);
+        v
+    }
+
+    /// Goes to a tab, unless something is being edited.
+    fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if matches!(self.page, Page::List) {
+            self.tab = tab;
+            cx.notify();
+        }
+    }
+
+    fn settings<'a>(&self, cx: &'a App) -> &'a AiSettings {
+        &self.state.read(cx).settings().ai
+    }
+
+    /// Changes the AI settings and saves them.
+    fn change(&mut self, f: impl FnOnce(&mut AiSettings), cx: &mut Context<Self>) {
+        let mut ai = self.settings(cx).clone();
+        f(&mut ai);
+        let saved = self.state.update(cx, |s, cx| {
+            cx.notify();
+            s.set_ai(ai)
+        });
+        self.error = saved.err().map(|e| e.to_string().into());
+        cx.notify();
+    }
+
+    // ---- agents ----
+
+    /// The user's settings for the agent, else the usual ones.
+    fn agent_config(&self, agent: AgentId, cx: &App) -> CliConfig {
+        let own = self.settings(cx).providers.iter().filter_map(|p| p.cli.as_ref()).find(|c| c.agent == agent);
+        own.cloned().unwrap_or_else(|| CliConfig::new(agent))
+    }
+
+    /// Asks every agent again whether it is there and signed in.
+    fn check_agents(&mut self, cx: &mut Context<Self>) {
+        let configs: Vec<_> = specs().iter().filter(|s| s.id != AgentId::Custom).map(|s| self.agent_config(s.id, cx)).collect();
+        self.agents = configs.iter().map(|c| (c.agent, None)).collect();
+        let backend = self.ai.backend.clone();
+        cx.spawn(async move |v, cx| {
+            let refreshed = backend.clone();
+            // Once, before any of them is asked.
+            cx.background_spawn(async move { refreshed.forget_environment() }).await;
+            let asked: Vec<_> = configs
+                .into_iter()
+                .map(|c| {
+                    let backend = backend.clone();
+                    (c.agent, cx.background_spawn(async move { backend.agent_status(&c) }))
+                })
+                .collect();
+            for (agent, status) in asked {
+                let status = status.await;
+                let shown = v.update(cx, |v, cx| {
+                    v.agents.insert(agent, Some(status));
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ---- providers ----
+
+    /// A free id like `custom-2`: the Keychain account and the reference in the settings.
+    fn free_id(&self, base: &str, cx: &App) -> String {
+        let taken = |id: &str| self.settings(cx).providers.iter().any(|p| p.id == id);
+        if !taken(base) {
+            return base.into();
+        }
+        (2..).map(|n| format!("{base}-{n}")).find(|id| !taken(id)).unwrap_or_else(|| base.into())
+    }
+
+    fn add_agent(&mut self, agent: AgentId, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.free_id(if agent == AgentId::Custom { "command" } else { spec(agent).binary }, cx);
+        let cli = Some(CliConfig::new(agent));
+        let c = ProviderConfig { id, kind: ProviderKind::Cli, name: spec(agent).label.into(), base_url: String::new(), model: String::new(), cli };
+        self.edit(c, true, window, cx);
+    }
+
+    fn add_preset(&mut self, preset: &ProviderConfig, window: &mut Window, cx: &mut Context<Self>) {
+        let c = ProviderConfig { id: self.free_id(&preset.id, cx), ..preset.clone() };
+        self.edit(c, true, window, cx);
+    }
+
+    fn edit(&mut self, c: ProviderConfig, is_new: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let status = c.cli.as_ref().and_then(|cli| self.agents.get(&cli.agent).cloned().flatten());
+        let key_saved = self.settings(cx).saved_keys.contains(&c.id);
+        let editor = cx.new(|cx| ProviderEditor::new(c, is_new, key_saved, status, self.ai.clone(), window, cx));
+        let events = cx.subscribe(&editor, |v, _, ev: &EditorEvent, cx| match ev {
+            EditorEvent::Save(c, key) => v.save_provider(c.clone(), key.clone(), cx),
+            EditorEvent::Cancel => v.back(cx),
+            EditorEvent::Remove(id) => v.remove_provider(id.clone(), cx),
+        });
+        self.page = Page::Provider { editor, _events: events };
+        self.error = None;
+        cx.notify();
+    }
+
+    fn back(&mut self, cx: &mut Context<Self>) {
+        self.page = Page::List;
+        cx.notify();
+    }
+
+    /// Saves the key first: a provider whose key was lost is worse than a dialog that stays open.
+    fn save_provider(&mut self, c: ProviderConfig, key: Option<ApiKey>, cx: &mut Context<Self>) {
+        let Some(key) = key else { return self.provider_saved(c, false, cx) };
+        let (keys, id) = (self.ai.keys.clone(), c.id.clone());
+        let saved = cx.background_spawn(async move { keys.set(&id, &key) });
+        cx.spawn(async move |v, cx| {
+            let saved = saved.await;
+            let _ = v.update(cx, |v, cx| match (saved, &v.page) {
+                (Ok(()), _) => v.provider_saved(c, true, cx),
+                (Err(e), Page::Provider { editor, .. }) => editor.update(cx, |editor, cx| editor.failed(e, cx)),
+                (Err(e), _) => {
+                    v.error = Some(e.into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn provider_saved(&mut self, c: ProviderConfig, with_key: bool, cx: &mut Context<Self>) {
+        let is_agent = c.cli.is_some();
+        self.change(
+            |ai| {
+                if with_key {
+                    ai.saved_keys.insert(c.id.clone());
+                }
+                if ai.providers.is_empty() {
+                    ai.summary_provider = Some(c.id.clone());
+                }
+                match ai.providers.iter_mut().find(|p| p.id == c.id) {
+                    Some(p) => *p = c,
+                    None => ai.providers.push(c),
+                }
+            },
+            cx,
+        );
+        self.back(cx);
+        if is_agent {
+            self.check_agents(cx);
+        }
+    }
+
+    fn remove_provider(&mut self, id: String, cx: &mut Context<Self>) {
+        self.change(
+            |ai| {
+                ai.providers.retain(|p| p.id != id);
+                ai.saved_keys.remove(&id);
+                // Nothing takes its place by itself: that would send transcripts somewhere else.
+                ai.summary_provider.take_if(|p| *p == id);
+            },
+            cx,
+        );
+        self.back(cx);
+        let keys = self.ai.keys.clone();
+        let deleted = cx.background_spawn(async move { keys.delete(&id) });
+        cx.spawn(async move |v, cx| {
+            if let Err(e) = deleted.await {
+                let _ = v.update(cx, |v, cx| {
+                    v.error = Some(e.into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ---- rendering ----
+
+    fn ai_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ai = self.settings(cx).clone();
+        let chosen = ai.summary_provider().cloned();
+        let label = chosen.as_ref().map_or_else(|| if ai.providers.is_empty() { "Add a provider below".into() } else { "Choose a provider".into() }, choice_label);
+        let this = cx.entity().downgrade();
+        let choices = ai.providers.clone();
+        let current = ai.summary_provider.clone();
+        let picker = Button::new("summary-provider").outline().small().label(label).dropdown_caret(true).disabled(choices.is_empty()).dropdown_menu(move |mut menu, _, _| {
+            for p in &choices {
+                let (this, id) = (this.clone(), p.id.clone());
+                menu = menu.item(PopupMenuItem::new(choice_label(p)).checked(current.as_ref() == Some(&p.id)).on_click(move |_, _, cx| {
+                    let id = id.clone();
+                    let _ = this.update(cx, |v, cx| v.change(|ai| ai.summary_provider = Some(id), cx));
+                }));
+            }
+            menu
+        });
+        let automatic = match &chosen {
+            Some(p) => format!("Sends each transcript to {}.", p.name),
+            None => "Choose a provider first.".into(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(field("Your name", cx).child(column().child(Input::new(&self.user_name).small()).child(hint("Used to find your tasks.", cx))))
+            .child(field("Summaries use", cx).child(div().flex().child(picker)))
+            .child(
+                field("Automatic", cx).child(
+                    column()
+                        .child(
+                            div().h_6().flex().items_center().child(Switch::new("auto-summarize")
+                                .small()
+                                .checked(ai.auto_summarize)
+                                .label("Summarize after each meeting")
+                                .on_click(cx.listener(|v, on: &bool, _, cx| {
+                                    let on = *on;
+                                    v.change(|ai| ai.auto_summarize = on, cx);
+                                }))),
+                        )
+                        .child(hint(automatic, cx)),
+                ),
+            )
+            .child(field("Providers", cx).child(self.provider_list(&ai, cx)))
+            .into_any_element()
+    }
+
+    fn provider_list(&self, ai: &AiSettings, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        let (border, bar) = (t.border, t.muted.opacity(0.5));
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (title, agents) in [("Subscription", true), ("API key", false)] {
+            let group: Vec<_> = ai.providers.iter().filter(|p| p.cli.is_some() == agents).collect();
+            if group.is_empty() {
+                continue;
+            }
+            let title = div().px_3().py_1p5().bg(bar).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(cx.theme().muted_foreground).child(title);
+            rows.push(title.into_any_element());
+            for p in group {
+                rows.push(self.provider_row(p, ai, cx).into_any_element());
+            }
+        }
+        rows.push(div().px_3().py_2().flex().child(self.add_button(ai, cx)).into_any_element());
+        div().flex().flex_col().rounded_lg().border_1().border_color(border).overflow_hidden().children(rows.into_iter().enumerate().map(|(i, r)| {
+            div().when(i > 0, |d| d.border_t_1().border_color(border)).child(r)
+        }))
+    }
+
+    /// What the provider's row says under its name.
+    fn line(&self, p: &ProviderConfig, ai: &AiSettings) -> Line {
+        match &p.cli {
+            Some(c) => agent_line(c, self.agents.get(&c.agent).and_then(Option::as_ref)),
+            None => api_line(p, ai.saved_keys.contains(&p.id)),
+        }
+    }
+
+    fn provider_row(&self, p: &ProviderConfig, ai: &AiSettings, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let line = self.line(p, ai);
+        let config = p.clone();
+        let t = cx.theme();
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().text_sm().truncate().child(p.name.clone()))
+                    .child(div().text_xs().text_color(if line.warn { t.warning } else { t.muted_foreground }).child(line.text)),
+            )
+            .when_some(line.install, |d, url| {
+                d.child(Button::new(SharedString::from(format!("install-{}", p.id))).outline().small().label("Install…").on_click(move |_, _, cx| cx.open_url(url)))
+            })
+            .when(line.recheck, |d| {
+                d.child(Button::new(SharedString::from(format!("check-{}", p.id))).outline().small().label("Check again").on_click(cx.listener(|v, _, _, cx| v.check_agents(cx))))
+            })
+            .child(
+                Button::new(SharedString::from(format!("edit-{}", p.id)))
+                    .outline()
+                    .small()
+                    .label("Edit")
+                    .on_click(cx.listener(move |v, _, window, cx| v.edit(config.clone(), false, window, cx))),
+            )
+    }
+
+    fn add_button(&self, ai: &AiSettings, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.entity().downgrade();
+        let agents: Vec<_> = specs()
+            .iter()
+            .map(|s| {
+                let added = s.id != AgentId::Custom && ai.providers.iter().any(|p| p.cli.as_ref().is_some_and(|c| c.agent == s.id));
+                // While it is still being asked, it counts as installed.
+                let missing = matches!(self.agents.get(&s.id), Some(Some(AgentStatus { program: None, .. })));
+                (s, added, missing)
+            })
+            .collect();
+        Button::new("add-provider").outline().small().icon(IconName::Plus).label("Add").dropdown_caret(true).dropdown_menu(move |mut menu, _, _| {
+            menu = menu.label("Subscription");
+            for (s, added, missing) in &agents {
+                let (this, id) = (this.clone(), s.id);
+                menu = if *missing && !*added {
+                    menu.item(PopupMenuItem::link(format!("Install {}…", s.label), s.install_url))
+                } else {
+                    let label = if s.id == AgentId::Custom { "Custom command…" } else { s.label };
+                    menu.item(PopupMenuItem::new(label).disabled(*added).on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |v, cx| v.add_agent(id, window, cx));
+                    }))
+                };
+            }
+            let is_local = |p: &ProviderConfig| matches!(p.id.as_str(), "ollama" | "lmstudio");
+            for (title, local) in [("API key", false), ("On this Mac", true)] {
+                menu = menu.separator().label(title);
+                for p in presets().into_iter().filter(|p| is_local(p) == local) {
+                    let this = this.clone();
+                    let label = if p.id == "custom" { "OpenAI-compatible…".into() } else { p.name.clone() };
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |v, cx| v.add_preset(&p, window, cx));
+                    }));
+                }
+            }
+            menu
+        })
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match &self.page {
+            Page::Provider { editor, .. } => editor.clone().into_any_element(),
+            Page::Template { editor, .. } => editor.clone().into_any_element(),
+            Page::List => {
+                let list = match self.tab {
+                    Tab::Ai => self.ai_tab(cx),
+                    Tab::Templates => self.templates_tab(cx),
+                };
+                let tabs = TabBar::new("settings-tabs")
+                    .segmented()
+                    .small()
+                    .selected_index(if self.tab == Tab::Ai { 0 } else { 1 })
+                    .children(["AI", "Templates"])
+                    .on_click(cx.listener(|v, ix: &usize, _, cx| v.show(if *ix == 0 { Tab::Ai } else { Tab::Templates }, cx)));
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(div().flex().justify_center().py_2p5().border_b_1().border_color(cx.theme().border).child(tabs))
+                    .child(
+                        div().id("settings-list").flex_1().min_h_0().overflow_y_scroll().px_5().py_4().child(list).when_some(self.error.clone(), |d, e| {
+                            d.child(div().pt_3().text_sm().text_color(cx.theme().danger).child(e))
+                        }),
+                    )
+                    .into_any_element()
+            }
+        };
+        div().size_full().bg(cx.theme().background).text_color(cx.theme().foreground).child(content)
+    }
+}
+
+// ---- shared pieces ----
+
+/// A form row: the label on the left; the caller adds what is on the right.
+fn field(label: impl Into<SharedString>, cx: &App) -> Field {
+    Field { label: label.into(), color: cx.theme().muted_foreground }
+}
+
+struct Field {
+    label: SharedString,
+    color: Hsla,
+}
+
+impl Field {
+    fn child(self, content: impl IntoElement) -> Div {
+        div()
+            .flex()
+            .items_start()
+            .gap_3()
+            .child(div().w(px(110.0)).flex_none().pt_0p5().text_right().text_sm().text_color(self.color).child(self.label))
+            .child(div().flex_1().min_w_0().child(content))
+    }
+}
+
+fn column() -> Div {
+    div().flex().flex_col().gap_1()
+}
+
+fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
+    div().text_xs().text_color(cx.theme().muted_foreground).child(text.into())
+}
+
+/// An editor page: a title, the form, and its buttons at the bottom.
+fn editor_page(title: impl Into<SharedString>, form: impl IntoElement, buttons: impl IntoElement, cx: &App) -> Div {
+    let t = cx.theme();
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(div().px_5().py_3().border_b_1().border_color(t.border).font_weight(FontWeight::SEMIBOLD).child(title.into()))
+        .child(div().id("settings-form").flex_1().min_h_0().overflow_y_scroll().px_5().py_4().child(form))
+        .child(div().px_5().py_3().border_t_1().border_color(t.border).child(buttons))
+}
+
+#[cfg(test)]
+mod tests;

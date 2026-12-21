@@ -37,10 +37,13 @@ mod app {
     use objc2_app_kit::NSMenu;
     use tmee_app::app_state::{AppDeps, AppEvent, AppState, MacLiveFactory, MacSourceFactory, RecorderStatus, quit_ready};
     use tmee_app::captions;
+    use tmee_app::ai::{Ai, SystemAi};
+    use tmee_app::keychain::Keychain;
     use tmee_app::library_window::{self, Route, Services};
     use tmee_app::live_ui::LiveUi;
     use tmee_app::menu_model::language_label;
     use tmee_app::settings::default_settings_path;
+    use tmee_app::settings_window;
     use tmee_capture::macos::notify::{self, NotifyAction, notify};
     use tmee_capture::macos::speech::{AppleSpeech, LangStatus, LanguageOption, speech_locales};
     use tmee_capture::macos::translate::translation_languages;
@@ -65,7 +68,9 @@ mod app {
 
     actions!(tmee, [
         /// Tmee → Quit Tmee (Cmd-Q): the same finalize-waiting quit as the status item's Quit.
-        QuitTmee
+        QuitTmee,
+        /// Tmee → Settings… (Cmd-,).
+        ShowSettings
     ]);
 
     pub fn run() {
@@ -96,6 +101,7 @@ mod app {
                     live: Arc::new(MacLiveFactory),
                 })
             });
+            let ai = Ai { backend: Arc::new(SystemAi), keys: Arc::new(Keychain) };
             let settings = state.read(cx).settings().clone();
             library_window::set_services(Services { live: state.read(cx).live_factory(), settings: settings.clone() }, cx);
             let lists = Arc::new(Mutex::new(Lists::default()));
@@ -126,9 +132,11 @@ mod app {
             cx.on_action(move |_: &QuitTmee, _| {
                 let _ = quit_tx.send(MenuAction::Quit);
             });
-            cx.bind_keys([KeyBinding::new("cmd-q", QuitTmee, None)]);
+            settings_window::install(state.clone(), ai.clone(), cx);
+            cx.on_action(|_: &ShowSettings, cx| cx.defer(|cx| settings_window::open(settings_window::Tab::Ai, cx)));
+            cx.bind_keys([KeyBinding::new("cmd-q", QuitTmee, None), KeyBinding::new("cmd-,", ShowSettings, None)]);
             cx.set_menus([
-                Menu { name: "Tmee".into(), items: vec![MenuItem::action("Quit Tmee", QuitTmee)], disabled: false },
+                Menu { name: "Tmee".into(), items: vec![MenuItem::action("Settings…", ShowSettings), MenuItem::separator(), MenuItem::action("Quit Tmee", QuitTmee)], disabled: false },
                 Menu { name: "File".into(), items: vec![MenuItem::action("Close Window", library_window::CloseWindow)], disabled: false },
             ]);
             let live = LiveUi::new(state.clone(), shortcut_symbols(&settings.hotkey), tx.clone(), cx);
@@ -535,6 +543,10 @@ mod app {
                     Ok(())
                 }
                 MenuAction::SetReminder(on) => self.state.update(cx, |s, _| s.set_reminder_enabled(on)),
+                MenuAction::ShowSettings => {
+                    settings_window::open(settings_window::Tab::Ai, cx);
+                    Ok(())
+                }
                 MenuAction::ShowPermissions => {
                     let video = self.state.read(cx).settings().video.is_some();
                     permissions::open(video, cx);
