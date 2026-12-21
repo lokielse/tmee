@@ -22,7 +22,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test --locked --workspace --no-fail-fast
+        # Speech recognition has no languages on the runners' virtual machines.
+        run: cargo test --locked --workspace --no-fail-fast -- --skip locales_include_en_us
 
   # The same packaging as a release (ad-hoc signed), so that problems show up in the pull request.
   package:

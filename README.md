@@ -87,7 +87,7 @@ the original text, the translation or both.
 ### CI and releases
 
 CI runs clippy and the tests on every pull request and every push to `main`, and keeps a disk image as
-a build artifact. Tests that need permissions, audio devices or speech models are ignored there.
+a build artifact. Tests that need permissions, audio devices or speech recognition don't run there.
 
 Releases are made by [release-please](https://github.com/googleapis/release-please) from the
 [Conventional Commits](https://www.conventionalcommits.org/) on `main`:

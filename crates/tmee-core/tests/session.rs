@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tmee_capture::caf::read_caf;
 use tmee_capture::source::{AudioSource, CaptureError, FakeAudioSource, VideoSource};
@@ -258,20 +258,32 @@ fn media_clock_follows_pause() {
 #[test]
 fn pause_cuts_time() {
     let (_d, l) = lib();
+    // Sleeps can take much longer than asked on a busy machine, so the recorded time is compared
+    // with the time that really passed: `inner` is certainly recorded, `outer` is the most possible.
+    let before_start = Instant::now();
     let mut s = start_caf(&l, cfg(&l, None), Sources { audio: vec![fake(TrackKind::Mic, 1)], video: None }).unwrap();
+    let after_start = Instant::now();
     sleep(Duration::from_millis(300));
+    let before_pause = Instant::now();
     s.pause();
+    let after_pause = Instant::now();
     assert!(s.is_paused());
     sleep(Duration::from_millis(500));
+    let before_resume = Instant::now();
     s.resume();
+    let after_resume = Instant::now();
     assert!(!s.is_paused());
     sleep(Duration::from_millis(300));
-    let el = s.elapsed().as_millis() as i64;
-    assert!((el - 600).abs() <= 100, "elapsed {el} ms");
+    let before_read = Instant::now();
+    let el = s.elapsed();
+    let after_read = Instant::now();
+    let inner = (before_pause - after_start) + (before_read - after_resume);
+    let outer = (after_pause - before_start) + (after_read - before_resume);
+    assert!(inner <= el && el <= outer, "elapsed {el:?}, expected {inner:?} to {outer:?}");
     let id = s.stop().unwrap();
     let mic = read_caf(&l.meeting_dir(&id).join("mic.caf")).unwrap();
     let secs = mic.samples.len() as f64 / 48_000.0;
-    assert!((secs - 0.6).abs() <= 0.15, "recorded {secs} s");
+    assert!((secs - el.as_secs_f64()).abs() <= 0.15, "recorded {secs} s of {el:?}");
 }
 
 #[test]
