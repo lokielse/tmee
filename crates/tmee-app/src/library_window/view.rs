@@ -25,13 +25,19 @@ use tmee_capture::macos::notify::notify;
 use tmee_store::Library;
 
 use super::live_view::{LiveHandle, LiveView, status_glyph, status_text};
+use super::meeting_view::{Back, MeetingView, OpenPlayer, Services, open_player};
 use super::{FolderSection, LibraryModel, MeetingRow, Route, route_for_row};
 use crate::app_state::RecorderStatus;
 
 actions!(tmee_library, [
     /// Closes the key window (File → Close Window, Cmd-W).
-    CloseWindow
+    CloseWindow,
+    /// Plays or pauses the shown meeting (Space).
+    TogglePlayback
 ]);
+
+/// Key context of the whole window content. Dialogs are outside it, so Space types in theirs.
+const CONTEXT: &str = "TmeeLibrary";
 
 enum Slot {
     Closed,
@@ -58,10 +64,10 @@ fn open_view() -> Option<Entity<LibraryView>> {
     })
 }
 
-/// Call once at launch: Cmd-W closes the key window, and closing the last window hides the
+/// Call once at launch: Space plays a meeting page, Cmd-W closes the key window, and closing the last window hides the
 /// Dock icon again (the permissions window counts too).
 pub fn install(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("cmd-w", CloseWindow, None)]);
+    cx.bind_keys([KeyBinding::new("cmd-w", CloseWindow, None), KeyBinding::new("space", TogglePlayback, Some(CONTEXT))]);
     cx.on_action(|_: &CloseWindow, cx| {
         if let Some(w) = cx.active_window() {
             // The action arrives inside the window's own update, where updating it again fails.
@@ -229,6 +235,12 @@ pub fn captions_changed(cx: &mut App) {
     }
 }
 
+/// The engines and settings meeting pages transcribe and translate with. Call it at launch and
+/// whenever the settings change; until then a page cannot transcribe.
+pub fn set_services(services: Services, cx: &mut App) {
+    cx.set_global(services);
+}
+
 /// Follows the system light/dark appearance and accent color.
 pub fn sync_theme(window: &mut Window, cx: &mut App) {
     Theme::sync_system_appearance(Some(window), cx);
@@ -300,6 +312,10 @@ pub struct LibraryView {
     folder: FolderId,
     /// The current recording.
     live: Option<Entity<LiveView>>,
+    /// The page of the route's meeting.
+    page: Option<(Entity<MeetingView>, Subscription)>,
+    open_player: OpenPlayer,
+    window: AnyWindowHandle,
     /// The last change that failed.
     error: Option<SharedString>,
     /// The library could not be read; `model` is the last good snapshot (empty at first).
@@ -320,6 +336,12 @@ impl LibraryView {
                     v.reload(cx);
                 }
             }),
+            // The focused element went away (e.g. a button): Space must still reach the window.
+            cx.on_focus_lost(window, |v, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    v.focus.clone().focus(window, cx);
+                }
+            }),
         ];
         let (handle, status) = LIVE.with(|l| {
             let l = l.borrow();
@@ -329,6 +351,9 @@ impl LibraryView {
             route: Route::Folder(lib.inbox()),
             folder: lib.inbox(),
             live: handle.map(|h| cx.new(|cx| LiveView::new(h, status, cx))),
+            page: None,
+            open_player: open_player(),
+            window: window.window_handle(),
             lib,
             model: LibraryModel::default(),
             error: None,
@@ -363,6 +388,7 @@ impl LibraryView {
             Err(e) => self.load_error = Some(format!("Couldn't read the library: {e}").into()),
         }
         self.settle_route(ended);
+        self.sync_page(true, cx);
         cx.notify();
     }
 
@@ -375,7 +401,32 @@ impl LibraryView {
     fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
         self.route = route;
         self.settle_route(None);
+        self.sync_page(false, cx);
         cx.notify();
+    }
+
+    /// Opens the page of the route's meeting and closes any other one, which stops its playback;
+    /// `reload`: a page that stays is read again.
+    fn sync_page(&mut self, reload: bool, cx: &mut Context<Self>) {
+        let wanted = match &self.route {
+            Route::Meeting(id) => Some(id.clone()),
+            _ => None,
+        };
+        if let Some((page, _)) = self.page.take_if(|(p, _)| Some(p.read(cx).id()) != wanted.as_ref()) {
+            page.update(cx, |p, _| p.stop());
+        }
+        let Some(id) = wanted else { return };
+        let folder: SharedString = self.section().map_or_else(|| "Back".into(), |s| s.folder.name.clone().into());
+        match &self.page {
+            Some((page, _)) if reload => page.update(cx, |p, cx| p.reload(folder, cx)),
+            Some(_) => {}
+            None => {
+                let (lib, open, window) = (self.lib.clone(), self.open_player.clone(), self.window);
+                let page = cx.new(|cx| MeetingView::new(id, lib, folder, open, window, cx));
+                let back = cx.subscribe(&page, |v, _, _: &Back, cx| v.navigate(Route::Folder(v.folder.clone()), cx));
+                self.page = Some((page, back));
+            }
+        }
     }
 
     fn live_meeting(&self, cx: &App) -> Option<MeetingId> {
@@ -773,10 +824,7 @@ impl LibraryView {
     fn render_main(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pane = match (&self.route, &self.live) {
             (Route::Live, Some(live)) => live.clone().into_any_element(),
-            (Route::Meeting(id), _) => match self.model.sections().iter().flat_map(|s| &s.meetings).find(|m| m.id == *id) {
-                Some(m) => self.render_meeting_page(m, cx),
-                None => self.render_folder(cx),
-            },
+            (Route::Meeting(_), _) if let Some((page, _)) = &self.page => page.clone().into_any_element(),
             _ => self.render_folder(cx),
         };
         v_flex()
@@ -785,40 +833,6 @@ impl LibraryView {
             .h_full()
             .children(self.render_banners(cx))
             .child(div().flex().flex_1().min_h_0().w_full().child(pane))
-    }
-
-    /// The meeting's page (a placeholder until the meeting page exists): back to its folder,
-    /// title and when it was recorded.
-    fn render_meeting_page(&self, m: &MeetingRow, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.theme();
-        let back = self.section().map_or_else(|| "Back".to_owned(), |s| s.folder.name.clone());
-        let folder = self.folder.clone();
-        v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .child(
-                v_flex()
-                    .flex_none()
-                    .items_start()
-                    .px(px(18.0))
-                    .pt_2()
-                    .pb(px(10.0))
-                    .border_b_1()
-                    .border_color(t.border)
-                    .child(
-                        Button::new("back")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ChevronLeft)
-                            .label(back)
-                            .on_click(cx.listener(move |v, _, _, cx| v.navigate(Route::Folder(folder.clone()), cx))),
-                    )
-                    .child(div().mt_1().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(m.title.clone()))
-                    .child(div().text_xs().text_color(t.muted_foreground).child(format!("{} · {}", m.started_at_label, m.duration_label))),
-            )
-            .child(div().flex_1().flex().items_center().justify_center().text_sm().text_color(t.muted_foreground).child("Meeting page"))
-            .into_any_element()
     }
 
     /// A folder's meetings.
@@ -937,7 +951,15 @@ impl Render for LibraryView {
         let t = cx.theme();
         let (bg, fg) = (t.background, t.foreground);
         h_flex()
+            .key_context(CONTEXT)
             .track_focus(&self.focus)
+            .on_action(cx.listener(|v, _: &TogglePlayback, window, cx| {
+                let toggled = v.page.as_ref().is_some_and(|(p, _)| p.update(cx, |p, cx| p.toggle(window, cx)));
+                if !toggled {
+                    // Nothing to play: Space presses the focused button.
+                    cx.propagate();
+                }
+            }))
             .size_full()
             .items_start()
             .bg(bg)
@@ -949,9 +971,16 @@ impl Render for LibraryView {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Context, Empty, IntoElement, Render, TestAppContext, Window};
+    use std::rc::Rc;
+    use std::sync::Arc;
 
-    use super::install;
+    use gpui_kit::component::{Root, WindowExt as _};
+    use gpui_kit::{AppContext as _, Context, Empty, Entity, IntoElement, Render, TestAppContext, VisualTestContext, Window};
+    use tmee_model::MeetingStatus;
+    use tmee_store::Library;
+
+    use super::super::meeting_view::test_support::{Players, add_lines, library, meeting};
+    use super::{LibraryView, Route, install};
 
     struct Blank;
 
@@ -971,5 +1000,107 @@ mod tests {
         assert!(cx.update(|cx| cx.active_window()).is_some());
         cx.simulate_keystrokes(window.into(), "cmd-w");
         assert_eq!(cx.update(|cx| cx.windows().len()), 0);
+    }
+
+    /// The main window's content with fake players.
+    fn window<'a>(cx: &'a mut TestAppContext, lib: &Library, players: &Arc<Players>) -> (Entity<LibraryView>, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            install(cx);
+        });
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let v = cx.new(|cx| LibraryView::new(lib.clone(), String::new(), None, window, cx));
+            v.update(cx, |v, _| v.open_player = players.opener());
+            v.read(cx).focus.clone().focus(window, cx);
+            view = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        (view.unwrap(), cx)
+    }
+
+    fn go(view: &Entity<LibraryView>, route: Route, cx: &mut VisualTestContext) {
+        view.update(cx, |v, cx| v.navigate(route, cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn space_plays_unless_a_text_field_has_the_focus(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        let players = Arc::<Players>::default();
+        let (view, cx) = window(cx, &lib, &players);
+        go(&view, Route::Meeting(id), cx);
+        cx.simulate_keystrokes("space");
+        assert!(players.is_playing());
+        cx.simulate_keystrokes("space");
+        assert!(!players.is_playing());
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.open_name_dialog("Rename", "OK", String::new(), Rc::new(|_, _, _| Ok(())), window, cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("a space b");
+        assert!(!players.is_playing());
+        let typed = view.read_with(cx, |v, cx| v.dialog.as_ref().unwrap().field.read(cx).input.read(cx).value());
+        assert_eq!(typed, "a b");
+
+        cx.update(|window, cx| window.close_dialog(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("space");
+        assert!(players.is_playing());
+    }
+
+    #[gpui_kit::test]
+    fn leaving_a_page_stops_its_playback(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let (a, b) = (meeting(&lib, MeetingStatus::Ready), meeting(&lib, MeetingStatus::Ready));
+        add_lines(&lib, &a, 3);
+        let players = Arc::<Players>::default();
+        let (view, cx) = window(cx, &lib, &players);
+        go(&view, Route::Meeting(a.clone()), cx);
+        cx.simulate_keystrokes("space");
+        assert!(players.is_playing());
+        // Reloading keeps the page and its playback.
+        view.update(cx, |v, cx| v.reload(cx));
+        cx.run_until_parked();
+        assert_eq!((players.is_playing(), players.opened()), (true, 1));
+
+        // On to another meeting, then to the folder while that one's player still opens.
+        go(&view, Route::Meeting(b.clone()), cx);
+        assert_eq!((players.is_playing(), players.alive()), (false, 1));
+        let inbox = Route::Folder(lib.inbox());
+        go(&view, inbox.clone(), cx);
+        view.update(cx, |v, cx| {
+            v.navigate(Route::Meeting(b), cx);
+            v.navigate(inbox.clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(players.alive(), 0);
+
+        // Deleting the shown meeting.
+        go(&view, Route::Meeting(a.clone()), cx);
+        cx.simulate_keystrokes("space");
+        lib.delete_meeting(&a).unwrap();
+        view.update(cx, |v, cx| v.reload(cx));
+        assert_eq!((players.is_playing(), players.alive()), (false, 0));
+        view.read_with(cx, |v, _| assert_eq!(v.route, inbox));
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_window_stops_playback(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        let players = Arc::<Players>::default();
+        let (view, cx) = window(cx, &lib, &players);
+        go(&view, Route::Meeting(id), cx);
+        cx.simulate_keystrokes("space");
+        assert!(players.is_playing());
+        // Only the window keeps the view alive.
+        drop(view);
+        cx.simulate_keystrokes("cmd-w");
+        cx.run_until_parked();
+        assert_eq!((players.is_playing(), players.alive()), (false, 0));
     }
 }

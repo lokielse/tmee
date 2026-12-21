@@ -34,7 +34,7 @@ mod app {
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2_app_kit::NSMenu;
-    use tmee_app::library_window;
+    use tmee_app::library_window::{self, Services};
     use tmee_app::app_state::{AppDeps, AppEvent, AppState, MacLiveFactory, MacSourceFactory, RecorderStatus, quit_ready};
     use tmee_app::settings::default_settings_path;
     use tmee_capture::macos::notify::{self, NotifyAction, notify};
@@ -90,6 +90,7 @@ mod app {
                 })
             });
             let settings = state.read(cx).settings().clone();
+            library_window::set_services(Services { live: state.read(cx).live_factory(), settings: settings.clone() }, cx);
             let lists = Arc::new(Mutex::new(Lists::default()));
             let model = Rc::new(RefCell::new(MenuModel {
                 status: RecorderStatus::Idle,
@@ -341,6 +342,9 @@ mod app {
             m.warnings = s.warnings().iter().map(warning_line).collect();
             if m.settings != *s.settings() {
                 m.settings = s.settings().clone();
+                let services = Services { live: s.live_factory(), settings: s.settings().clone() };
+                drop(m);
+                library_window::set_services(services, cx);
             }
         }
 

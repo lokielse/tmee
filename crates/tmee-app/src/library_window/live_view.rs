@@ -191,7 +191,7 @@ impl LiveView {
     }
 
     /// Notes under the header once lines exist: live transcript failed, translation hint.
-    fn render_notes(failed: Option<String>, hint: Option<String>, t: &Theme) -> Option<Div> {
+    pub(super) fn render_notes(failed: Option<String>, hint: Option<String>, t: &Theme) -> Option<Div> {
         if failed.is_none() && hint.is_none() {
             return None;
         }
@@ -272,7 +272,7 @@ fn line_style(t: &Theme) -> LineStyle {
 
 /// One transcript row: `mm:ss` gutter, then the speaker (12 px semibold, speaker color) above the
 /// text.
-fn line_row(line: &Line, t: &Theme) -> Div {
+pub(super) fn line_row(line: &Line, t: &Theme) -> Div {
     let style = line_style(t);
     let at = std::time::Duration::from_millis(line.start_ms.max(0) as u64);
     h_flex()

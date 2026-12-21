@@ -30,7 +30,7 @@ global-hotkey = "0.11"
 # The captions panel reaches its NSWindow through GPUI's window handle.
 raw-window-handle = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSAttributedString", "NSDictionary", "NSURL", "NSArray", "NSObject", "NSGeometry"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSAttributedString", "NSDictionary", "NSURL", "NSArray", "NSObject", "NSGeometry", "NSLocale"] }
 objc2-app-kit = { version = "0.3.2", features = ["NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSButtonCell", "NSCell", "NSControl", "NSView", "NSResponder", "NSMenu", "NSMenuItem", "NSImage", "NSFont", "NSColor", "NSColorSpace", "NSAttributedString", "NSApplication", "NSFontDescriptor", "NSWorkspace", "NSText", "NSEvent", "NSAccessibilityProtocols", "NSWindow", "NSAppearance"] }
 
 [dev-dependencies]

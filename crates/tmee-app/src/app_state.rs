@@ -89,6 +89,18 @@ pub trait LiveFactory: Send + Sync {
     fn preferred_language(&self) -> String;
 }
 
+/// The language a transcript in `meeting_language` is translated to: `target` if given, else the
+/// user's language (the saved one, else the OS's). `None` when translation is off or both
+/// languages are the same.
+pub fn translation_target(s: &Settings, target: Option<&str>, live: &dyn LiveFactory, meeting_language: &str) -> Option<String> {
+    let to = target.map_or_else(|| user_language(s, live), str::to_owned);
+    (s.translation_enabled && needs_translation(meeting_language, &to)).then_some(to)
+}
+
+fn user_language(s: &Settings, live: &dyn LiveFactory) -> String {
+    s.user_language.clone().unwrap_or_else(|| live.preferred_language())
+}
+
 pub struct AppDeps {
     pub library: Library,
     pub settings_path: PathBuf,
@@ -270,9 +282,14 @@ impl AppState {
         self.update(|s| s.captions_bounds = bounds)
     }
 
+    /// The speech and translation engines, for work outside a recording.
+    pub fn live_factory(&self) -> Arc<dyn LiveFactory> {
+        self.live.clone()
+    }
+
     /// The language translations go to: the saved one, else the OS's preferred language.
     pub fn user_language(&self) -> String {
-        self.settings.user_language.clone().unwrap_or_else(|| self.live.preferred_language())
+        user_language(&self.settings, &*self.live)
     }
 
     /// The meeting being recorded.
@@ -322,8 +339,7 @@ impl AppState {
         };
         let cfg = SessionConfig { folder: self.target_folder(), title: meeting_title(), preset: s.preset, video: video_kind };
         let (preset, meeting_language, live_on) = (s.preset, s.meeting_language.clone(), s.live_transcript);
-        let user_language = self.user_language();
-        let translate_to = (s.translation_enabled && needs_translation(&meeting_language, &user_language)).then_some(user_language);
+        let translate_to = translation_target(s, None, &*self.live, &meeting_language);
         let session = RecordingSession::start_with_deps(&self.lib, cfg, Sources { audio, video }, (self.session_deps)())?;
         let events = session.events();
         let id = session.id().clone();
