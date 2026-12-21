@@ -1,4 +1,5 @@
-//! One meeting's page: header (back, title, meta line), the transcript and the player bar.
+//! One meeting's page: header (back, title, meta line), the transcript, the player bar and the
+//! summary beside them (`summary_panel`), or behind a tab when the page is narrow.
 //!
 //! Playback: the player opens in the background once the meeting is saved, and reopens when a
 //! reload finds other track files (the .caf → .m4a swap). It belongs to the page: leaving the page
@@ -14,8 +15,10 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -23,11 +26,14 @@ use tmee_capture::macos::player::Player;
 use tmee_model::{AudioPreset, MeetingId, MeetingStatus, TrackKind};
 use tmee_store::{Library, Meeting};
 
+use super::export;
 use super::live_view::{LiveView, line_row};
 use super::meeting_jobs::{
     About, Finishing, Jobs, Note, Services, Work, clear_translation_note, is_finishing, note, running, start_transcription, start_translation, wants_translation,
 };
+use super::summary_panel::{PlayFrom, SummaryPanel};
 use super::transcript_list::ListSync;
+use super::view::{SIDEBAR_WIDTH, show_error};
 use super::{duration_label, started_at_label};
 use crate::app_state::format_elapsed;
 use crate::menu_model::language_label;
@@ -36,6 +42,8 @@ use crate::transcript::TranscriptModel;
 const POLL: Duration = Duration::from_millis(100);
 /// After the user scrolled, playback leaves the list alone this long.
 const SCROLL_REST: Duration = Duration::from_secs(3);
+/// Below this width the summary is behind a tab.
+const WIDE: Pixels = px(860.0);
 const SKIP_MS: i64 = 10_000;
 const RATES: [(f32, &str); 4] = [(1.0, "1×"), (1.25, "1.25×"), (1.5, "1.5×"), (2.0, "2×")];
 
@@ -58,7 +66,7 @@ pub fn skip(position_ms: i64, delta_ms: i64, duration_ms: i64) -> i64 {
 }
 
 /// English name of a BCP 47 language without its region: "English", "Chinese, Simplified".
-fn language_name(id: &str) -> String {
+pub(super) fn language_name(id: &str) -> String {
     let mut parts = id.split(['-', '_']);
     let mut short = parts.next().unwrap_or_default().to_owned();
     if let Some(script) = parts.next().filter(|p| p.len() == 4) {
@@ -167,6 +175,11 @@ pub(super) struct MeetingView {
     /// The line at the playback position.
     current: Option<usize>,
 
+    pub(super) summary: Entity<SummaryPanel>,
+    _summary_sub: Subscription,
+    /// On a narrow page: the summary is shown, not the transcript.
+    summary_tab: bool,
+
     /// `stop` was called: nothing starts any more.
     left: bool,
     /// Missing translations were asked for since the page opened.
@@ -186,6 +199,14 @@ impl MeetingView {
             move |_, _, cx| at.set(Some(cx.background_executor().now()))
         });
         let (slider, slider_sub) = Self::new_slider(0, 0, cx);
+        let summary = cx.new(|cx| SummaryPanel::new(id.clone(), lib.clone(), cx));
+        let summary_sub = cx.subscribe(&summary, |v, _, ev: &PlayFrom, cx| {
+            let (ms, this, window) = (ev.0, cx.weak_entity(), v.window);
+            // The event comes from inside the window's own update.
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| this.update(cx, |v, cx| v.play_at(ms, window, cx)));
+            });
+        });
         let mut v = MeetingView {
             id,
             lib,
@@ -210,6 +231,9 @@ impl MeetingView {
             playing: false,
             rate: 1.0,
             current: None,
+            summary,
+            _summary_sub: summary_sub,
+            summary_tab: false,
             left: false,
             translated: false,
             _globals: [
@@ -253,10 +277,13 @@ impl MeetingView {
 
     fn load(&mut self, cx: &mut Context<Self>) -> tmee_store::Result<()> {
         let meeting = self.lib.meeting(&self.id)?;
-        let model = TranscriptModel::from_segments(&self.lib.segments(&self.id)?, meeting.audio_preset);
+        let segments = self.lib.segments(&self.id)?;
+        let model = TranscriptModel::from_segments(&segments, meeting.audio_preset);
         let tracks = self.lib.tracks(&self.id)?;
         self.meeting = Some(meeting);
         self.set_model(model);
+        let encoding = self.encoding();
+        self.summary.update(cx, |p, cx| p.refresh(&segments, encoding, cx));
 
         let dir = self.lib.meeting_dir(&self.id);
         let audio = tracks.iter().filter(|t| matches!(t.kind, TrackKind::System | TrackKind::Mic));
@@ -476,9 +503,14 @@ impl MeetingView {
         self.seek(skip(self.position_ms, delta_ms, self.duration_ms), window, cx);
     }
 
-    /// Plays from the start of a line; one clicked while the player opens plays once it is open.
     fn play_from(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(start) = self.model.lines().get(line).map(|l| l.start_ms) else { return };
+        if let Some(start) = self.model.lines().get(line).map(|l| l.start_ms) {
+            self.play_at(start, window, cx);
+        }
+    }
+
+    /// Plays from `start`; asked while the player opens, it plays once it is open.
+    fn play_at(&mut self, start: i64, window: &mut Window, cx: &mut Context<Self>) {
         match self.player {
             PlayerState::Ready(_) => {
                 self.seek(start, window, cx);
@@ -513,6 +545,7 @@ impl MeetingView {
     // ---- rendering ----
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let export = self.render_export(cx);
         let t = cx.theme();
         let has_lines = !self.model.lines().is_empty();
         // Without lines the page itself says so.
@@ -546,7 +579,7 @@ impl MeetingView {
                     .gap_3()
                     .child(div().flex_1().min_w_0().truncate().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(title))
                     .when(has_lines, |d| {
-                        d.child(
+                        d.child(export).child(
                             div().flex_none().debug_selector(|| "transcribe-again".into()).child(
                                 Button::new("transcribe-again")
                                     .outline()
@@ -567,6 +600,21 @@ impl MeetingView {
                     .child(meta)
                     .when_some(working, |d, label| d.child(Spinner::new().xsmall()).child(label)),
             )
+    }
+
+    fn render_export(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.weak_entity();
+        let lines = export::Lines { any: true, translated: self.model.lines().iter().any(|l| l.translation.is_some()) };
+        Button::new("export").outline().xsmall().label("Export").dropdown_caret(true).disabled(self.busy(cx)).dropdown_menu(move |menu, _, _| {
+            let this = this.clone();
+            export::menu(menu, lines, move |format, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    // The summary the page shows.
+                    let summary = v.summary.read(cx).summary().cloned();
+                    export::save(&v.lib, &v.id, format, summary, cx, show_error);
+                });
+            })
+        })
     }
 
     /// Instead of lines: why there are none, and "Transcribe" when that can help.
@@ -700,40 +748,75 @@ impl MeetingView {
     }
 }
 
-impl Render for MeetingView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl MeetingView {
+    /// The transcript, or why there is none, with the notes about it above.
+    fn render_transcript(&self, cx: &mut Context<Self>) -> Div {
         let note = note(&self.id, cx);
-        let page = v_flex().size_full().min_w_0().child(self.render_header(cx));
-        let page = if self.model.lines().is_empty() {
-            page.child(self.render_empty(note, cx))
-        } else {
-            let (hint, mut problem) = match note {
-                Some(n) if n.about == About::TranslationLanguage => (Some(n.text), None),
-                n => (None, n.map(|n| n.text)),
-            };
-            if self.error.is_some() {
-                problem = self.error.clone();
-            }
-            page.children(LiveView::render_notes(problem, hint, cx.theme())).child(div().flex_1().min_h_0().child(self.render_list(cx)))
+        let page = v_flex().flex_1().min_h_0().w_full().debug_selector(|| "transcript".into());
+        if self.model.lines().is_empty() {
+            return page.child(self.render_empty(note, cx));
+        }
+        let (hint, mut problem) = match note {
+            Some(n) if n.about == About::TranslationLanguage => (Some(n.text), None),
+            n => (None, n.map(|n| n.text)),
         };
-        page.child(self.render_player(cx))
+        if self.error.is_some() {
+            problem = self.error.clone();
+        }
+        page.children(LiveView::render_notes(problem, hint, cx.theme())).child(div().flex_1().min_h_0().child(self.render_list(cx)))
+    }
+
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tabs = TabBar::new("page-tabs")
+            .segmented()
+            .small()
+            .selected_index(self.summary_tab as usize)
+            .on_click(cx.listener(|v, ix: &usize, _, cx| {
+                v.summary_tab = *ix == 1;
+                cx.notify();
+            }))
+            .children(["Transcript", "Summary"]);
+        h_flex().flex_none().justify_center().py_1p5().border_b_1().border_color(cx.theme().border).child(div().debug_selector(|| "page-tabs".into()).child(tabs))
+    }
+}
+
+impl Render for MeetingView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = v_flex().size_full().min_w_0().child(self.render_header(cx));
+        if window.viewport_size().width - SIDEBAR_WIDTH < WIDE {
+            let page = page.child(self.render_tabs(cx));
+            let page = if self.summary_tab {
+                page.child(div().flex_1().min_h_0().w_full().child(self.summary.clone()))
+            } else {
+                page.child(self.render_transcript(cx))
+            };
+            return page.child(self.render_player(cx)).into_any_element();
+        }
+        let page = page.child(self.render_transcript(cx)).child(self.render_player(cx));
+        h_resizable("meeting-page")
+            .child(resizable_panel().child(page))
+            .child(resizable_panel().size(px(340.0)).size_range(px(280.0)..px(520.0)).fixed().child(self.summary.clone()))
+            .into_any_element()
     }
 }
 
 /// Fakes shared with the main window's tests.
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use gpui_kit::component::Root;
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
     use tmee_model::fake::{FakeStt, FakeTranslator};
     use tmee_model::live::{Segment, SegmentId, SttEngine, SttStream, SttUpdate, Translator};
     use tmee_model::{AudioPreset, MeetingId, MeetingStatus, TrackKind};
     use tmee_store::{Library, NewMeeting, TrackRecord};
 
     use super::super::meeting_jobs::Services;
-    use super::{OpenPlayer, Playback};
+    use super::{MeetingView, OpenPlayer, Playback};
+    use crate::ai::test_support::ai;
     use crate::app_state::LiveFactory;
     use crate::settings::Settings;
 
@@ -751,7 +834,7 @@ pub(super) mod test_support {
     pub const DURATION_MS: i64 = 100_000;
 
     impl Players {
-        pub fn opener(self: &Arc<Self>) -> OpenPlayer {
+        pub(in crate::library_window) fn opener(self: &Arc<Self>) -> OpenPlayer {
             let players = self.clone();
             Arc::new(move |tracks| {
                 players.opened.lock().unwrap().push(tracks.to_vec());
@@ -871,13 +954,26 @@ pub(super) mod test_support {
     }
 
     pub fn services(engines: &Arc<Engines>) -> Services {
-        Services { live: engines.clone(), settings: Settings::default() }
+        Services { live: engines.clone(), settings: Settings::default(), ai: ai(&Arc::default()) }
     }
 
     pub fn library() -> (tempfile::TempDir, Library) {
         let d = tempfile::tempdir().unwrap();
         let l = Library::open(&d.path().join("tmee.sqlite"), &d.path().join("Library")).unwrap();
         (d, l)
+    }
+
+    /// The page as a window of its own.
+    pub(in crate::library_window) fn page<'a>(cx: &'a mut TestAppContext, lib: &Library, id: &MeetingId, players: &Arc<Players>) -> (Entity<MeetingView>, &'a mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let (lib, id, open, handle) = (lib.clone(), id.clone(), players.opener(), window.window_handle());
+            let v = cx.new(|cx| MeetingView::new(id, lib, "Inbox".into(), open, handle, cx));
+            view = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        (view.unwrap(), cx)
     }
 
     /// A meeting with a system track, without languages or segments, like a Plan 1 recording.
@@ -917,7 +1013,7 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use gpui_kit::component::{Root, WindowExt as _};
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::{AppContext as _, Entity, ListOffset, TestAppContext, VisualTestContext, px};
     use tmee_model::{AudioPreset, FolderId, MeetingId, MeetingStatus, TrackKind};
     use tmee_store::{Library, Meeting};
@@ -986,18 +1082,6 @@ mod tests {
         assert_eq!(langs(&a_meeting(Some("zh-CN"), None), &s), ("zh-CN".into(), String::new()));
         s.settings.translation_enabled = false;
         assert_eq!(langs(&a_meeting(Some("ja-JP"), Some("fr")), &s), ("ja-JP".into(), String::new()));
-    }
-
-    fn page<'a>(cx: &'a mut TestAppContext, lib: &Library, id: &MeetingId, players: &Arc<Players>) -> (Entity<MeetingView>, &'a mut VisualTestContext) {
-        cx.update(gpui_kit::init);
-        let mut view = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let (lib, id, open, handle) = (lib.clone(), id.clone(), players.opener(), window.window_handle());
-            let v = cx.new(|cx| MeetingView::new(id, lib, "Inbox".into(), open, handle, cx));
-            view = Some(v.clone());
-            Root::new(v, window, cx)
-        });
-        (view.unwrap(), cx)
     }
 
     fn reload(view: &Entity<MeetingView>, cx: &mut VisualTestContext) {

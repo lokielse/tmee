@@ -633,3 +633,48 @@ fn old_settings_file_loads_with_new_defaults() {
     assert_eq!(loaded.captions_bounds, Some([10.0, 20.0, 600.0, 120.0]));
     assert_eq!(&loaded, app.settings());
 }
+
+#[test]
+fn settings_without_ai_load_with_defaults() {
+    let s: Settings = serde_json::from_str(r#"{"hotkey":"Cmd+R"}"#).unwrap();
+    assert_eq!(s.ai, tmee_app::settings::AiSettings::default());
+    assert!(!s.ai.auto_summarize, "nothing is sent before the user asks for it");
+    // Fields that later versions add are left out by this one.
+    let s: Settings = serde_json::from_str(r#"{"ai":{"user_name":"Alex","later":1}}"#).unwrap();
+    assert_eq!(s.ai.user_name.as_deref(), Some("Alex"));
+}
+
+#[test]
+fn settings_json_never_contains_a_key() {
+    use tmee_app::keychain::{KeyStore, MemoryKeys};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let mut s = Settings::default();
+    s.ai.providers = tmee_ai::presets();
+    s.ai.summary_provider = Some("anthropic".into());
+    let keys = MemoryKeys::default();
+    keys.set("anthropic", &tmee_ai::ApiKey::new("sk-secret")).unwrap();
+    s.save(&path).unwrap();
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("sk-secret"));
+    assert_eq!(Settings::load(&path), s);
+    assert_eq!(keys.get("anthropic").unwrap().unwrap().expose(), "sk-secret");
+    keys.delete("anthropic").unwrap();
+    assert_eq!(keys.get("anthropic"), Ok(None));
+}
+
+/// Writes to the login keychain of whoever runs it, under a random name, and removes it again.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore]
+fn keychain_round_trip() {
+    use tmee_app::keychain::{KeyStore, Keychain};
+    let id = format!("test-{}", tmee_model::MeetingId::new().0);
+    assert_eq!(Keychain.get(&id), Ok(None));
+    Keychain.set(&id, &tmee_ai::ApiKey::new("one")).unwrap();
+    Keychain.set(&id, &tmee_ai::ApiKey::new("two")).unwrap();
+    let read = Keychain.get(&id);
+    Keychain.delete(&id).unwrap();
+    assert_eq!(read.unwrap().unwrap().expose(), "two");
+    assert_eq!(Keychain.get(&id), Ok(None));
+    Keychain.delete(&id).unwrap();
+}

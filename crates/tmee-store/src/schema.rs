@@ -3,7 +3,7 @@ use tmee_model::FolderId;
 
 use crate::{Error, Result};
 
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 const V1: &str = "
 CREATE TABLE folders (
@@ -48,6 +48,32 @@ ALTER TABLE meetings ADD COLUMN language TEXT;
 ALTER TABLE meetings ADD COLUMN translate_to TEXT;
 ";
 
+const V3: &str = "
+ALTER TABLE folders ADD COLUMN brief TEXT NOT NULL DEFAULT '';
+ALTER TABLE folders ADD COLUMN glossary TEXT NOT NULL DEFAULT '';
+ALTER TABLE folders ADD COLUMN template_id TEXT;
+CREATE TABLE templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    instructions TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE summaries (
+    id TEXT PRIMARY KEY,
+    meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    template_id TEXT NOT NULL,
+    template_name TEXT NOT NULL,
+    prompt_version INTEGER NOT NULL,
+    language TEXT NOT NULL,
+    body TEXT NOT NULL,
+    citations TEXT NOT NULL,
+    UNIQUE (meeting_id, template_id)
+);
+";
+
 /// Configures the connection, migrates the schema, seeds the Inbox and returns its id.
 pub fn init(conn: &mut Connection) -> Result<FolderId> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -70,6 +96,12 @@ pub fn init(conn: &mut Connection) -> Result<FolderId> {
         let tx = conn.transaction()?;
         tx.execute_batch(V2)?;
         tx.pragma_update(None, "user_version", 2)?;
+        tx.commit()?;
+    }
+    if version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(V3)?;
+        tx.pragma_update(None, "user_version", 3)?;
         tx.commit()?;
     }
 

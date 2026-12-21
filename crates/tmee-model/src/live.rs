@@ -65,6 +65,13 @@ pub fn live_speaker(track: TrackKind, preset: AudioPreset) -> &'static str {
     }
 }
 
+/// "0:01", "10:02", "1:02:03" on the media timeline.
+pub fn timestamp(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    let (h, m, s) = (s / 3600, s % 3600 / 60, s % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
 fn primary_subtag(lang: &str) -> String {
     lang.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase()
 }

@@ -3,6 +3,7 @@ name = "tmee-core"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 crossbeam-channel = "0.5"

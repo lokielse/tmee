@@ -37,10 +37,13 @@ mod app {
     use objc2_app_kit::NSMenu;
     use tmee_app::app_state::{AppDeps, AppEvent, AppState, MacLiveFactory, MacSourceFactory, RecorderStatus, quit_ready};
     use tmee_app::captions;
+    use tmee_app::ai::{Ai, SystemAi};
+    use tmee_app::keychain::Keychain;
     use tmee_app::library_window::{self, Route, Services};
     use tmee_app::live_ui::LiveUi;
     use tmee_app::menu_model::language_label;
     use tmee_app::settings::default_settings_path;
+    use tmee_app::settings_window;
     use tmee_capture::macos::notify::{self, NotifyAction, notify};
     use tmee_capture::macos::speech::{AppleSpeech, LangStatus, LanguageOption, speech_locales};
     use tmee_capture::macos::translate::translation_languages;
@@ -49,7 +52,7 @@ mod app {
     use tmee_core::health::{HealthConfig, HealthWarning};
     use tmee_core::reminder::{ReminderPolicy, app_name};
     use tmee_core::session::SessionDeps;
-    use tmee_model::TrackKind;
+    use tmee_model::{MeetingId, TrackKind};
     use tmee_model::live::SttEngine;
     use tmee_store::Library;
 
@@ -61,11 +64,15 @@ mod app {
     const TICK: Duration = Duration::from_millis(100);
     const REMINDER_POLL: Duration = Duration::from_secs(2);
     const REMINDER_ID: &str = "meeting-reminder";
+    /// Followed by the meeting id.
+    const SUMMARY_ID: &str = "summary-";
     const REMINDER_ACTION: &str = "start-recording";
 
     actions!(tmee, [
         /// Tmee → Quit Tmee (Cmd-Q): the same finalize-waiting quit as the status item's Quit.
-        QuitTmee
+        QuitTmee,
+        /// Tmee → Settings… (Cmd-,).
+        ShowSettings
     ]);
 
     pub fn run() {
@@ -96,8 +103,9 @@ mod app {
                     live: Arc::new(MacLiveFactory),
                 })
             });
+            let ai = Ai { backend: Arc::new(SystemAi), keys: Arc::new(Keychain) };
             let settings = state.read(cx).settings().clone();
-            library_window::set_services(Services { live: state.read(cx).live_factory(), settings: settings.clone() }, cx);
+            library_window::set_services(Services { live: state.read(cx).live_factory(), settings: settings.clone(), ai: ai.clone() }, cx);
             let lists = Arc::new(Mutex::new(Lists::default()));
             let model = Rc::new(RefCell::new(MenuModel {
                 status: RecorderStatus::Idle,
@@ -117,6 +125,10 @@ mod app {
             notify::init(move |id, action| {
                 if id == REMINDER_ID && action == REMINDER_ACTION {
                     let _ = notify_tx.send(MenuAction::Start);
+                } else if let Some(meeting) = id.strip_prefix(SUMMARY_ID)
+                    && action == notify::CLICK
+                {
+                    let _ = notify_tx.send(MenuAction::OpenMeeting(MeetingId(meeting.into())));
                 } else {
                     eprintln!("tmee: notification {id}: action {action}");
                 }
@@ -126,9 +138,11 @@ mod app {
             cx.on_action(move |_: &QuitTmee, _| {
                 let _ = quit_tx.send(MenuAction::Quit);
             });
-            cx.bind_keys([KeyBinding::new("cmd-q", QuitTmee, None)]);
+            settings_window::install(state.clone(), ai.clone(), cx);
+            cx.on_action(|_: &ShowSettings, cx| cx.defer(|cx| settings_window::open(settings_window::Tab::Ai, cx)));
+            cx.bind_keys([KeyBinding::new("cmd-q", QuitTmee, None), KeyBinding::new("cmd-,", ShowSettings, None)]);
             cx.set_menus([
-                Menu { name: "Tmee".into(), items: vec![MenuItem::action("Quit Tmee", QuitTmee)], disabled: false },
+                Menu { name: "Tmee".into(), items: vec![MenuItem::action("Settings…", ShowSettings), MenuItem::separator(), MenuItem::action("Quit Tmee", QuitTmee)], disabled: false },
                 Menu { name: "File".into(), items: vec![MenuItem::action("Close Window", library_window::CloseWindow)], disabled: false },
             ]);
             let live = LiveUi::new(state.clone(), shortcut_symbols(&settings.hotkey), tx.clone(), cx);
@@ -180,7 +194,10 @@ mod app {
                 {
                     eprintln!("tmee: stop on quit failed: {e}");
                 }
-                async {}
+                library_window::stop_summaries(cx);
+                // CLI agents run on their own when Tmee is gone; this is enough to end them.
+                let moment = cx.background_executor().timer(Duration::from_millis(100));
+                async move { moment.await }
             })
             .detach();
 
@@ -438,6 +455,9 @@ mod app {
             for n in self.live.apply(&events, cx) {
                 notify(n.id, "Tmee", &n.body, n.url, None);
             }
+            for n in library_window::take_summary_notices(cx) {
+                notify(&format!("{SUMMARY_ID}{}", n.meeting.0), n.title, &n.body, None, None);
+            }
             if events.iter().any(|ev| matches!(ev, AppEvent::Finalized { .. } | AppEvent::AutoStopped(_) | AppEvent::TranscriptSaved(_))) {
                 library_window::reload(cx);
             }
@@ -474,7 +494,7 @@ mod app {
             if m.settings != *s.settings() {
                 m.settings = s.settings().clone();
                 m.user_language = s.user_language();
-                let services = Services { live: s.live_factory(), settings: s.settings().clone() };
+                let services = Services { settings: s.settings().clone(), ..cx.global::<Services>().clone() };
                 drop(m);
                 library_window::set_services(services, cx);
             }
@@ -535,6 +555,10 @@ mod app {
                     Ok(())
                 }
                 MenuAction::SetReminder(on) => self.state.update(cx, |s, _| s.set_reminder_enabled(on)),
+                MenuAction::ShowSettings => {
+                    settings_window::open(settings_window::Tab::Ai, cx);
+                    Ok(())
+                }
                 MenuAction::ShowPermissions => {
                     let video = self.state.read(cx).settings().video.is_some();
                     permissions::open(video, cx);
@@ -544,6 +568,7 @@ mod app {
                     // Stop and wait (bounded) for finalization so the meeting does not come back as Recovered.
                     self.quit_requested.get_or_insert_with(Instant::now);
                     self.start_after_recovery = false;
+                    library_window::stop_summaries(cx);
                     match self.stop(cx) {
                         Err(tmee_app::app_state::Error::NotRecording) => Ok(()),
                         Err(e) => {

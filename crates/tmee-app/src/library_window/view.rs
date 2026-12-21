@@ -24,9 +24,12 @@ use tmee_model::{FolderId, MeetingId, MeetingStatus};
 use tmee_capture::macos::notify::notify;
 use tmee_store::Library;
 
+use super::export;
+use super::folder_settings;
 use super::live_view::{LiveHandle, LiveView, status_glyph, status_text};
 use super::meeting_jobs::{self, Services};
 use super::meeting_view::{Back, MeetingView, OpenPlayer, open_player};
+use super::summary_jobs;
 use super::{FolderSection, LibraryModel, MeetingRow, Route, route_for_row};
 use crate::app_state::RecorderStatus;
 use crate::captions;
@@ -40,6 +43,8 @@ actions!(tmee_library, [
 
 /// Key context of the whole window content. Dialogs are outside it, so Space types in theirs.
 const CONTEXT: &str = "TmeeLibrary";
+
+pub(super) const SIDEBAR_WIDTH: Pixels = px(210.0);
 
 enum Slot {
     Closed,
@@ -142,7 +147,7 @@ pub fn open_route(lib: Library, shortcut: String, route: Option<Route>, live: Op
         None => {}
     }
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(780.0), px(520.0)), cx))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1080.0), px(680.0)), cx))),
         window_min_size: Some(size(px(560.0), px(360.0))),
         titlebar: Some(TitlebarOptions { title: Some("Tmee".into()), ..Default::default() }),
         kind: WindowKind::Normal,
@@ -237,6 +242,16 @@ pub fn captions_changed(cx: &mut App) {
     }
 }
 
+/// Shows a failed change in the banner of the open main window; `Ok` clears it.
+pub(super) fn show_error(r: Result<(), String>, cx: &mut App) {
+    // It may come from inside the view's own update.
+    cx.defer(|cx| {
+        if let Some(v) = open_view() {
+            v.update(cx, |v, cx| v.report(r, cx));
+        }
+    });
+}
+
 /// What the open main window shows.
 #[cfg(test)]
 pub(crate) fn shown_route(cx: &App) -> Option<Route> {
@@ -251,9 +266,17 @@ pub fn set_services(services: Services, cx: &mut App) {
 
 /// The stopped meetings still being encoded or whose live transcript is still being written
 /// (`AppState::finishing_meetings`). Their pages neither transcribe nor translate, and reload when
-/// this changes. Cheap to call on every tick; call it before `reload` after a stop.
-pub fn set_finishing(meetings: Vec<MeetingId>, cx: &mut App) {
-    meeting_jobs::set_finishing(meetings, cx);
+/// this changes; those that are saved now are summarized if the user wants that. Cheap to call on
+/// every tick; call it before `reload` after a stop.
+pub fn set_finishing(meetings: Vec<MeetingId>, lib: &Library, cx: &mut App) {
+    for id in meeting_jobs::set_finishing(meetings, cx) {
+        summary_jobs::saved(lib, &id, cx);
+    }
+}
+
+/// The main window shows this meeting's page.
+pub(super) fn is_shown(id: &MeetingId, cx: &App) -> bool {
+    open_view().is_some_and(|v| matches!(&v.read(cx).route, Route::Meeting(m) if m == id))
 }
 
 /// Follows the system light/dark appearance and accent color.
@@ -267,7 +290,12 @@ pub fn sync_theme(window: &mut Window, cx: &mut App) {
             t.button_primary = accent;
             t.button_primary_hover = accent.opacity(0.9);
             t.button_primary_active = accent.opacity(0.8);
+            t.primary_foreground = white();
+            t.button_primary_foreground = white();
             t.ring = accent;
+            t.link = accent;
+            t.link_hover = accent.opacity(0.8);
+            t.link_active = accent.opacity(0.8);
             t.list_active = accent.alpha(0.18);
             t.list_active_border = accent;
         });
@@ -581,6 +609,11 @@ impl LibraryView {
         self.open_name_dialog("New folder", "Create", String::new(), submit, window, cx);
     }
 
+    fn folder_settings(&mut self, id: &FolderId, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let r = folder_settings::open(&self.lib, id, name, window, cx);
+        self.report(r, cx);
+    }
+
     fn rename_folder(&mut self, id: FolderId, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let submit: Submit = Rc::new(move |v, name, cx| {
             let r = v.lib.rename_folder(&id, &name);
@@ -622,6 +655,7 @@ impl LibraryView {
             format!("Delete “{title}”?"),
             "Its recordings are removed from this Mac.",
             move |v, cx| {
+                summary_jobs::cancel(&id, cx);
                 let r = v.lib.delete_meeting(&id);
                 let r = v.changed("delete the meeting", r, cx);
                 v.report(r, cx);
@@ -629,6 +663,12 @@ impl LibraryView {
             window,
             cx,
         );
+    }
+
+    fn export(&mut self, id: &MeetingId, format: export::Format, cx: &mut Context<Self>) {
+        // The newest one.
+        let summary = self.lib.summaries(id).ok().and_then(|s| s.into_iter().next());
+        export::save(&self.lib, id, format, summary, cx, show_error);
     }
 
     fn reveal(&mut self, id: MeetingId, cx: &mut Context<Self>) {
@@ -661,14 +701,11 @@ impl LibraryView {
                 .child(div().flex_1().min_w_0().truncate().child(s.folder.name.clone()))
                 .when(!s.meetings.is_empty(), |d| d.child(div().text_xs().text_color(t.muted_foreground).child(s.meetings.len().to_string())))
                 .on_click(cx.listener(move |v, _, _, cx| v.select(id.clone(), cx)));
-            if is_inbox {
-                return row.into_any_element();
-            }
             let (id, name, this) = (s.folder.id.clone(), s.folder.name.clone(), this.clone());
-            row.context_menu(move |menu, _, _| folder_menu(menu, &this, &id, &name)).into_any_element()
+            row.context_menu(move |menu, _, _| folder_menu(menu, &this, &id, &name, is_inbox)).into_any_element()
         });
         v_flex()
-            .w(px(210.0))
+            .w(SIDEBAR_WIDTH)
             .flex_none()
             .h_full()
             .bg(t.sidebar)
@@ -882,16 +919,14 @@ impl LibraryView {
             .child(div().text_base().font_weight(FontWeight::SEMIBOLD).truncate().child(section.folder.name.clone()))
             .child(div().text_sm().text_color(t.muted_foreground).child(count))
             .child(div().flex_1())
-            .when(!is_inbox, |d| {
-                d.child(
-                    Button::new("folder-menu")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Ellipsis)
-                        .tooltip("Folder actions")
-                        .dropdown_menu(move |menu, _, _| folder_menu(menu, &this, &fid, &fname)),
-                )
-            });
+            .child(
+                Button::new("folder-menu")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Ellipsis)
+                    .tooltip("Folder actions")
+                    .dropdown_menu(move |menu, _, _| folder_menu(menu, &this, &fid, &fname, is_inbox)),
+            );
         let body = if section.meetings.is_empty() {
             let copy: SharedString = if self.model.is_empty() { self.empty_copy.clone() } else { "No meetings in this folder.".into() };
             div()
@@ -944,21 +979,52 @@ fn meeting_menu(menu: PopupMenu, m: &Rc<MeetingMenu>, window: &mut Window, cx: &
             sub
         })
     };
+    let exported = m.clone();
+    let menu = menu.submenu("Export", window, cx, move |sub, _, cx| {
+        let m = exported.clone();
+        let lines = m.view.upgrade().map_or_else(Default::default, |v| export::lines(&v.read(cx).lib, &m.id));
+        export::menu(sub, lines, move |format, cx| {
+            let _ = m.view.update(cx, |v, cx| v.export(&m.id, format, cx));
+        })
+    });
     menu.item(item("Reveal in Finder", |v, m, _, cx| v.reveal(m.id.clone(), cx)))
         .separator()
         .item(item("Delete", |v, m, w, cx| v.delete_meeting(m.id.clone(), m.title.clone(), w, cx)).danger().disabled(m.busy))
 }
 
-fn folder_menu(menu: PopupMenu, view: &WeakEntity<LibraryView>, id: &FolderId, name: &str) -> PopupMenu {
-    let (v1, id1, n1) = (view.clone(), id.clone(), name.to_owned());
-    let (v2, id2, n2) = (view.clone(), id.clone(), name.to_owned());
-    menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
-        let _ = v1.update(cx, |v, cx| v.rename_folder(id1.clone(), n1.clone(), window, cx));
-    }))
-    .separator()
-    .item(PopupMenuItem::new("Delete").danger().on_click(move |_, window, cx| {
-        let _ = v2.update(cx, |v, cx| v.delete_folder(id2.clone(), n2.clone(), window, cx));
-    }))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderAction {
+    Settings,
+    Rename,
+    Delete,
+}
+
+/// The Inbox stays as it is, but its summaries have settings too.
+fn folder_actions(is_inbox: bool) -> &'static [FolderAction] {
+    use FolderAction::*;
+    if is_inbox { &[Settings] } else { &[Settings, Rename, Delete] }
+}
+
+fn folder_menu(mut menu: PopupMenu, view: &WeakEntity<LibraryView>, id: &FolderId, name: &str, is_inbox: bool) -> PopupMenu {
+    for &action in folder_actions(is_inbox) {
+        let (view, id, name) = (view.clone(), id.clone(), name.to_owned());
+        let item = match action {
+            FolderAction::Settings => PopupMenuItem::new("Folder Settings…"),
+            FolderAction::Rename => PopupMenuItem::new("Rename"),
+            FolderAction::Delete => {
+                menu = menu.separator();
+                PopupMenuItem::new("Delete").danger()
+            }
+        };
+        menu = menu.item(item.on_click(move |_, window, cx| {
+            let _ = view.update(cx, |v, cx| match action {
+                FolderAction::Settings => v.folder_settings(&id, &name, window, cx),
+                FolderAction::Rename => v.rename_folder(id.clone(), name.clone(), window, cx),
+                FolderAction::Delete => v.delete_folder(id.clone(), name.clone(), window, cx),
+            });
+        }));
+    }
+    menu
 }
 
 impl Render for LibraryView {
@@ -994,8 +1060,9 @@ mod tests {
     use tmee_model::{AudioPreset, MeetingStatus};
     use tmee_store::Library;
 
-    use super::super::meeting_view::test_support::{Players, add_lines, library, meeting};
-    use super::{LibraryView, Route, captions, install, only_captions};
+    use super::super::meeting_view::test_support::{Players, add_lines, library, meeting, services};
+    use super::super::summary_jobs;
+    use super::{FolderAction, LibraryView, Route, captions, folder_actions, install, only_captions};
     use crate::transcript::TranscriptModel;
 
     struct Blank;
@@ -1150,5 +1217,29 @@ mod tests {
         cx.simulate_keystrokes("cmd-w");
         cx.run_until_parked();
         assert_eq!((players.is_playing(), players.alive()), (false, 0));
+    }
+
+    #[test]
+    fn the_inbox_has_settings_but_no_rename() {
+        assert_eq!(folder_actions(true), [FolderAction::Settings]);
+        assert_eq!(folder_actions(false), [FolderAction::Settings, FolderAction::Rename, FolderAction::Delete]);
+    }
+
+    #[gpui_kit::test]
+    fn deleting_the_meeting_cancels_its_job(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        add_lines(&lib, &id, 1);
+        cx.update(|cx| cx.set_global(services(&Arc::default())));
+        let (view, cx) = window(cx, &lib, &Arc::default());
+        // Without a provider the job fails at once, which is a state to forget too.
+        cx.update(|_, cx| summary_jobs::start(&lib, &id, None, cx));
+        assert!(cx.update(|_, cx| summary_jobs::state(&id, cx)).is_some());
+        cx.update(|window, cx| view.update(cx, |v, cx| v.delete_meeting(id.clone(), "Sync".into(), window, cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(lib.meeting(&id).is_err());
+        assert_eq!(cx.update(|_, cx| summary_jobs::state(&id, cx)), None);
     }
 }

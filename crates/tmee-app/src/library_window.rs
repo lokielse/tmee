@@ -147,17 +147,29 @@ pub fn started_at_label_at_offset(unix_ms: i64, utc_offset_secs: i64) -> String 
 }
 
 #[cfg(target_os = "macos")]
+mod export;
+#[cfg(target_os = "macos")]
+mod folder_settings;
+#[cfg(target_os = "macos")]
 mod live_view;
 #[cfg(target_os = "macos")]
 mod meeting_jobs;
 #[cfg(target_os = "macos")]
 mod meeting_view;
 #[cfg(target_os = "macos")]
+mod summary_jobs;
+#[cfg(target_os = "macos")]
+mod summary_panel;
+#[cfg(target_os = "macos")]
 mod view;
 #[cfg(target_os = "macos")]
 pub use live_view::LiveHandle;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use meeting_view::test_support;
 #[cfg(target_os = "macos")]
 pub use meeting_jobs::Services;
+#[cfg(target_os = "macos")]
+pub use summary_jobs::{SummaryNotice, stop_all as stop_summaries, take_notices as take_summary_notices};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use view::shown_route;
 #[cfg(target_os = "macos")]

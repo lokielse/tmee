@@ -47,6 +47,8 @@ macro_rules! uuid_id {
 
 uuid_id!(FolderId);
 uuid_id!(MeetingId);
+uuid_id!(TemplateId);
+uuid_id!(SummaryId);
 
 pub mod live;
 

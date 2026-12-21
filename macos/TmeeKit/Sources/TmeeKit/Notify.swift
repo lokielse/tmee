@@ -53,20 +53,26 @@ private final class NotifyDelegate: NSObject, UNUserNotificationCenterDelegate, 
         case UNNotificationDefaultActionIdentifier:
             if let s = request.content.userInfo[urlKey] as? String, let url = URL(string: s) {
                 NSWorkspace.shared.open(url)
+            } else {
+                tell(request.identifier, "click")
             }
         case UNNotificationDismissActionIdentifier:
             break
         default:
-            lock.lock()
-            let (cb, ctx) = (self.cb, self.ctx)
-            lock.unlock()
-            if let cb {
-                request.identifier.withCString { id in
-                    response.actionIdentifier.withCString { action in cb(ctx, id, action) }
-                }
-            }
+            tell(request.identifier, response.actionIdentifier)
         }
         completionHandler()
+    }
+
+    private func tell(_ notification: String, _ action: String) {
+        lock.lock()
+        let (cb, ctx) = (self.cb, self.ctx)
+        lock.unlock()
+        if let cb {
+            notification.withCString { id in
+                action.withCString { action in cb(ctx, id, action) }
+            }
+        }
     }
 }
 

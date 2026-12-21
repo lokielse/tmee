@@ -32,6 +32,8 @@ pub enum MenuAction {
     /// Turn the meeting reminder on or off (persisted).
     SetReminder(bool),
     ShowPermissions,
+    /// AI providers and summary templates.
+    ShowSettings,
     /// The main window as it was last shown.
     OpenLibrary,
     Quit,

@@ -5,6 +5,8 @@ mod meetings;
 mod paths;
 mod schema;
 mod segments;
+mod summaries;
+mod templates;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -12,9 +14,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use rusqlite::Connection;
 use tmee_model::FolderId;
 
-pub use folders::Folder;
+pub use folders::{Folder, FolderContext};
 pub use meetings::{Meeting, NewMeeting, TrackRecord};
 pub use paths::{default_db_path, default_media_root};
+pub use summaries::{Citation, Summary};
+pub use templates::Template;
 
 #[derive(Debug)]
 pub enum Error {

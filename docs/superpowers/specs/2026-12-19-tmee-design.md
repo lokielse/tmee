@@ -32,7 +32,7 @@ given employer's recording policy is the user's responsibility and out of scope 
 - After the meeting: full transcript with speakers, synced audio/video playback, AI summary,
   folder-based organization, rename speakers.
 - Multi-provider AI for all text work (translation, summary, Q&A, explanations): API providers and
-  local models, plus CLI agents (Claude Code, Codex, Gemini CLI) for non-realtime tasks.
+  local models, plus CLI agents (Claude Code, Codex, Antigravity, Cursor) for non-realtime tasks.
 - Agent-friendly: an MCP server exposing meetings, transcripts and summaries.
 - Configurable meeting language and user language; works when they are the same (no translation,
   still transcribe/summarize).
@@ -63,7 +63,7 @@ given employer's recording policy is the user's responsibility and out of scope 
 | UI framework | **gpui-kit** (longbridge/gpui-kit, v1.0, Rust, Apache-2.0). Rune was rejected: no tagged release yet. |
 | Architecture | Rust core shared across platforms + thin per-platform layer for capture, OS speech/translation APIs, menu bar and window behaviors. |
 | Audio | Local STT only. Text AI may be local or cloud, user's choice per task. |
-| AI providers | Multi-provider: mainstream APIs + OpenAI-compatible (incl. Ollama/LM Studio) + CLI agents. No assumption about which accounts a user has. |
+| AI providers | Multi-provider, in two equal modes: an API key (mainstream APIs + OpenAI-compatible, incl. Ollama/LM Studio) or a subscription (the vendor's own CLI agent). Every provider's base URL can be changed. No assumption about which accounts a user has. |
 | Speakers | Automatic diarization after the meeting, user renames speakers; names reused later. |
 | Teams speaker names | Teams' own transcript the user turns on is personal and disappears after the meeting, so importing it afterwards is not possible. Read it live via macOS Accessibility instead (see §6.6), validated early by a spike. |
 | Organization | One-level folders ("projects"), each meeting in exactly one folder; an Inbox for unfiled meetings. |
@@ -268,11 +268,17 @@ implementation.
 
 ### 6.7 AI providers
 
-- **API providers:** OpenAI, Anthropic, Google Gemini, Azure OpenAI, and any OpenAI-compatible
-  endpoint (covers Ollama, LM Studio, OpenRouter, etc.). Keys stored in the macOS Keychain.
-- **CLI agents:** Claude Code, Codex, Gemini CLI, invoked headless as subprocesses with the
-  transcript written to a temp file and a prompt; output streamed back. Command templates are
-  configurable so new CLIs can be added without code changes.
+- **API key mode:** OpenAI, Anthropic, Google Gemini, Azure OpenAI, and any OpenAI-compatible
+  endpoint (covers Ollama, LM Studio, OpenRouter, etc.). Keys live in the macOS Keychain only.
+  Every base URL can be changed (gateways, proxies, mirrors); presets only fill it in. Redirects
+  are not followed, because they would carry the key along.
+- **Subscription mode:** for people who pay for a plan and have no API key. Tmee runs the vendor's
+  own CLI agent, signed in with that plan: Claude Code, Codex, Antigravity (which replaced Gemini
+  CLI), Cursor, or a custom command. The prompt goes in through stdin, never through arguments. The
+  agent runs headless without tools (or read-only), in a new empty directory. Tmee never reads the
+  CLI's credentials. API keys and base URLs in the environment are removed from the agent's, so a
+  run is never billed to an API account by surprise.
+- The two modes are never mixed, and Tmee never switches between them by itself.
 - **Per-task routing:** user picks a provider/model for each task: live translation (API only),
   summary, Q&A, live helpers (phase 2).
 - Prompts live in versioned templates in the repo; summaries record which provider/model/template
@@ -360,4 +366,4 @@ gpui-kit for all UI content. Switching framework is not the fallback.
 - Rust crates for HTTP providers, MCP (e.g. rmcp), SQLite access, hotkeys, notifications.
 - Prompt wording for translation and summary templates (following §5.4 rules).
 - App signing, notarization, and update mechanism (e.g. Sparkle) for distribution.
-- Open-source license choice is the owner's decision before first release.
+- Licensed under Apache-2.0 (chosen by the owner on 2026-12-20).
