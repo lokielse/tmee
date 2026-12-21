@@ -24,6 +24,7 @@ use tmee_model::{FolderId, MeetingId, MeetingStatus};
 use tmee_capture::macos::notify::notify;
 use tmee_store::Library;
 
+use super::export;
 use super::folder_settings;
 use super::live_view::{LiveHandle, LiveView, status_glyph, status_text};
 use super::meeting_jobs::{self, Services};
@@ -239,6 +240,16 @@ pub fn captions_changed(cx: &mut App) {
             }
         });
     }
+}
+
+/// Shows a failed change in the banner of the open main window; `Ok` clears it.
+pub(super) fn show_error(r: Result<(), String>, cx: &mut App) {
+    // It may come from inside the view's own update.
+    cx.defer(|cx| {
+        if let Some(v) = open_view() {
+            v.update(cx, |v, cx| v.report(r, cx));
+        }
+    });
 }
 
 /// What the open main window shows.
@@ -646,6 +657,12 @@ impl LibraryView {
         );
     }
 
+    fn export(&mut self, id: &MeetingId, format: export::Format, cx: &mut Context<Self>) {
+        // The newest one.
+        let summary = self.lib.summaries(id).ok().and_then(|s| s.into_iter().next());
+        export::save(&self.lib, id, format, summary, cx, show_error);
+    }
+
     fn reveal(&mut self, id: MeetingId, cx: &mut Context<Self>) {
         let r = reveal_in_finder(&self.lib.meeting_dir(&id)).map_err(|e| format!("Couldn't show the meeting in Finder. {e}"));
         self.report(r, cx);
@@ -954,6 +971,14 @@ fn meeting_menu(menu: PopupMenu, m: &Rc<MeetingMenu>, window: &mut Window, cx: &
             sub
         })
     };
+    let exported = m.clone();
+    let menu = menu.submenu("Export", window, cx, move |sub, _, cx| {
+        let m = exported.clone();
+        let lines = m.view.upgrade().map_or_else(Default::default, |v| export::lines(&v.read(cx).lib, &m.id));
+        export::menu(sub, lines, move |format, cx| {
+            let _ = m.view.update(cx, |v, cx| v.export(&m.id, format, cx));
+        })
+    });
     menu.item(item("Reveal in Finder", |v, m, _, cx| v.reveal(m.id.clone(), cx)))
         .separator()
         .item(item("Delete", |v, m, w, cx| v.delete_meeting(m.id.clone(), m.title.clone(), w, cx)).danger().disabled(m.busy))

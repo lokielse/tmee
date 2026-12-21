@@ -26,13 +26,14 @@ use tmee_capture::macos::player::Player;
 use tmee_model::{AudioPreset, MeetingId, MeetingStatus, TrackKind};
 use tmee_store::{Library, Meeting};
 
+use super::export;
 use super::live_view::{LiveView, line_row};
 use super::meeting_jobs::{
     About, Finishing, Jobs, Note, Services, Work, clear_translation_note, is_finishing, note, running, start_transcription, start_translation, wants_translation,
 };
 use super::summary_panel::{PlayFrom, SummaryPanel};
 use super::transcript_list::ListSync;
-use super::view::SIDEBAR_WIDTH;
+use super::view::{SIDEBAR_WIDTH, show_error};
 use super::{duration_label, started_at_label};
 use crate::app_state::format_elapsed;
 use crate::menu_model::language_label;
@@ -65,7 +66,7 @@ pub fn skip(position_ms: i64, delta_ms: i64, duration_ms: i64) -> i64 {
 }
 
 /// English name of a BCP 47 language without its region: "English", "Chinese, Simplified".
-fn language_name(id: &str) -> String {
+pub(super) fn language_name(id: &str) -> String {
     let mut parts = id.split(['-', '_']);
     let mut short = parts.next().unwrap_or_default().to_owned();
     if let Some(script) = parts.next().filter(|p| p.len() == 4) {
@@ -544,6 +545,7 @@ impl MeetingView {
     // ---- rendering ----
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let export = self.render_export(cx);
         let t = cx.theme();
         let has_lines = !self.model.lines().is_empty();
         // Without lines the page itself says so.
@@ -577,7 +579,7 @@ impl MeetingView {
                     .gap_3()
                     .child(div().flex_1().min_w_0().truncate().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(title))
                     .when(has_lines, |d| {
-                        d.child(
+                        d.child(export).child(
                             div().flex_none().debug_selector(|| "transcribe-again".into()).child(
                                 Button::new("transcribe-again")
                                     .outline()
@@ -598,6 +600,21 @@ impl MeetingView {
                     .child(meta)
                     .when_some(working, |d, label| d.child(Spinner::new().xsmall()).child(label)),
             )
+    }
+
+    fn render_export(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.weak_entity();
+        let lines = export::Lines { any: true, translated: self.model.lines().iter().any(|l| l.translation.is_some()) };
+        Button::new("export").outline().xsmall().label("Export").dropdown_caret(true).disabled(self.busy(cx)).dropdown_menu(move |menu, _, _| {
+            let this = this.clone();
+            export::menu(menu, lines, move |format, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    // The summary the page shows.
+                    let summary = v.summary.read(cx).summary().cloned();
+                    export::save(&v.lib, &v.id, format, summary, cx, show_error);
+                });
+            })
+        })
     }
 
     /// Instead of lines: why there are none, and "Transcribe" when that can help.

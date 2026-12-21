@@ -4,7 +4,7 @@ use tmee_model::AudioPreset;
 use tmee_model::live::{Segment, live_speaker};
 use tmee_store::Citation;
 
-use crate::prompt::timestamp;
+use tmee_model::live::timestamp;
 
 /// Rewrites cited line numbers (`[3]`, `[3, 4]`, `[3-5]`, `【3】`) to `[2:00](tmee://cite/3)` and
 /// returns each cited line once, in order of appearance. A range links to its first line; numbers

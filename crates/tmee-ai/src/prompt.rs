@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use tmee_model::AudioPreset;
-use tmee_model::live::{Segment, live_speaker};
+use tmee_model::live::{Segment, live_speaker, timestamp};
 use tmee_store::{FolderContext, Template};
 
 use crate::Request;
@@ -35,13 +35,6 @@ pub struct SummaryInput<'a> {
     pub template: Option<&'a Template>,
     pub segments: &'a [Segment],
     pub preset: AudioPreset,
-}
-
-/// "0:01", "10:02", "1:02:03" on the media timeline.
-pub fn timestamp(ms: i64) -> String {
-    let s = ms.max(0) / 1000;
-    let (h, m, s) = (s / 3600, s % 3600 / 60, s % 60);
-    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
 fn me_rule(user_name: Option<&str>, preset: AudioPreset) -> String {

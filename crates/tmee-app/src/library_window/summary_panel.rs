@@ -96,7 +96,8 @@ impl SummaryPanel {
         }
     }
 
-    fn summary(&self) -> Option<&Summary> {
+    /// The one that is shown.
+    pub fn summary(&self) -> Option<&Summary> {
         let shown = self.shown.as_ref().and_then(|t| self.summaries.iter().find(|s| s.template_id == *t));
         shown.or(self.summaries.first())
     }
