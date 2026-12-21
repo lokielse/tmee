@@ -7500,7 +7500,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tmee-ai"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anthropic",
  "libc",
@@ -7516,7 +7516,7 @@ dependencies = [
 
 [[package]]
 name = "tmee-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "global-hotkey",
@@ -7541,7 +7541,7 @@ dependencies = [
 
 [[package]]
 name = "tmee-capture"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "futures-channel",
@@ -7555,7 +7555,7 @@ dependencies = [
 
 [[package]]
 name = "tmee-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -7569,7 +7569,7 @@ dependencies = [
 
 [[package]]
 name = "tmee-model"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -7580,7 +7580,7 @@ dependencies = [
 
 [[package]]
 name = "tmee-store"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rusqlite",
  "serde",
