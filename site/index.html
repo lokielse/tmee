@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tmee — Live bilingual captions and meeting notes for Mac</title>
+  <meta name="description" content="Record meetings, follow live translations and replay decisions from timestamped AI notes. Free and open source for Apple Silicon Macs.">
+  <link rel="icon" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <a class="brand" href="./"><img src="icon.svg" width="46" height="46" alt="">Tmee</a>
+    <nav>
+      <a href="#review">Meeting notes</a>
+      <a href="#privacy">Privacy</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/lokielse/tmee">GitHub ↗</a>
+    </nav>
+  </header>
+  <main>
+    <section class="hero">
+      <h1>Follow the conversation<br><span>in your language.</span></h1>
+      <p>Get live bilingual captions on your Mac. Record the call and jump from a meeting note to the moment it was said.</p>
+      <a class="button" href="https://github.com/lokielse/tmee/releases/latest">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+        Download for Mac
+      </a>
+      <small>Free &amp; open source · macOS 26+ · Apple Silicon</small>
+      <div class="sound">
+        <img src="captions.png" width="1300" height="370" alt="Tmee floating captions with live English dialogue translated into Chinese">
+      </div>
+    </section>
+    <section class="steps">
+      <article><h3>Record from the menu bar</h3><p>Press <kbd>⌃⌥⌘R</kbd> to record your mic and system audio. Add video when you need to revisit a screen share.</p></article>
+      <article><h3>Read along as you listen</h3><p>Keep the translation above the original words in a floating panel. Already speak the language? Turn translation off.</p></article>
+      <article><h3>Keep projects together</h3><p>Group meetings in folders. Save project names, technical terms and a summary template once for the whole team’s calls.</p></article>
+    </section>
+    <section id="review">
+      <h2>What did we agree to?</h2>
+      <p>Friday’s launch is for beta users. Click <strong>0:08</strong> in Tmee’s summary to hear the team confirm it. Export your notes as Markdown or save bilingual subtitles as SRT.</p>
+      <a href="meeting.png"><img loading="lazy" width="2160" height="1362" src="meeting.png" alt="Open full-size example of the translated transcript and summary for a launch planning meeting"></a>
+    </section>
+    <section id="privacy">
+      <div>
+        <h2>Your audio stays<br>on your Mac.</h2>
+        <p>Speech recognition and translation run locally. You can record, read captions and review transcripts without an AI provider.</p>
+        <p>For summaries, choose a local model, a hosted API or a CLI agent. Tmee sends transcript text and meeting context to your chosen provider. Automatic summaries are off by default.</p>
+        <a href="https://github.com/lokielse/tmee#summaries">Explore providers and data sharing →</a>
+      </div>
+      <img loading="lazy" src="ai.png" width="1280" height="1282" alt="Ollama running locally in Tmee’s AI settings">
+    </section>
+    <section id="install">
+      <img src="icon.svg" width="88" height="88" alt="">
+      <h2>Ready for your next call?</h2>
+      <p>Download the latest DMG and drag Tmee to Applications. Tmee isn’t notarized by Apple. If macOS blocks the first launch, go to System Settings → Privacy &amp; Security → Open Anyway.</p>
+      <a class="button" href="https://github.com/lokielse/tmee/releases/latest">Download for Mac</a>
+      <small>Get everyone’s consent before recording.</small>
+    </section>
+  </main>
+  <footer>
+    <a href="https://github.com/lokielse/tmee">Tmee on GitHub</a>
+    <a href="https://github.com/lokielse/tmee/blob/main/LICENSE">Apache 2.0</a>
+    <a href="https://github.com/lokielse/tmee/issues">Report an issue</a>
+  </footer>
+</body>
+</html>

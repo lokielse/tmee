@@ -1,10 +1,38 @@
-<img src="macos/bundle/AppIcon.svg" width="112" alt="">
+<div align="center">
+
+<img src="macos/bundle/AppIcon.svg" width="128" height="128" alt="Tmee app icon">
 
 # Tmee
 
-A menu bar app for macOS that records meetings, shows a live transcript with translation and
-summarizes them with the AI service of your choice. Speech recognition and translation run on your
-Mac; audio never leaves it.
+**Follow the conversation in your language. Replay the decisions later.**
+
+A free, open-source **meeting recorder for macOS** with live bilingual captions, optional screen
+recording and AI summaries linked to the original audio. Transcription and translation run on your Mac.
+
+[![Download for macOS](https://img.shields.io/github/v/release/lokielse/tmee?label=Download&logo=apple&color=e34432)](https://github.com/lokielse/tmee/releases/latest)
+![macOS 26+](https://img.shields.io/badge/macOS-26%2B-black?logo=apple)
+![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M1%20or%20later-black)
+![Rust](https://img.shields.io/badge/Rust-black?logo=rust)
+![Swift](https://img.shields.io/badge/Swift-orange?logo=swift&logoColor=white)
+[![CI](https://github.com/lokielse/tmee/actions/workflows/ci.yml/badge.svg)](https://github.com/lokielse/tmee/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+
+**[Website](https://lokielse.github.io/tmee/)** · [Install](#install) · [Usage](#usage) · [AI and privacy](#summaries) · [Changelog](CHANGELOG.md)
+
+<img src="site/meeting.png" width="920" alt="A launch planning meeting with an English transcript, Chinese translation and timestamped action items">
+
+</div>
+
+## Why Tmee?
+
+Was Friday the deadline for sending invitations or the day the beta goes live?
+When a meeting moves quickly in a second language, a few missed words can change what you take away.
+
+- **During the call**, press **⌃⌥⌘R** to record system audio and your microphone independently of the meeting platform. Keep bilingual captions above your call or record from the menu bar.
+- **After the call**, click a timestamp in the summary to hear the exact words behind a decision. Export the notes as Markdown or the captions as SRT.
+- **Across meetings**, group calls by project and give each folder its own terminology and summary template.
+
+Audio stays on your Mac. Summaries are optional. Choose a local model, a hosted API or a CLI agent you already use.
 
 ## Install
 
@@ -19,6 +47,13 @@ Tmee needs macOS 26 or later on a Mac with Apple Silicon.
 To update, quit Tmee and replace it with the new version. Your recordings are kept.
 
 ## Usage
+
+Make sure everyone agrees to the recording and follow your workplace policy.
+
+<p align="center">
+  <img src="site/captions.png" width="650" alt="Floating captions showing Chinese translations above the original English">
+</p>
+
 
 Start and stop from the menu bar icon or with ⌃⌥⌘R. While recording you can switch views at any
 time without affecting the recording:
@@ -46,7 +81,14 @@ A meeting's page has a summary next to the transcript: decisions, your tasks, ot
 questions, written in your language. Each item links to the sentence it comes from; click the time to
 hear it.
 
-Choose what writes summaries in Settings (⌘,):
+### Choose a provider
+
+Open Settings (⌘,) → AI and click **Add**.
+
+<p align="center">
+  <img src="site/ai.png" width="480" alt="Tmee AI settings with Ollama selected and automatic summaries off">
+</p>
+
 
 - **Subscription:** a command line agent you already use and are signed in to: Claude Code, Codex,
   Antigravity, Cursor or a command of your own. It runs on your plan, in an
@@ -58,6 +100,8 @@ Choose what writes summaries in Settings (⌘,):
   service. Ollama and LM Studio run on your Mac and need no key.
 
 The base URL of every provider can be changed, for example to use a gateway.
+
+### What leaves your Mac?
 
 Only the text of the transcript is sent, together with the title, your name and the folder's
 settings, and only to the provider you chose: when you press Summarize, or after each meeting if you
@@ -85,6 +129,12 @@ the original text, the translation or both.
 - `scripts/release/package-macos.sh` builds the disk image of a release in `target/dist`. It needs
   [cargo-about](https://github.com/EmbarkStudios/cargo-about) (`cargo install cargo-about --locked --features cli`)
   to collect the licenses of the dependencies, and fails on a license that `about.toml` doesn't accept.
+
+### Website
+
+Run `python3 -m http.server 8000 --directory site` and open <http://localhost:8000>.
+The Pages workflow publishes `site/` when it changes on `main`. Select **GitHub Actions**
+under **Settings → Pages → Build and deployment**. You can also run the workflow manually.
 
 ### CI and releases
 
