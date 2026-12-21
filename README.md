@@ -35,8 +35,11 @@ hear it.
 Choose what writes summaries in Settings (⌘,):
 
 - **Subscription:** a command line agent you already use and are signed in to: Claude Code, Codex,
-  Antigravity, Cursor or a command of your own. It runs on your plan, without any tools, in an
-  empty folder. API keys in your environment are not passed on to it.
+  Antigravity, Cursor or a command of your own. It runs on your plan, in an
+  empty folder, and API keys in your environment are not passed on to it. Tmee switches the agents'
+  tools off as far as they allow it: Claude Code and Antigravity get none, Codex runs in its
+  read-only sandbox without a shell. Cursor runs in its read-only "ask" mode, in which it can still
+  read files on your Mac. A command of your own is up to you.
 - **API key:** Anthropic, OpenAI, Google Gemini, Azure OpenAI, OpenRouter or any OpenAI-compatible
   service. Ollama and LM Studio run on your Mac and need no key.
 

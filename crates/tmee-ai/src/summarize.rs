@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tmee_model::{MeetingId, SummaryId, TemplateId};
 use tmee_store::{Library, Summary, Template};
 
+use crate::citations::unwrapped;
 use crate::local_time::date_time;
 use crate::prompt::SECTIONS;
 use crate::{AiError, Cancel, PROMPT_VERSION, SummaryInput, TextModel, resolve, summary_request};
@@ -61,10 +62,11 @@ pub fn summarize(
     if cancel.is_cancelled() {
         return Err(AiError::Cancelled);
     }
-    if answer.text.trim().is_empty() {
+    let text = unwrapped(&answer.text);
+    if text.is_empty() {
         return Err(AiError::Failed("The model returned an empty answer.".into()));
     }
-    let (body, citations) = resolve(answer.text.trim(), &segments, meeting.audio_preset);
+    let (body, citations) = resolve(text, &segments, meeting.audio_preset);
     let template = template.unwrap_or_else(built_in_template);
     let summary = Summary {
         id: SummaryId::new(),

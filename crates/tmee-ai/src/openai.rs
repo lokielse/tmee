@@ -1,5 +1,7 @@
 //! OpenAI's chat completions, which Gemini, Azure, OpenRouter and local servers speak too.
 
+use std::time::Duration;
+
 use reqwest::redirect::Policy;
 use reqwest::{Client, RequestBuilder, Response};
 use serde::Deserialize;
@@ -111,14 +113,17 @@ impl Endpoint {
             ProviderKind::OpenAi | ProviderKind::AzureOpenAi => "max_completion_tokens",
             _ => "max_tokens",
         };
-        let (mut swapped, mut usage) = (false, true);
+        let (mut refused, mut usage) = (0, true);
         let mut response = loop {
             let mut body = json!({
                 "model": self.model,
                 "messages": [{"role": "system", "content": req.system}, {"role": "user", "content": req.user}],
                 "stream": true,
             });
-            body[limit] = req.max_output_tokens.into();
+            // Refused by both names: too high for this model, which then uses its own.
+            if refused < 2 {
+                body[limit] = req.max_output_tokens.into();
+            }
             if usage {
                 body["stream_options"] = json!({"include_usage": true});
             }
@@ -127,8 +132,8 @@ impl Endpoint {
                 Ok(r) => break r,
                 // Older servers and gateways do not know all fields. Each is given up once.
                 Err(e) if usage && e.names("stream_options") => usage = false,
-                Err(e) if !swapped && (e.names("max_completion_tokens") || e.names("max_tokens")) => {
-                    swapped = true;
+                Err(e) if refused < 2 && (e.names("max_completion_tokens") || e.names("max_tokens")) => {
+                    refused += 1;
                     limit = if limit == "max_tokens" { "max_completion_tokens" } else { "max_tokens" };
                 }
                 Err(e) => return Err(self.reported(&e)),
@@ -151,8 +156,48 @@ impl Endpoint {
                 answer.read(self, &data, on_text)?;
             }
         }
+        if answer.prompt_tokens > 0 && self.ollama_context(&client).await.is_some_and(|context| answer.prompt_tokens >= context) {
+            return Err(read_in_part());
+        }
         answer.complete(self, req)
     }
+
+    /// The context length Ollama runs the model with. It cuts longer prompts to exactly that,
+    /// without an error. `None`: not Ollama, or an old one.
+    async fn ollama_context(&self, client: &Client) -> Option<u64> {
+        #[derive(Deserialize)]
+        struct Running {
+            models: Vec<Loaded>,
+        }
+        #[derive(Deserialize)]
+        struct Loaded {
+            name: String,
+            context_length: Option<u64>,
+        }
+        if self.kind != ProviderKind::OpenAiCompatible || !is_loopback(&self.base_url) {
+            return None;
+        }
+        let request = client.get(format!("{}/api/ps", self.base_url.strip_suffix("/v1")?)).timeout(Duration::from_secs(2));
+        let body = request.send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
+        let running: Running = serde_json::from_slice(&body).ok()?;
+        let is_this = |name: &str| name == self.model || name.strip_prefix(self.model.as_str()).is_some_and(|tag| tag.starts_with(':'));
+        running.models.into_iter().find(|m| is_this(&m.name))?.context_length
+    }
+}
+
+/// Fewer tokens than any tokenizer makes of this text: about 4 letters or 1.5 CJK characters are
+/// a token.
+fn fewest_tokens(text: &str) -> u64 {
+    let (mut cjk, mut other) = (0u64, 0u64);
+    for c in text.chars() {
+        // Kana, ideographs, Hangul and full-width punctuation.
+        if matches!(c, '\u{3000}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}') { cjk += 1 } else { other += 1 }
+    }
+    cjk * 2 / 5 + other * 2 / 11
+}
+
+fn read_in_part() -> AiError {
+    AiError::TooLong("The model read only part of this meeting. Choose a model with a larger context, or raise the context length in Ollama or LM Studio.".into())
 }
 
 #[derive(Default)]
@@ -195,17 +240,12 @@ impl Answer {
     }
 
     fn complete(self, e: &Endpoint, req: &Request) -> Result<Completion, AiError> {
-        let prompt = (req.system.chars().count() + req.user.chars().count()) as u64;
         match self.finish.as_deref() {
             None if !self.done => return Err(e.broken_off()),
             Some("content_filter") => return Err(e.refused()),
             _ if self.refused => return Err(e.refused()),
             // Local servers drop the start of a prompt that does not fit, without an error.
-            _ if self.prompt_tokens > 0 && self.prompt_tokens < prompt / 8 => {
-                return Err(AiError::TooLong(
-                    "The model read only part of this meeting. Choose a model with a larger context, or raise the context length in Ollama or LM Studio.".into(),
-                ));
-            }
+            _ if self.prompt_tokens > 0 && self.prompt_tokens < fewest_tokens(&req.system) + fewest_tokens(&req.user) => return Err(read_in_part()),
             Some("length") => return Err(e.cut()),
             _ => {}
         }

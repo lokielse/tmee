@@ -84,11 +84,11 @@ fn each_agent_gets_its_exact_command() {
         ),
         (
             config(AgentId::Codex, "gpt-5.5", Some("low")),
-            "exec --ephemeral --skip-git-repo-check -s read-only --model gpt-5.5 -c model_reasoning_effort=low -c features.plugins=false -c features.apps=false -c mcp_servers={}",
+            "exec --ephemeral --skip-git-repo-check -s read-only --model gpt-5.5 -c model_reasoning_effort=low -c features.shell_tool=false -c features.unified_exec=false -c features.view_image=false -c web_search=\"disabled\" -c features.plugins=false -c features.apps=false -c mcp_servers={}",
         ),
         (
             config(AgentId::Codex, "", None),
-            "exec --ephemeral --skip-git-repo-check -s read-only -c features.plugins=false -c features.apps=false -c mcp_servers={}",
+            "exec --ephemeral --skip-git-repo-check -s read-only -c features.shell_tool=false -c features.unified_exec=false -c features.view_image=false -c web_search=\"disabled\" -c features.plugins=false -c features.apps=false -c mcp_servers={}",
         ),
         (config(AgentId::Cursor, "auto", None), "--print --mode ask --trust --output-format text --model auto"),
         (config(AgentId::Cursor, "", None), "--print --mode ask --trust --output-format text"),
@@ -97,6 +97,9 @@ fn each_agent_gets_its_exact_command() {
     }
     let servers = ["a b".to_string(), "x\"y".to_string()];
     let codex = arguments(&config(AgentId::Codex, "", None), &Skip::default(), &servers);
+    for off in ["features.shell_tool=false", "features.unified_exec=false", "features.view_image=false", "web_search=\"disabled\""] {
+        assert!(codex.iter().any(|a| a == off), "{off}");
+    }
     assert_eq!(codex.last().unwrap(), r#"mcp_servers={"a b"={enabled=false},"x\"y"={enabled=false}}"#);
 
     let agy = arguments(&config(AgentId::Antigravity, "gemini-x", None), &Skip::default(), &[]);

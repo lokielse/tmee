@@ -444,7 +444,8 @@ impl ProviderEditor {
                         .child(line.text)
                         .when(signed_out, |d| d.child(Clipboard::new("copy-sign-in").value(s.sign_in_command))),
                 )
-                .when(!billed, |d| d.child(hint("Uses your plan's limits, not API credits.", cx))),
+                .when(!billed, |d| d.child(hint("Uses your plan's limits, not API credits.", cx)))
+                .when(agent == AgentId::Cursor, |d| d.child(hint("Runs in its read-only mode, in which it can still read files on this Mac.", cx))),
         )
     }
 

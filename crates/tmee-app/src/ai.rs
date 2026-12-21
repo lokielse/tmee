@@ -68,7 +68,8 @@ pub fn destination(p: &ProviderConfig) -> String {
     let url = p.cli.as_ref().map_or(p.base_url.as_str(), |c| c.base_url.as_deref().unwrap_or_default());
     let (host, here) = host(url);
     if here && p.cli.is_none() {
-        return format!("Uses {} on this Mac. Nothing is sent anywhere.", p.name);
+        // What it does with the text is its own business: some models of Ollama run elsewhere.
+        return format!("Sends the transcript text to {} on this Mac.", p.name);
     }
     // Named when it is not the provider's own address.
     let at = if host.is_empty() || default_base_url(p) == Some(url) { String::new() } else { format!(" at {host}") };
@@ -162,7 +163,7 @@ mod tests {
         p.base_url = "https://ai.example.com/v1".into();
         assert_eq!(destination(&p), "Sends the transcript text to OpenAI at ai.example.com. Audio stays on this Mac.");
         let ollama = tmee_ai::presets().into_iter().find(|p| p.id == "ollama").unwrap();
-        assert_eq!(destination(&ollama), "Uses Ollama on this Mac. Nothing is sent anywhere.");
+        assert_eq!(destination(&ollama), "Sends the transcript text to Ollama on this Mac.");
         p.base_url = "http://192.168.1.9:8000/v1".into();
         assert!(destination(&p).contains("at 192.168.1.9:8000"));
         let agent = ProviderConfig { id: "claude".into(), kind: ProviderKind::Cli, name: "Claude Code".into(), base_url: String::new(), model: String::new(), cli: Some(CliConfig::new(AgentId::Claude)) };

@@ -80,6 +80,11 @@ pub fn spec(id: AgentId) -> &'static AgentSpec {
 
 pub(crate) const CODEX_NO_PLUGINS: [&str; 4] = ["-c", "features.plugins=false", "-c", "features.apps=false"];
 
+/// The read-only sandbox still lets commands read every file, so there are no commands. From
+/// codex-rs/features and codex-rs/core/config.schema.json.
+const CODEX_NO_TOOLS: [&str; 8] =
+    ["-c", "features.shell_tool=false", "-c", "features.unified_exec=false", "-c", "features.view_image=false", "-c", "web_search=\"disabled\""];
+
 /// Options that this version of the CLI turned out not to take. What switches tools off is never
 /// among them without a replacement.
 #[derive(Default)]
@@ -146,6 +151,7 @@ pub(crate) fn arguments(c: &CliConfig, skip: &Skip, servers: &[String]) -> Vec<S
                 // From codex-rs/core/config.schema.json: "Base URL override for the built-in `openai` model provider."
                 add(&["-c", &format!("openai_base_url={}", json!(url.trim().trim_end_matches('/')))]);
             }
+            add(&CODEX_NO_TOOLS);
             add(&CODEX_NO_PLUGINS);
             let off: Vec<String> = servers.iter().map(|s| format!("{}={{enabled=false}}", json!(s))).collect();
             add(&["-c", &format!("mcp_servers={{{}}}", off.join(","))]);

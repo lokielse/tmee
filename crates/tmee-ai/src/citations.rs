@@ -26,6 +26,20 @@ pub fn resolve(body: &str, segments: &[Segment], preset: AudioPreset) -> (String
     (out, cited)
 }
 
+/// The answer without what some models put around it: their thoughts, or a code fence.
+pub(crate) fn unwrapped(answer: &str) -> &str {
+    let mut text = answer.trim();
+    if let Some((_, rest)) = text.strip_prefix("<think>").and_then(|t| t.split_once("</think>")) {
+        text = rest.trim();
+    }
+    let fenced = text.strip_prefix("```").and_then(|t| t.split_once('\n')).and_then(|(kind, t)| Some((kind.trim(), t.strip_suffix("```")?)));
+    match fenced {
+        // A fence inside means that the last one belongs to it.
+        Some(("" | "markdown" | "md", inner)) if !inner.contains("```") => inner.trim(),
+        _ => text,
+    }
+}
+
 fn resolve_line(line: &str, segments: &[Segment], preset: AudioPreset, out: &mut String, cited: &mut Vec<Citation>) {
     let mut rest = line;
     while let Some(at) = rest.find(['`', '[', '【']) {
@@ -156,5 +170,22 @@ mod tests {
         }
         assert_eq!(body("`a` [3]"), "`a` [2:00](tmee://cite/3)");
         assert_eq!(body("it's 5` tall [3]"), "it's 5` tall [2:00](tmee://cite/3)");
+    }
+
+    #[test]
+    fn wrapping_around_the_answer_is_removed() {
+        for (answer, text) in [
+            ("```markdown\n## A\n- x [1]\n```", "## A\n- x [1]"),
+            ("```\n- x\n```\n", "- x"),
+            ("<think>\nLine [3]?\n</think>\n\n## A", "## A"),
+            ("<think>a</think>```md\n- x\n```", "- x"),
+            // Part of the answer.
+            ("## A\n```\ncode\n```", "## A\n```\ncode\n```"),
+            ("```\na\n```\ntext\n```\nb\n```", "```\na\n```\ntext\n```\nb\n```"),
+            ("```rust\nfn a() {}\n```", "```rust\nfn a() {}\n```"),
+            ("<think> never closed", "<think> never closed"),
+        ] {
+            assert_eq!(unwrapped(answer), text, "{answer}");
+        }
     }
 }

@@ -152,6 +152,52 @@ fn a_prompt_read_only_in_part_is_an_error() {
     assert!(run(0).is_ok(), "0 means the server does not count");
 }
 
+/// Transcripts as they are sent, and about half of the tokens they have.
+#[test]
+fn half_a_transcript_is_noticed_in_any_language() {
+    let transcript = |line: &str| (1..=600).map(|i| format!("[{i}] {}:{:02} Others: {line}\n", i / 10, i % 60)).collect::<String>();
+    let ok = r#"{"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#;
+    for (line, all) in [
+        ("We moved the release to Monday because the API isn't ready yet.", 14_400),
+        ("我们把发布改到了周一，因为接口还没有准备好，测试环境周四才能用。", 18_600),
+        ("Мы перенесли релиз на понедельник, потому что API ещё не готов.", 17_400),
+    ] {
+        let long = Request { user: transcript(line), ..request() };
+        let run = |tokens: u32| {
+            let usage = format!(r#"{{"choices":[],"usage":{{"prompt_tokens":{tokens}}}}}"#);
+            generate(ProviderKind::OpenAiCompatible, &Server::start(vec![sse(&[ok, &usage, "[DONE]"])]).url, &long).0
+        };
+        assert!(matches!(run(all / 2), Err(AiError::TooLong(_))), "{line}");
+        assert!(run(all).is_ok(), "{line}");
+    }
+}
+
+/// Ollama cuts the prompt to exactly the context it loaded the model with.
+#[test]
+fn a_prompt_that_fills_ollamas_context_is_an_error() {
+    let long = Request { user: "word ".repeat(9_000), ..request() };
+    let run = |context: u32, model: &str| {
+        let ps = format!(r#"{{"models":[{{"name":"other","context_length":10}},{{"name":"{model}","context_length":{context}}}]}}"#);
+        let answer = sse(&[r#"{"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#, r#"{"choices":[],"usage":{"prompt_tokens":9216}}"#, "[DONE]"]);
+        let s = Server::start(vec![answer, Reply::json(200, &ps)]);
+        let r = generate(ProviderKind::OpenAiCompatible, &format!("{}/v1", s.url), &long).0;
+        assert!(s.request(1).head.starts_with("GET /api/ps "));
+        r
+    };
+    assert!(matches!(run(9_216, "m-1:latest"), Err(AiError::TooLong(_))));
+    assert!(run(32_768, "m-1").is_ok());
+}
+
+/// Some models allow fewer tokens than Tmee asks for.
+#[test]
+fn a_refused_output_limit_is_left_out() {
+    let no = Reply::json(400, r#"{"error":{"message":"max_tokens is too large: 16000. This model supports at most 4096 completion tokens."}}"#);
+    let s = Server::start(vec![no.clone(), no, openai_ok("Hi")]);
+    assert_eq!(openai(&s.url).unwrap().text, "Hi");
+    let body = s.request(2).json();
+    assert!(body.get("max_tokens").is_none() && body.get("max_completion_tokens").is_none());
+}
+
 #[test]
 fn finish_reason_length_is_cut() {
     let s = Server::start(vec![sse(&[r#"{"choices":[{"delta":{"content":"Hi"},"finish_reason":"length"}]}"#, "[DONE]"])]);
