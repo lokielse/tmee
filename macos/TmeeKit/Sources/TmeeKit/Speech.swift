@@ -124,15 +124,29 @@ private func makeTranscriber(_ locale: Locale, live: Bool) -> SpeechTranscriber 
                       attributeOptions: [.audioTimeRange])
 }
 
+private let localesInUse = LocalesInUse()
+
+/// An app may reserve only `AssetInventory.maximumReservedLocales` locales, and nothing else ever
+/// gives one back: when they are used up, releases one that nothing is using.
+private func makeRoom(for locale: Locale) async {
+    let reserved = await AssetInventory.reservedLocales
+    let release = localeToRelease(for: bcp47(locale), reserved: reserved.map(bcp47), inUse: localesInUse.ids,
+                                  limit: AssetInventory.maximumReservedLocales)
+    guard let release, let old = reserved.first(where: { bcp47($0) == release }) else { return }
+    NSLog("TmeeKit speech: releasing the reserved locale %@ to make room for %@", release, bcp47(locale))
+    await AssetInventory.release(reservedLocale: old)
+}
+
 /// Throws NOT_INSTALLED when the transcriber's assets are not on this Mac. AssetInventory reports
 /// assets that are on disk as only `.supported` until this process reserves their locale, which
 /// `assetInstallationRequest` does (returning nil when nothing needs downloading); it never
 /// downloads by itself.
-private func requireInstalled(_ t: SpeechTranscriber, _ id: String) async throws {
+private func requireInstalled(_ t: SpeechTranscriber, _ locale: Locale) async throws {
     if await AssetInventory.status(forModules: [t]) == .installed { return }
+    await makeRoom(for: locale)
     let request = try await AssetInventory.assetInstallationRequest(supporting: [t])
     guard request == nil, await AssetInventory.status(forModules: [t]) == .installed else {
-        throw SpeechFailure(code: tmeeErrNotInstalled, message: "speech model for \(id) is not installed")
+        throw SpeechFailure(code: tmeeErrNotInstalled, message: "speech model for \(bcp47(locale)) is not installed")
     }
 }
 
@@ -188,13 +202,19 @@ public func tmeeSttInstall(_ locale: UnsafePointer<CChar>?, _ cb: TmeeProgressCa
     }
     let code = blocking { () async -> Int32 in
         do {
-            let transcriber = makeTranscriber(try await supportedLocale(id), live: true)
+            let locale = try await supportedLocale(id)
+            localesInUse.begin(bcp47(locale))
+            defer { localesInUse.end(bcp47(locale)) }
+            let transcriber = makeTranscriber(locale, live: true)
+            await makeRoom(for: locale)
             if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                // Something is missing. The first real progress may take long on a slow network.
+                report(0)
                 let observation = request.progress.observe(\.fractionCompleted) { p, _ in report(p.fractionCompleted) }
                 defer { observation.invalidate() }
                 try await request.downloadAndInstall()
             }
-            try await requireInstalled(transcriber, id)
+            try await requireInstalled(transcriber, locale)
             report(1)
             return tmeeOK
         } catch {
@@ -208,20 +228,27 @@ public func tmeeSttInstall(_ locale: UnsafePointer<CChar>?, _ cb: TmeeProgressCa
 // MARK: - Live stream
 
 private final class SpeechStream: @unchecked Sendable {
+    /// In `localesInUse` until `finish`.
+    private let localeId: String
     private let sink: SttSink
     private let analyzer: SpeechAnalyzer
     private let input: AsyncStream<AnalyzerInput>.Continuation
     private let results: Task<Void, Never>
     private let inputFormat: AVAudioFormat
     private let converter: AVAudioConverter
-    /// Guards `converter`, `finished` and `dropping`.
+    /// Guards `converter`, `position`, `finished` and `dropping`.
     private let pushLock = NSLock()
+    /// Where the next converted buffer starts, in frames of the converter's output. Counts every
+    /// pushed frame, also those that never reach the analyzer: each buffer carries its start time,
+    /// so a dropped one leaves a gap instead of moving all later results earlier.
+    private var position: Int64 = 0
     private var finished = false
     /// The queue is full and the oldest buffers are being dropped (logged once per episode).
     private var dropping = false
 
-    private init(sink: SttSink, analyzer: SpeechAnalyzer, input: AsyncStream<AnalyzerInput>.Continuation,
+    private init(localeId: String, sink: SttSink, analyzer: SpeechAnalyzer, input: AsyncStream<AnalyzerInput>.Continuation,
                  results: Task<Void, Never>, inputFormat: AVAudioFormat, converter: AVAudioConverter) {
+        self.localeId = localeId
         self.sink = sink
         self.analyzer = analyzer
         self.input = input
@@ -236,8 +263,13 @@ private final class SpeechStream: @unchecked Sendable {
                                               channels: AVAudioChannelCount(channels), interleaved: true) else {
             throw SpeechFailure(code: tmeeErrOther, message: "bad input format \(sampleRate) Hz x \(channels)")
         }
-        let transcriber = makeTranscriber(try await supportedLocale(id), live: true)
-        try await requireInstalled(transcriber, id)
+        let locale = try await supportedLocale(id)
+        let localeId = bcp47(locale)
+        localesInUse.begin(localeId)
+        var started = false
+        defer { if !started { localesInUse.end(localeId) } }
+        let transcriber = makeTranscriber(locale, live: true)
+        try await requireInstalled(transcriber, locale)
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]),
               let converter = AVAudioConverter(from: inputFormat, to: format) else {
             throw SpeechFailure(code: tmeeErrOther, message: "no audio format for \(id)")
@@ -259,7 +291,8 @@ private final class SpeechStream: @unchecked Sendable {
             results.cancel()
             throw error
         }
-        return SpeechStream(sink: sink, analyzer: analyzer, input: input, results: results,
+        started = true
+        return SpeechStream(localeId: localeId, sink: sink, analyzer: analyzer, input: input, results: results,
                             inputFormat: inputFormat, converter: converter)
     }
 
@@ -268,9 +301,12 @@ private final class SpeechStream: @unchecked Sendable {
     func push(_ samples: UnsafePointer<Float>, frames: UInt32) {
         pushLock.lock()
         defer { pushLock.unlock() }
-        guard !finished, !sink.failed, frames > 0,
-              let buf = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frames),
-              let dst = buf.floatChannelData?[0] else { return }
+        guard !finished, !sink.failed, frames > 0 else { return }
+        guard let buf = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frames),
+              let dst = buf.floatChannelData?[0] else {
+            position += outputFrames(frames)
+            return
+        }
         dst.update(from: samples, count: Int(frames * inputFormat.channelCount))
         buf.frameLength = frames
         var fed = false
@@ -285,16 +321,29 @@ private final class SpeechStream: @unchecked Sendable {
         }
     }
 
+    /// `frames` input frames, in frames of the converter's output.
+    private func outputFrames(_ frames: UInt32) -> Int64 {
+        Int64((Double(frames) * converter.outputFormat.sampleRate / inputFormat.sampleRate).rounded())
+    }
+
     /// Under `pushLock`. Runs the converter once with `next` as its input block and enqueues the output.
     private func convertAndYield(frames: UInt32,
                                  _ next: (UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer?) {
-        let ratio = converter.outputFormat.sampleRate / inputFormat.sampleRate
-        let capacity = AVAudioFrameCount((Double(frames) * ratio).rounded(.up)) + 64
-        guard let out = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else { return }
+        let capacity = AVAudioFrameCount(outputFrames(frames)) + 64
+        guard let out = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else {
+            position += outputFrames(frames)
+            return
+        }
         var error: NSError?
         let status = converter.convert(to: out, error: &error) { _, inputStatus in next(inputStatus) }
-        guard status != .error, out.frameLength > 0 else { return }
-        if case .dropped = input.yield(AnalyzerInput(buffer: out)) {
+        guard status != .error else {
+            position += outputFrames(frames)
+            return
+        }
+        guard out.frameLength > 0 else { return }
+        let start = CMTime(value: position, timescale: CMTimeScale(converter.outputFormat.sampleRate))
+        position += Int64(out.frameLength)
+        if case .dropped = input.yield(AnalyzerInput(buffer: out, bufferStartTime: start)) {
             if !dropping { NSLog("TmeeKit speech: analyzer is falling behind, dropping the oldest audio") }
             dropping = true
         } else {
@@ -327,6 +376,7 @@ private final class SpeechStream: @unchecked Sendable {
             }
         }
         sink.close()
+        localesInUse.end(localeId)
         if code == nil {
             NSLog("TmeeKit speech: stream did not finish within the timeout")
             results.cancel()
@@ -419,8 +469,11 @@ public func tmeeSttTranscribeFile(_ path: UnsafePointer<CChar>?, _ locale: Unsaf
     let sink = SttSink(cb: cb, ctx: ctx)
     let code = blocking { () async -> Int32 in
         do {
-            let transcriber = makeTranscriber(try await supportedLocale(id), live: false)
-            try await requireInstalled(transcriber, id)
+            let locale = try await supportedLocale(id)
+            localesInUse.begin(bcp47(locale))
+            defer { localesInUse.end(bcp47(locale)) }
+            let transcriber = makeTranscriber(locale, live: false)
+            try await requireInstalled(transcriber, locale)
             let file = try AVAudioFile(forReading: url)
             let results = Task {
                 for try await r in transcriber.results where r.isFinal { sink.deliver(r) }

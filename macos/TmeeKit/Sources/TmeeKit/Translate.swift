@@ -86,10 +86,13 @@ public func tmeeTranslationLanguages(_ source: UnsafePointer<CChar>?) -> UnsafeM
 // MARK: - Translator
 
 /// One installed language pair. `TranslationSession` is not Sendable: `lock` lets one translation
-/// run at a time.
+/// run at a time, and after a timeout, when the abandoned one may still be running, the session is
+/// cancelled and never used again.
 private final class Translator: @unchecked Sendable {
     let session: TranslationSession
     let lock = NSLock()
+    /// A translation timed out. Guarded by `lock`.
+    private var dead = false
 
     init(_ session: TranslationSession) { self.session = session }
 
@@ -98,6 +101,7 @@ private final class Translator: @unchecked Sendable {
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return (text, tmeeOK) }
         lock.lock()
         defer { lock.unlock() }
+        if dead { return (nil, tmeeErrUnavailable) }
         let session = self.session
         let result = blocking(timeout: .now() + translateTimeout) { () async -> (String?, Int32) in
             do {
@@ -107,8 +111,10 @@ private final class Translator: @unchecked Sendable {
             }
         }
         guard let result else {
-            NSLog("TmeeKit translate: no answer within the timeout")
-            return (nil, tmeeErrOther)
+            NSLog("TmeeKit translate: no answer within the timeout, giving up on this translator")
+            dead = true
+            session.cancel()
+            return (nil, tmeeErrUnavailable)
         }
         return result
     }

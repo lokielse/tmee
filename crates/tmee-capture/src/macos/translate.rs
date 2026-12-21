@@ -3,6 +3,7 @@
 //! framework answers through the main queue): never use them on the main thread.
 
 use std::ffi::{CStr, CString, c_char};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tmee_model::live::Translator;
 
@@ -47,6 +48,8 @@ pub fn translation_languages(source: &str) -> Vec<LanguageOption> {
 #[derive(Debug)]
 pub struct AppleTranslator {
     handle: ffi::TmeeHandle,
+    /// A translation timed out; TmeeKit fails every later one.
+    dead: AtomicBool,
 }
 
 // SAFETY: the handle is an opaque id usable from any thread; TmeeKit runs the translations of one
@@ -64,7 +67,7 @@ impl AppleTranslator {
         // SAFETY: both strings are alive for the call; `err` is a valid out-pointer.
         let handle = unsafe { ffi::tmee_translator_new(c_source.as_ptr(), c_target.as_ptr(), &mut err) };
         if !handle.is_null() {
-            return Ok(AppleTranslator { handle });
+            return Ok(AppleTranslator { handle, dead: AtomicBool::new(false) });
         }
         Err(match err {
             ffi::TMEE_ERR_NOT_INSTALLED => {
@@ -84,11 +87,19 @@ impl Translator for AppleTranslator {
         // SAFETY: `handle` is live until drop; `c_text` is alive for the call; `err` is a valid
         // out-pointer.
         let out = take_string(unsafe { ffi::tmee_translate(self.handle, c_text.as_ptr(), &mut err) });
+        if out.is_none() && err == ffi::TMEE_ERR_UNAVAILABLE {
+            self.dead.store(true, Ordering::SeqCst);
+        }
         out.ok_or_else(|| match err {
+            ffi::TMEE_ERR_UNAVAILABLE => "translation stopped responding".to_owned(),
             ffi::TMEE_ERR_NOT_INSTALLED => "the translation languages are no longer installed".to_owned(),
             ffi::TMEE_ERR_UNSUPPORTED => "the translation language pair is not supported".to_owned(),
             _ => format!("translation failed (code {err})"),
         })
+    }
+
+    fn is_unavailable(&self) -> bool {
+        self.dead.load(Ordering::SeqCst)
     }
 }
 

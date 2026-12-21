@@ -18,6 +18,7 @@ uint32_t tmee_kit_abi_version(void);
 #define TMEE_ERR_OTHER 3
 #define TMEE_ERR_UNSUPPORTED 4
 #define TMEE_ERR_NOT_INSTALLED 5
+#define TMEE_ERR_UNAVAILABLE 6
 
 // Receives converted audio: float32 interleaved, `frames` frames of `channels` samples.
 // `sample_rate`/`channels` always equal the capture's fixed format (system: 48000 Hz stereo,
@@ -136,7 +137,10 @@ char *tmee_stt_locales(void);
 typedef void (*tmee_progress_cb)(void *ctx, double fraction);
 
 // Installs the locale's speech assets via AssetInventory (no-op when installed; Apple downloads
-// them). Blocking. `cb` may be NULL; it reports non-decreasing fractions ending with 1.0 on success.
+// them). Blocking. `cb` may be NULL; it reports non-decreasing fractions ending with 1.0 on success,
+// and starting with 0 before a download (only 1.0 when nothing was missing).
+// An app can reserve only a few locales (AssetInventory.maximumReservedLocales): this, tmee_stt_start
+// and tmee_stt_transcribe_file release one that none of them is using when there is no room left.
 // TMEE_OK once installed; TMEE_ERR_UNSUPPORTED for a locale SpeechTranscriber does not support;
 // TMEE_ERR_NOT_INSTALLED when the assets are still not installed afterwards; TMEE_ERR_OTHER when
 // the download or install failed.
@@ -152,7 +156,8 @@ typedef void (*tmee_stt_cb)(void *ctx, bool is_final, const char *text, double s
 // Starts a live stream: SpeechTranscriber(locale, reportingOptions [.volatileResults, .fastResults],
 // attributeOptions [.audioTimeRange]). Pushed audio is float32 interleaved at `sample_rate` x
 // `channels`, converted inside to the analyzer's best format and queued (at most 500 buffers; when
-// the analyzer falls that far behind the oldest are dropped). `cb` runs on a non-main thread,
+// the analyzer falls that far behind the oldest are dropped, which does not shift later times).
+// `cb` runs on a non-main thread,
 // never concurrently, never after tmee_stt_finish returns. Blocking. NULL on failure with `*err` set:
 // TMEE_ERR_UNSUPPORTED (unknown locale), TMEE_ERR_NOT_INSTALLED (assets missing), TMEE_ERR_OTHER.
 tmee_handle tmee_stt_start(const char *locale, uint32_t sample_rate, uint32_t channels,
@@ -175,7 +180,8 @@ int32_t tmee_stt_transcribe_file(const char *path, const char *locale, tmee_stt_
 // ---- Translation (Translation framework, on-device) ----
 // The framework answers through the main queue: the blocking functions below need the main thread
 // running its run loop, so never call them on the main thread (or inside Swift concurrency).
-// They give up after a timeout (15 s for queries, 30 s per translation) with TMEE_ERR_OTHER.
+// They give up after a timeout: 15 s for queries (TMEE_ERR_OTHER), 30 s for a translation
+// (TMEE_ERR_UNAVAILABLE).
 
 // The user's first preferred language (Locale.preferredLanguages[0]) as language[-script]:
 // "zh-Hans-CN" -> "zh-Hans", "en-US" -> "en". Free with tmee_string_free.
@@ -195,7 +201,8 @@ tmee_handle tmee_translator_new(const char *source, const char *target, int32_t 
 
 // Translates `text`. Blocking; calls on one handle run one at a time. Returns the translation
 // (free with tmee_string_free), or NULL with `*err` set (TMEE_ERR_NOT_INSTALLED,
-// TMEE_ERR_UNSUPPORTED, TMEE_ERR_OTHER also for an unknown handle or a timeout).
+// TMEE_ERR_UNSUPPORTED, TMEE_ERR_OTHER also for an unknown handle). TMEE_ERR_UNAVAILABLE: this or an
+// earlier call timed out; the translator is dead and every later call fails at once.
 char *tmee_translate(tmee_handle h, const char *text, int32_t *err);
 
 // Releases a translator. No-op for NULL or an unknown handle.

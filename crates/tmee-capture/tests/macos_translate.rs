@@ -1,4 +1,4 @@
-//! On-device translation (Translation framework) tests. The ignored one needs the en → zh-Hans
+//! On-device translation (Translation framework) tests. The ignored ones need the en → zh-Hans
 //! pair downloaded: `cargo test -p tmee-capture --test macos_translate -- --include-ignored`
 //!
 //! The framework answers through the main queue, which libtest's main thread never services, so
@@ -19,6 +19,8 @@ mod tests {
         ("same_language_pair_is_rejected", false, same_language_pair_is_rejected),
         // Needs the en → zh-Hans translation languages downloaded.
         ("translates_a_sentence", true, translates_a_sentence),
+        // Same, and blocks the main queue until the process exits: keep it last. Takes 30 s.
+        ("a_hung_service_makes_the_translator_unavailable", true, a_hung_service_makes_the_translator_unavailable),
     ];
 
     fn preferred_language_is_not_empty() {
@@ -38,10 +40,16 @@ mod tests {
         assert!(err.contains("not supported"), "expected an unsupported-pair error, got {err:?}");
     }
 
-    fn translates_a_sentence() {
+    fn chinese_installed() -> bool {
         let installed = translation_languages("en").iter().any(|l| l.id == "zh-Hans" && l.status == LangStatus::Installed);
         if !installed {
             println!("note: skipped, en → zh-Hans is not downloaded on this Mac (System Settings → General → Language & Region → Translation Languages)");
+        }
+        installed
+    }
+
+    fn translates_a_sentence() {
+        if !chinese_installed() {
             return;
         }
         let t = AppleTranslator::new("en", "zh-Hans").expect("translator");
@@ -49,6 +57,35 @@ mod tests {
         println!("translation: {out}");
         assert!(!out.is_empty());
         assert!(out.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)), "no CJK in {out:?}");
+        assert!(!t.is_unavailable());
+    }
+
+    fn a_hung_service_makes_the_translator_unavailable() {
+        use std::ffi::c_void;
+        use std::time::{Duration, Instant};
+
+        unsafe extern "C" {
+            static _dispatch_main_q: c_void;
+            fn dispatch_async_f(queue: *const c_void, ctx: *mut c_void, work: extern "C" fn(*mut c_void));
+        }
+        extern "C" fn block(_: *mut c_void) {
+            std::thread::sleep(Duration::from_secs(120));
+        }
+
+        if !chinese_installed() {
+            return;
+        }
+        let t = AppleTranslator::new("en", "zh-Hans").expect("translator");
+        // The framework answers through the main queue.
+        // SAFETY: the main queue is a static object and `block` ignores its context.
+        unsafe { dispatch_async_f(&raw const _dispatch_main_q, std::ptr::null_mut(), block) };
+        let err = t.translate("The first sentence waits for the timeout.").expect_err("nothing can answer");
+        assert!(err.contains("stopped responding"), "{err}");
+        assert!(t.is_unavailable());
+        let at = Instant::now();
+        let again = t.translate("The next one does not.").expect_err("the translator is dead");
+        assert!(again.contains("stopped responding"), "{again}");
+        assert!(at.elapsed() < Duration::from_secs(1), "took {:?}", at.elapsed());
     }
 }
 

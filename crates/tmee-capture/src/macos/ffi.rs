@@ -9,6 +9,7 @@ pub const TMEE_ERR_DEVICE_UNAVAILABLE: i32 = 2;
 pub const TMEE_ERR_OTHER: i32 = 3;
 pub const TMEE_ERR_UNSUPPORTED: i32 = 4;
 pub const TMEE_ERR_NOT_INSTALLED: i32 = 5;
+pub const TMEE_ERR_UNAVAILABLE: i32 = 6;
 
 pub const TMEE_TARGET_DISPLAY: u8 = 0;
 pub const TMEE_TARGET_WINDOW: u8 = 1;
