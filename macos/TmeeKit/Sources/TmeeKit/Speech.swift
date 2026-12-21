@@ -328,7 +328,7 @@ private final class SpeechStream: @unchecked Sendable {
 
     /// Under `pushLock`. Runs the converter once with `next` as its input block and enqueues the output.
     private func convertAndYield(frames: UInt32,
-                                 _ next: (UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer?) {
+                                 _ next: @escaping (UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer?) {
         let capacity = AVAudioFrameCount(outputFrames(frames)) + 64
         guard let out = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else {
             position += outputFrames(frames)
