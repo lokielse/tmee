@@ -7544,6 +7544,7 @@ name = "tmee-capture"
 version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
+ "futures-channel",
  "hound",
  "serde",
  "serde_json",

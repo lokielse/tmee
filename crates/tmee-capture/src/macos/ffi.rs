@@ -29,6 +29,8 @@ unsafe extern "C" {
     pub fn tmee_kit_abi_version() -> u32;
 
     pub fn tmee_system_audio_start(cb: TmeeAudioCb, ctx: *mut c_void, err: *mut i32) -> TmeeHandle;
+    pub fn tmee_mic_permission() -> i32;
+    pub fn tmee_request_mic_permission(done: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void);
     pub fn tmee_mic_start(device_uid: *const c_char, voice_processing: bool, cb: TmeeAudioCb, ctx: *mut c_void, err: *mut i32) -> TmeeHandle;
     pub fn tmee_capture_stop(h: TmeeHandle);
 
