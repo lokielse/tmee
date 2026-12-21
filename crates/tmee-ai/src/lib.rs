@@ -3,11 +3,17 @@
 //! Everything here blocks: call it on background threads only. Only text leaves the machine, and
 //! only to the provider passed in.
 
+mod anthropic_api;
 mod citations;
+pub mod cli;
 mod error;
+mod failure;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
+mod openai;
 mod prompt;
+mod provider;
+mod sse;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +23,7 @@ use tokio::sync::Notify;
 pub use citations::resolve;
 pub use error::AiError;
 pub use prompt::{PROMPT_VERSION, SummaryInput, summary_request, timestamp};
+pub use provider::{ApiKey, ProviderConfig, ProviderKind, build, default_base_url, list_models, normalize_base_url, presets, sends_key_in_clear};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {

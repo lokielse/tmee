@@ -9,9 +9,12 @@ publish.workspace = true
 test-util = []
 
 [dependencies]
+anthropic = { version = "0.3", default-features = false, features = ["rustls"] }
+# The version that `anthropic` uses.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+tokio = { version = "1", features = ["net", "rt", "time", "sync", "macros"] }
 tmee-model = { path = "../tmee-model" }
 tmee-store = { path = "../tmee-store" }
 
