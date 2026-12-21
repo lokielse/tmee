@@ -147,6 +147,8 @@ pub fn started_at_label_at_offset(unix_ms: i64, utc_offset_secs: i64) -> String 
 }
 
 #[cfg(target_os = "macos")]
+mod folder_settings;
+#[cfg(target_os = "macos")]
 mod live_view;
 #[cfg(target_os = "macos")]
 mod meeting_jobs;

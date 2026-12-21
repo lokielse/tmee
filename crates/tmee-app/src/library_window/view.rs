@@ -24,6 +24,7 @@ use tmee_model::{FolderId, MeetingId, MeetingStatus};
 use tmee_capture::macos::notify::notify;
 use tmee_store::Library;
 
+use super::folder_settings;
 use super::live_view::{LiveHandle, LiveView, status_glyph, status_text};
 use super::meeting_jobs::{self, Services};
 use super::meeting_view::{Back, MeetingView, OpenPlayer, open_player};
@@ -589,6 +590,11 @@ impl LibraryView {
         self.open_name_dialog("New folder", "Create", String::new(), submit, window, cx);
     }
 
+    fn folder_settings(&mut self, id: &FolderId, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let r = folder_settings::open(&self.lib, id, name, window, cx);
+        self.report(r, cx);
+    }
+
     fn rename_folder(&mut self, id: FolderId, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let submit: Submit = Rc::new(move |v, name, cx| {
             let r = v.lib.rename_folder(&id, &name);
@@ -670,11 +676,8 @@ impl LibraryView {
                 .child(div().flex_1().min_w_0().truncate().child(s.folder.name.clone()))
                 .when(!s.meetings.is_empty(), |d| d.child(div().text_xs().text_color(t.muted_foreground).child(s.meetings.len().to_string())))
                 .on_click(cx.listener(move |v, _, _, cx| v.select(id.clone(), cx)));
-            if is_inbox {
-                return row.into_any_element();
-            }
             let (id, name, this) = (s.folder.id.clone(), s.folder.name.clone(), this.clone());
-            row.context_menu(move |menu, _, _| folder_menu(menu, &this, &id, &name)).into_any_element()
+            row.context_menu(move |menu, _, _| folder_menu(menu, &this, &id, &name, is_inbox)).into_any_element()
         });
         v_flex()
             .w(SIDEBAR_WIDTH)
@@ -891,16 +894,14 @@ impl LibraryView {
             .child(div().text_base().font_weight(FontWeight::SEMIBOLD).truncate().child(section.folder.name.clone()))
             .child(div().text_sm().text_color(t.muted_foreground).child(count))
             .child(div().flex_1())
-            .when(!is_inbox, |d| {
-                d.child(
-                    Button::new("folder-menu")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Ellipsis)
-                        .tooltip("Folder actions")
-                        .dropdown_menu(move |menu, _, _| folder_menu(menu, &this, &fid, &fname)),
-                )
-            });
+            .child(
+                Button::new("folder-menu")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Ellipsis)
+                    .tooltip("Folder actions")
+                    .dropdown_menu(move |menu, _, _| folder_menu(menu, &this, &fid, &fname, is_inbox)),
+            );
         let body = if section.meetings.is_empty() {
             let copy: SharedString = if self.model.is_empty() { self.empty_copy.clone() } else { "No meetings in this folder.".into() };
             div()
@@ -958,16 +959,39 @@ fn meeting_menu(menu: PopupMenu, m: &Rc<MeetingMenu>, window: &mut Window, cx: &
         .item(item("Delete", |v, m, w, cx| v.delete_meeting(m.id.clone(), m.title.clone(), w, cx)).danger().disabled(m.busy))
 }
 
-fn folder_menu(menu: PopupMenu, view: &WeakEntity<LibraryView>, id: &FolderId, name: &str) -> PopupMenu {
-    let (v1, id1, n1) = (view.clone(), id.clone(), name.to_owned());
-    let (v2, id2, n2) = (view.clone(), id.clone(), name.to_owned());
-    menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
-        let _ = v1.update(cx, |v, cx| v.rename_folder(id1.clone(), n1.clone(), window, cx));
-    }))
-    .separator()
-    .item(PopupMenuItem::new("Delete").danger().on_click(move |_, window, cx| {
-        let _ = v2.update(cx, |v, cx| v.delete_folder(id2.clone(), n2.clone(), window, cx));
-    }))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderAction {
+    Settings,
+    Rename,
+    Delete,
+}
+
+/// The Inbox stays as it is, but its summaries have settings too.
+fn folder_actions(is_inbox: bool) -> &'static [FolderAction] {
+    use FolderAction::*;
+    if is_inbox { &[Settings] } else { &[Settings, Rename, Delete] }
+}
+
+fn folder_menu(mut menu: PopupMenu, view: &WeakEntity<LibraryView>, id: &FolderId, name: &str, is_inbox: bool) -> PopupMenu {
+    for &action in folder_actions(is_inbox) {
+        let (view, id, name) = (view.clone(), id.clone(), name.to_owned());
+        let item = match action {
+            FolderAction::Settings => PopupMenuItem::new("Folder Settings…"),
+            FolderAction::Rename => PopupMenuItem::new("Rename"),
+            FolderAction::Delete => {
+                menu = menu.separator();
+                PopupMenuItem::new("Delete").danger()
+            }
+        };
+        menu = menu.item(item.on_click(move |_, window, cx| {
+            let _ = view.update(cx, |v, cx| match action {
+                FolderAction::Settings => v.folder_settings(&id, &name, window, cx),
+                FolderAction::Rename => v.rename_folder(id.clone(), name.clone(), window, cx),
+                FolderAction::Delete => v.delete_folder(id.clone(), name.clone(), window, cx),
+            });
+        }));
+    }
+    menu
 }
 
 impl Render for LibraryView {
@@ -1005,7 +1029,7 @@ mod tests {
 
     use super::super::meeting_view::test_support::{Players, add_lines, library, meeting, services};
     use super::super::summary_jobs;
-    use super::{LibraryView, Route, captions, install, only_captions};
+    use super::{FolderAction, LibraryView, Route, captions, folder_actions, install, only_captions};
     use crate::transcript::TranscriptModel;
 
     struct Blank;
@@ -1160,6 +1184,12 @@ mod tests {
         cx.simulate_keystrokes("cmd-w");
         cx.run_until_parked();
         assert_eq!((players.is_playing(), players.alive()), (false, 0));
+    }
+
+    #[test]
+    fn the_inbox_has_settings_but_no_rename() {
+        assert_eq!(folder_actions(true), [FolderAction::Settings]);
+        assert_eq!(folder_actions(false), [FolderAction::Settings, FolderAction::Rename, FolderAction::Delete]);
     }
 
     #[gpui_kit::test]
