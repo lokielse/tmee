@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use super::AgentId;
 use super::runner::Output;
+use crate::local_time::local_time;
 
 /// Why a run gave no answer.
 #[derive(Debug, Default)]
@@ -219,16 +220,8 @@ fn redact(line: &str) -> String {
 
 /// "at 22:50", or "on Dec 23 at 17:00" when that is not today.
 pub(crate) fn reset_time(at: i64) -> String {
-    let local = |t: i64| {
-        // SAFETY: `tm` is plain data that localtime_r fills in.
-        unsafe {
-            let mut tm: libc::tm = std::mem::zeroed();
-            libc::localtime_r(&t, &mut tm);
-            tm
-        }
-    };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    let (t, today) = (local(at), local(now));
+    let (t, today) = (local_time(at), local_time(now));
     let time = format!("at {:02}:{:02}", t.tm_hour, t.tm_min);
     if (t.tm_year, t.tm_yday) == (today.tm_year, today.tm_yday) {
         return time;

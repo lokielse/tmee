@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tmee_ai::ProviderConfig;
 use tmee_model::{AudioPreset, FolderId, VideoTargetKind};
 
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Cmd+R";
@@ -33,6 +34,26 @@ pub enum StartView {
     /// The always-on-top captions panel (mode 3).
     #[default]
     Captions,
+}
+
+/// AI choices. API keys are not among them: they live in the Keychain (`keychain`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiSettings {
+    pub providers: Vec<ProviderConfig>,
+    /// The id of the provider that writes summaries.
+    pub summary_provider: Option<String>,
+    /// How others call the user; used to find their tasks.
+    pub user_name: Option<String>,
+    /// Summarize each meeting once its transcript is there. Off until the user turns it on.
+    pub auto_summarize: bool,
+}
+
+impl AiSettings {
+    pub fn summary_provider(&self) -> Option<&ProviderConfig> {
+        let id = self.summary_provider.as_ref()?;
+        self.providers.iter().find(|p| p.id == *id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -62,6 +83,7 @@ pub struct Settings {
     pub start_view: StartView,
     /// Last captions panel frame: x, y, width, height in screen points.
     pub captions_bounds: Option<[f32; 4]>,
+    pub ai: AiSettings,
 }
 
 impl Default for Settings {
@@ -80,6 +102,7 @@ impl Default for Settings {
             live_transcript: true,
             start_view: StartView::Captions,
             captions_bounds: None,
+            ai: AiSettings::default(),
         }
     }
 }

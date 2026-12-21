@@ -13,7 +13,8 @@ pub const PROMPT_VERSION: u32 = 1;
 const SYSTEM: &str = include_str!("../prompts/summary_v1.md");
 const MAX_OUTPUT_TOKENS: u32 = 16_000;
 
-const SECTIONS: &str = "Write these sections in this order, each with a level 2 heading (##) translated into the language of the notes, and bullets below it:
+/// What the built-in template asks for.
+pub(crate) const SECTIONS: &str = "Write these sections in this order, each with a level 2 heading (##) translated into the language of the notes, and bullets below it:
 
 1. Decisions
 2. My tasks

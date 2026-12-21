@@ -19,3 +19,6 @@ tempfile = "3"
 tokio = { version = "1", features = ["net", "rt", "time", "sync", "macros"] }
 tmee-model = { path = "../tmee-model" }
 tmee-store = { path = "../tmee-store" }
+
+[dev-dependencies]
+tmee-ai = { path = ".", features = ["test-util"] }

@@ -21,12 +21,14 @@ tmee-model = { path = "../tmee-model" }
 tmee-store = { path = "../tmee-store" }
 tmee-capture = { path = "../tmee-capture" }
 tmee-core = { path = "../tmee-core" }
+tmee-ai = { path = "../tmee-ai" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui-kit = "1.0.0"
 # Metal shaders compiled at runtime: builds with Command Line Tools only (no `metal` compiler).
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
 global-hotkey = "0.11"
+security-framework = "3"
 # The captions panel reaches its NSWindow through GPUI's window handle.
 raw-window-handle = "0.6"
 objc2 = "0.6"
@@ -37,6 +39,7 @@ objc2-app-kit = { version = "0.3.2", features = ["NSStatusBar", "NSStatusItem", 
 tempfile = "3"
 tmee-capture = { path = "../tmee-capture", features = ["test-util"] }
 tmee-model = { path = "../tmee-model", features = ["test-util"] }
+tmee-ai = { path = "../tmee-ai", features = ["test-util"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui-kit = { version = "1.0.0", features = ["test-support"] }
