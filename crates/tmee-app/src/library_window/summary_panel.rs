@@ -354,52 +354,16 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext, point, px, size};
+    use tmee_ai::AiError;
     use tmee_ai::fake::FakeModel;
-    use tmee_ai::{AiError, ProviderConfig, ProviderKind};
     use tmee_model::{MeetingId, MeetingStatus};
     use tmee_store::Library;
 
     use super::super::meeting_jobs::Services;
     use super::super::meeting_view::MeetingView;
-    use super::super::meeting_view::test_support::{Engines, Players, add_lines, library, meeting, page, services};
-    use super::super::summary_jobs::{self, SummaryState, state};
-    use crate::ai::test_support::{FakeAi, ai};
-
-    fn with_ai(models: Vec<Result<FakeModel, AiError>>) -> Services {
-        let backend = Arc::new(FakeAi::default());
-        *backend.next.lock().unwrap() = models.into_iter().map(|m| m.map(Arc::new)).collect();
-        let mut s = services(&Arc::<Engines>::default());
-        s.ai = ai(&backend);
-        s.settings.ai.providers = vec![ProviderConfig {
-            id: "ollama".into(),
-            kind: ProviderKind::OpenAiCompatible,
-            name: "Ollama".into(),
-            base_url: "http://localhost:11434/v1".into(),
-            model: "m".into(),
-            cli: None,
-        }];
-        s.settings.ai.summary_provider = Some("ollama".into());
-        s
-    }
-
-    fn answers(text: &str) -> Result<FakeModel, AiError> {
-        Ok(FakeModel::answering(&[text]))
-    }
-
-    /// The models answer on threads of their own.
-    fn wait(cx: &mut VisualTestContext, what: &str, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
-        let end = Instant::now() + Duration::from_secs(10);
-        while !done(cx) {
-            assert!(Instant::now() < end, "timed out: {what}");
-            std::thread::sleep(Duration::from_millis(2));
-            cx.executor().advance_clock(Duration::from_millis(100));
-            cx.run_until_parked();
-        }
-    }
-
-    fn state_of(id: &MeetingId, cx: &mut VisualTestContext) -> Option<SummaryState> {
-        cx.update(|_, cx| state(id, cx))
-    }
+    use super::super::meeting_view::test_support::{Players, add_lines, library, meeting, page, services};
+    use super::super::summary_jobs::test_support::{answers, body, state_of, wait, with_ai};
+    use super::super::summary_jobs::{self, SummaryState};
 
     fn click(selector: &'static str, cx: &mut VisualTestContext) {
         let b = cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector}"));
@@ -425,10 +389,6 @@ mod tests {
         cx.simulate_resize(size(px(1080.0), px(680.0)));
         cx.run_until_parked();
         (id, view, cx)
-    }
-
-    fn body(lib: &Library, id: &MeetingId) -> Option<String> {
-        lib.summaries(id).unwrap().first().map(|s| s.body.clone())
     }
 
     #[gpui_kit::test]
@@ -513,7 +473,7 @@ mod tests {
             polls > 20
         });
         assert_eq!(state_of(&id, cx), Some(SummaryState::Writing("more".into())));
-        cx.update(|_, cx| summary_jobs::cancel_all(cx));
+        cx.update(|_, cx| summary_jobs::stop_all(cx));
     }
 
     #[gpui_kit::test]
@@ -552,7 +512,7 @@ mod tests {
         cx.update(|_, cx| summary_jobs::cancel(&a, cx));
         wait(cx, "its turn", |cx| state_of(&c, cx).is_none());
         assert_eq!(body(&lib, &c).as_deref(), Some("third"));
-        cx.update(|_, cx| summary_jobs::cancel_all(cx));
+        cx.update(|_, cx| summary_jobs::stop_all(cx));
         assert_eq!(state_of(&b, cx), None);
     }
 

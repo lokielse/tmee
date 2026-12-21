@@ -52,7 +52,7 @@ mod app {
     use tmee_core::health::{HealthConfig, HealthWarning};
     use tmee_core::reminder::{ReminderPolicy, app_name};
     use tmee_core::session::SessionDeps;
-    use tmee_model::TrackKind;
+    use tmee_model::{MeetingId, TrackKind};
     use tmee_model::live::SttEngine;
     use tmee_store::Library;
 
@@ -64,6 +64,8 @@ mod app {
     const TICK: Duration = Duration::from_millis(100);
     const REMINDER_POLL: Duration = Duration::from_secs(2);
     const REMINDER_ID: &str = "meeting-reminder";
+    /// Followed by the meeting id.
+    const SUMMARY_ID: &str = "summary-";
     const REMINDER_ACTION: &str = "start-recording";
 
     actions!(tmee, [
@@ -123,6 +125,10 @@ mod app {
             notify::init(move |id, action| {
                 if id == REMINDER_ID && action == REMINDER_ACTION {
                     let _ = notify_tx.send(MenuAction::Start);
+                } else if let Some(meeting) = id.strip_prefix(SUMMARY_ID)
+                    && action == notify::CLICK
+                {
+                    let _ = notify_tx.send(MenuAction::OpenMeeting(MeetingId(meeting.into())));
                 } else {
                     eprintln!("tmee: notification {id}: action {action}");
                 }
@@ -188,7 +194,10 @@ mod app {
                 {
                     eprintln!("tmee: stop on quit failed: {e}");
                 }
-                async {}
+                library_window::stop_summaries(cx);
+                // CLI agents run on their own when Tmee is gone; this is enough to end them.
+                let moment = cx.background_executor().timer(Duration::from_millis(100));
+                async move { moment.await }
             })
             .detach();
 
@@ -446,6 +455,9 @@ mod app {
             for n in self.live.apply(&events, cx) {
                 notify(n.id, "Tmee", &n.body, n.url, None);
             }
+            for n in library_window::take_summary_notices(cx) {
+                notify(&format!("{SUMMARY_ID}{}", n.meeting.0), n.title, &n.body, None, None);
+            }
             if events.iter().any(|ev| matches!(ev, AppEvent::Finalized { .. } | AppEvent::AutoStopped(_) | AppEvent::TranscriptSaved(_))) {
                 library_window::reload(cx);
             }
@@ -556,6 +568,7 @@ mod app {
                     // Stop and wait (bounded) for finalization so the meeting does not come back as Recovered.
                     self.quit_requested.get_or_insert_with(Instant::now);
                     self.start_after_recovery = false;
+                    library_window::stop_summaries(cx);
                     match self.stop(cx) {
                         Err(tmee_app::app_state::Error::NotRecording) => Ok(()),
                         Err(e) => {

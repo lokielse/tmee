@@ -9,6 +9,9 @@ use super::ffi;
 
 type ActionHandler = Box<dyn Fn(&str, &str) + Send + Sync>;
 
+/// The action of a click on the notification itself.
+pub const CLICK: &str = "click";
+
 /// Leaked once: TmeeKit may call back at any time for the rest of the process.
 static HANDLER: OnceLock<&'static ActionHandler> = OnceLock::new();
 static AVAILABLE: OnceLock<bool> = OnceLock::new();
@@ -31,7 +34,7 @@ unsafe extern "C" fn action_cb(ctx: *mut c_void, notification_id: *const c_char,
 }
 
 /// Sets up notifications once and registers the action handler (called on any thread with
-/// `(notification_id, action_id)`). Returns whether notifications are available (bundled app).
+/// `(notification_id, action_id)`); a click on a notification without a URL is the action `CLICK`. Returns whether notifications are available (bundled app).
 /// Later calls return the first result and ignore their handler.
 pub fn init(on_action: impl Fn(&str, &str) + Send + Sync + 'static) -> bool {
     *AVAILABLE.get_or_init(|| {

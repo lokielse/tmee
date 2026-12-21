@@ -168,6 +168,8 @@ pub use live_view::LiveHandle;
 pub(crate) use meeting_view::test_support;
 #[cfg(target_os = "macos")]
 pub use meeting_jobs::Services;
+#[cfg(target_os = "macos")]
+pub use summary_jobs::{SummaryNotice, stop_all as stop_summaries, take_notices as take_summary_notices};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use view::shown_route;
 #[cfg(target_os = "macos")]

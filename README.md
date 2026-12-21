@@ -1,7 +1,8 @@
 # tmee
 
-A menu bar app for macOS that records meetings and shows a live transcript with translation.
-Speech recognition and translation run on your Mac; audio never leaves it.
+A menu bar app for macOS that records meetings, shows a live transcript with translation and
+summarizes them with the AI service of your choice. Speech recognition and translation run on your
+Mac; audio never leaves it.
 
 ## Usage
 
@@ -24,6 +25,37 @@ Languages apply to the next recording:
   Language & Region → Translation Languages. Nothing is translated when both languages are the same.
 - **Live Transcript** turns transcribing while recording off; you can still transcribe a meeting
   later from its page.
+
+## Summaries
+
+A meeting's page has a summary next to the transcript: decisions, your tasks, others' tasks and open
+questions, written in your language. Each item links to the sentence it comes from; click the time to
+hear it.
+
+Choose what writes summaries in Settings (⌘,):
+
+- **Subscription:** a command line agent you already use and are signed in to: Claude Code, Codex,
+  Antigravity, Cursor or a command of your own. It runs on your plan, without any tools, in an
+  empty folder. API keys in your environment are not passed on to it.
+- **API key:** Anthropic, OpenAI, Google Gemini, Azure OpenAI, OpenRouter or any OpenAI-compatible
+  service. Ollama and LM Studio run on your Mac and need no key.
+
+The base URL of every provider can be changed, for example to use a gateway.
+
+Only the text of the transcript is sent, together with the title, your name and the folder's
+settings, and only to the provider you chose: when you press Summarize, or after each meeting if you
+turn that on (it is off by default). Tmee never switches to another provider by itself.
+
+API keys are kept in the macOS Keychain. If you build Tmee yourself, macOS may ask for access to them
+again after each build, because the app's signature changes.
+
+Folder Settings (in a folder's menu) describe a project once for all its meetings: what it is about,
+names and terms, and which summary template to use. Write your own templates in Settings.
+
+## Export
+
+"Export" on a meeting's page saves it as Markdown (summary and transcript) or as SRT subtitles with
+the original text, the translation or both.
 
 ## Development
 

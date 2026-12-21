@@ -212,11 +212,16 @@ pub(super) struct Finishing(Vec<MeetingId>);
 
 impl Global for Finishing {}
 
-/// Pages observe `Finishing`, so it is touched only when it changes.
-pub(super) fn set_finishing(meetings: Vec<MeetingId>, cx: &mut App) {
-    if cx.try_global::<Finishing>().map_or(&[][..], |f| &f.0) != meetings {
-        cx.set_global(Finishing(meetings));
+/// Returns the meetings that are finished now. Pages observe `Finishing`, so it is touched only
+/// when it changes.
+pub(super) fn set_finishing(meetings: Vec<MeetingId>, cx: &mut App) -> Vec<MeetingId> {
+    let before = cx.try_global::<Finishing>().map_or(&[][..], |f| &f.0);
+    if before == meetings {
+        return Vec::new();
     }
+    let finished = before.iter().filter(|m| !meetings.contains(m)).cloned().collect();
+    cx.set_global(Finishing(meetings));
+    finished
 }
 
 pub(super) fn is_finishing(id: &MeetingId, cx: &App) -> bool {

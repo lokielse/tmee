@@ -266,9 +266,17 @@ pub fn set_services(services: Services, cx: &mut App) {
 
 /// The stopped meetings still being encoded or whose live transcript is still being written
 /// (`AppState::finishing_meetings`). Their pages neither transcribe nor translate, and reload when
-/// this changes. Cheap to call on every tick; call it before `reload` after a stop.
-pub fn set_finishing(meetings: Vec<MeetingId>, cx: &mut App) {
-    meeting_jobs::set_finishing(meetings, cx);
+/// this changes; those that are saved now are summarized if the user wants that. Cheap to call on
+/// every tick; call it before `reload` after a stop.
+pub fn set_finishing(meetings: Vec<MeetingId>, lib: &Library, cx: &mut App) {
+    for id in meeting_jobs::set_finishing(meetings, cx) {
+        summary_jobs::saved(lib, &id, cx);
+    }
+}
+
+/// The main window shows this meeting's page.
+pub(super) fn is_shown(id: &MeetingId, cx: &App) -> bool {
+    open_view().is_some_and(|v| matches!(&v.read(cx).route, Route::Meeting(m) if m == id))
 }
 
 /// Follows the system light/dark appearance and accent color.

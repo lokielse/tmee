@@ -67,9 +67,9 @@ impl LiveUi {
     /// stop a recording, and after each `AppState::poll`; cheap when nothing changed.
     pub fn sync(&mut self, cx: &mut App) {
         let s = self.state.read(cx);
-        let (current, finishing) = (s.current_meeting(), s.finishing_meetings());
+        let (current, finishing, lib) = (s.current_meeting(), s.finishing_meetings(), s.library().clone());
         // Before the reloads below, which must know what is still being written.
-        library_window::set_finishing(finishing, cx);
+        library_window::set_finishing(finishing, &lib, cx);
         if current == self.meeting {
             return;
         }
