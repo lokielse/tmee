@@ -3,6 +3,7 @@ name = "tmee-store"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 tmee-model = { path = "../tmee-model" }

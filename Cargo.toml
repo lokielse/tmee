@@ -6,3 +6,4 @@ members = ["crates/tmee-model", "crates/tmee-store", "crates/tmee-capture", "cra
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "Apache-2.0"

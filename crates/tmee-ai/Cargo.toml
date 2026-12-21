@@ -3,6 +3,7 @@ name = "tmee-ai"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [features]
 # Exposes FakeModel for tests in other crates.

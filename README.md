@@ -66,3 +66,7 @@ the original text, the translation or both.
 - Install Rust via [rustup](https://rustup.rs); the pinned toolchain is picked up from `rust-toolchain.toml`.
 - `cargo build --workspace` builds the `TmeeKit` Swift package (`macos/TmeeKit`) and links it into `tmee-capture`.
 - `cargo test --workspace` runs the test suite.
+
+## License
+
+Copyright 2026 lokielse. Licensed under the [Apache License, Version 2.0](LICENSE).

@@ -366,4 +366,4 @@ gpui-kit for all UI content. Switching framework is not the fallback.
 - Rust crates for HTTP providers, MCP (e.g. rmcp), SQLite access, hotkeys, notifications.
 - Prompt wording for translation and summary templates (following §5.4 rules).
 - App signing, notarization, and update mechanism (e.g. Sparkle) for distribution.
-- Open-source license choice is the owner's decision before first release.
+- Licensed under Apache-2.0 (chosen by the owner on 2026-12-20).
