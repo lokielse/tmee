@@ -7,6 +7,42 @@ use tmee_model::{FrameBus, TrackKind};
 use super::{KitCapture, ffi};
 use crate::source::{AudioSource, CaptureError};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicPermission {
+    NotDetermined,
+    Authorized,
+    Denied,
+    Restricted,
+}
+
+/// Read the current state without opening the device or showing a prompt.
+pub fn permission() -> MicPermission {
+    // SAFETY: no arguments. Treat unknown states as restricted.
+    match unsafe { ffi::tmee_mic_permission() } {
+        0 => MicPermission::NotDetermined,
+        1 => MicPermission::Authorized,
+        2 => MicPermission::Denied,
+        _ => MicPermission::Restricted,
+    }
+}
+
+/// Ask without opening an audio stream. The caller may close the window before macOS replies.
+pub async fn request_permission() {
+    use futures_channel::oneshot;
+    use std::ffi::c_void;
+
+    unsafe extern "C" fn done(ctx: *mut c_void) {
+        // SAFETY: TmeeKit returns the boxed sender exactly once, even if access was denied.
+        let sender = unsafe { Box::from_raw(ctx.cast::<oneshot::Sender<()>>()) };
+        let _ = sender.send(());
+    }
+
+    let (sender, receiver) = oneshot::channel::<()>();
+    // SAFETY: only done owns this pointer. The sender can be used on any callback queue.
+    unsafe { ffi::tmee_request_mic_permission(done, Box::into_raw(Box::new(sender)).cast()) };
+    let _ = receiver.await;
+}
+
 /// Publishes `TrackKind::Mic` frames at 48 kHz mono, whatever the input device runs at.
 pub struct MicCapture {
     device_uid: Option<String>,

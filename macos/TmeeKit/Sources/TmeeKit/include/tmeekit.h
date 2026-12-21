@@ -34,6 +34,11 @@ typedef void *tmee_handle;
 // System audio via a global process tap (excluding this process) on a tap-only aggregate device.
 tmee_handle tmee_system_audio_start(tmee_audio_cb cb, void *ctx, int32_t *err);
 
+// 0 = not determined, 1 = authorized, 2 = denied, 3 = restricted.
+int32_t tmee_mic_permission(void);
+// Does not start capture. Calls done(ctx) exactly once on an unspecified queue.
+void tmee_request_mic_permission(void (*done)(void *ctx), void *ctx);
+
 // Microphone via AVAudioEngine. `device_uid` NULL = system default input.
 // `voice_processing` enables echo cancellation (other-audio ducking at minimum).
 tmee_handle tmee_mic_start(const char *device_uid, bool voice_processing,

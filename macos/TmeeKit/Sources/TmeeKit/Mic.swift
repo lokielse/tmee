@@ -4,6 +4,24 @@ import AVFoundation
 import CoreAudio
 import Foundation
 
+// Keep these values in sync with tmeekit.h. Checking access must never trigger a prompt.
+@_cdecl("tmee_mic_permission")
+public func micPermission() -> Int32 {
+    switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    case .notDetermined: return 0
+    case .authorized: return 1
+    case .denied: return 2
+    case .restricted: return 3
+    @unknown default: return 3
+    }
+}
+
+@_cdecl("tmee_request_mic_permission")
+public func requestMicPermission(_ done: @escaping @convention(c) (UnsafeMutableRawPointer?) -> Void,
+                                 _ context: UnsafeMutableRawPointer?) {
+    AVCaptureDevice.requestAccess(for: .audio) { _ in done(context) }
+}
+
 /// Device UID to AudioObjectID, or nil when no such device exists.
 func deviceID(forUID uid: String) -> AudioDeviceID? {
     var cfUID = uid as CFString
