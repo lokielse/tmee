@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/lokielse/tmee/compare/v0.2.0...v0.2.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* request microphone access and keep permission controls visible ([#10](https://github.com/lokielse/tmee/issues/10)) ([87eba33](https://github.com/lokielse/tmee/commit/87eba332a1be7de5aec6171af22122199e5c1c56))
+
 ## [0.2.0](https://github.com/lokielse/tmee/compare/v0.1.0...v0.2.0) (2026-12-21)
 
 
