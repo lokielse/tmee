@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/lokielse/tmee/compare/v0.2.1...v0.3.0) (2026-12-22)
+
+
+### Features
+
+* identify speakers, refine transcripts and search synchronized recordings ([#12](https://github.com/lokielse/tmee/issues/12)) ([13444b6](https://github.com/lokielse/tmee/commit/13444b62566e4820754afab59c65ee3a91472302))
+
 ## [0.2.1](https://github.com/lokielse/tmee/compare/v0.2.0...v0.2.1) (2026-12-21)
 
 
