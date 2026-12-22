@@ -559,6 +559,7 @@ mod app {
                     self.live.open_main(None, cx);
                     Ok(())
                 }
+                MenuAction::SetIdentifySpeakers(on) => self.state.update(cx, |s, _| s.set_identify_speakers(on)),
                 MenuAction::SetReminder(on) => self.state.update(cx, |s, _| s.set_reminder_enabled(on)),
                 MenuAction::ShowSettings => {
                     settings_window::open(settings_window::Tab::Ai, cx);

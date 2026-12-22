@@ -20,7 +20,7 @@ fn meeting() -> Meeting {
 }
 
 fn seg(track: TrackKind, start_ms: i64, end_ms: i64, text: &str, translation: Option<&str>) -> Segment {
-    Segment { id: SegmentId::new(), meeting: MeetingId("m".into()), track, start_ms, end_ms, text: text.into(), translation: translation.map(Into::into) }
+    Segment { speaker: None, id: SegmentId::new(), meeting: MeetingId("m".into()), track, start_ms, end_ms, text: text.into(), translation: translation.map(Into::into) }
 }
 
 fn talk() -> Vec<Segment> {

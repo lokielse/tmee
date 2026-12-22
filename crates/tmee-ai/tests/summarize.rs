@@ -21,7 +21,7 @@ fn library(lines: &[&str]) -> T {
         .id;
     for (i, text) in lines.iter().enumerate() {
         let start_ms = i as i64 * 61_000;
-        lib.add_segment(&Segment { id: SegmentId::new(), meeting: meeting.clone(), track: TrackKind::System, start_ms, end_ms: start_ms + 1000, text: (*text).into(), translation: None }).unwrap();
+        lib.add_segment(&Segment { speaker: None, id: SegmentId::new(), meeting: meeting.clone(), track: TrackKind::System, start_ms, end_ms: start_ms + 1000, text: (*text).into(), translation: None }).unwrap();
     }
     T { _dir: dir, lib, meeting }
 }

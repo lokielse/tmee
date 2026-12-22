@@ -13,6 +13,7 @@ name = "tmee-app"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = "3"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -37,7 +38,6 @@ objc2-foundation = { version = "0.3", features = ["NSString", "NSAttributedStrin
 objc2-app-kit = { version = "0.3.2", features = ["NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSButtonCell", "NSCell", "NSControl", "NSView", "NSResponder", "NSMenu", "NSMenuItem", "NSImage", "NSFont", "NSColor", "NSColorSpace", "NSAttributedString", "NSApplication", "NSFontDescriptor", "NSWorkspace", "NSText", "NSEvent", "NSAccessibilityProtocols", "NSWindow", "NSAppearance"] }
 
 [dev-dependencies]
-tempfile = "3"
 tmee-capture = { path = "../tmee-capture", features = ["test-util"] }
 tmee-model = { path = "../tmee-model", features = ["test-util"] }
 tmee-ai = { path = "../tmee-ai", features = ["test-util"] }

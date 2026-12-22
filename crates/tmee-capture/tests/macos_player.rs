@@ -21,6 +21,8 @@ mod tests {
     /// (name, ignored, test)
     pub const ALL: &[(&str, bool, fn())] = &[
         ("duration_covers_offset_track", false, duration_covers_offset_track),
+        ("screen_uses_its_offset", false, screen_uses_its_offset),
+        ("bad_screen_keeps_audio", false, bad_screen_keeps_audio),
         ("seek_sets_position", false, seek_sets_position),
         ("negative_offset_starts_at_zero", false, negative_offset_starts_at_zero),
         ("play_advances_and_pause_stops", false, play_advances_and_pause_stops),
@@ -54,6 +56,33 @@ mod tests {
         assert_near(player.duration_ms(), 2500, "duration");
         assert!(!player.is_playing());
         assert_near(player.position_ms(), 0, "initial position");
+    }
+
+    fn screen_uses_its_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = silent_caf(dir.path(), "system.caf", 1000);
+        // One second of blue frames, generated with ffmpeg -f lavfi -i color=blue:s=64x64:r=5:d=1 -c:v libx264 blue.mp4
+        let screen = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blue.mp4");
+        let player = Player::open_with_video(&[(audio, 0)], &screen, 750).unwrap();
+        assert!(player.has_video());
+        assert_near(player.duration_ms(), 1750, "timeline including screen");
+        player.seek(1500);
+        sleep(Duration::from_millis(300));
+        assert_near(player.position_ms(), 1500, "seek beyond audio");
+    }
+
+    fn bad_screen_keeps_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = [(silent_caf(dir.path(), "system.caf", 1000), 0)];
+        let screen = dir.path().join("screen.mp4");
+        for contents in [None, Some(b"broken")] {
+            if let Some(bytes) = contents {
+                std::fs::write(&screen, bytes).unwrap();
+            }
+            let player = Player::open_with_video(&audio, &screen, 750).unwrap();
+            assert!(!player.has_video());
+            assert_near(player.duration_ms(), 1000, "audio duration");
+        }
     }
 
     fn seek_sets_position() {

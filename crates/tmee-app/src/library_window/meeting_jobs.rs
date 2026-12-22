@@ -43,6 +43,9 @@ pub(super) fn languages(m: &Meeting, s: &Services) -> (String, Option<String>) {
 pub(super) enum Work {
     /// Installing the speech model if it is missing.
     Preparing,
+    Separating,
+    Refining,
+    Restoring,
     Transcribing,
     Translating,
 }
@@ -224,6 +227,53 @@ pub(super) fn set_finishing(meetings: Vec<MeetingId>, cx: &mut App) -> Vec<Meeti
     finished
 }
 
-pub(super) fn is_finishing(id: &MeetingId, cx: &App) -> bool {
+pub(crate) fn is_finishing(id: &MeetingId, cx: &App) -> bool {
     cx.try_global::<Finishing>().is_some_and(|f| f.0.contains(id))
+}
+
+pub(super) fn start_review(lib: &Library, id: &MeetingId, work: Work, automatic: bool, cx: &mut App) {
+    if running(id, cx).is_some() || is_finishing(id, cx) {
+        return;
+    }
+    let Some(services) = cx.try_global::<Services>() else { return };
+    let Ok(m) = lib.meeting(id) else { return };
+    let (locale, _) = languages(&m, services);
+    let (lib, id) = (lib.clone(), id.clone());
+    let restore = work == Work::Restoring;
+    let whisper = work == Work::Refining;
+    set_working(&id, if restore { work } else { Work::Preparing }, cx);
+    cx.spawn(async move |cx| {
+        let (db, key) = (lib.clone(), id.clone());
+        let result = if restore {
+            cx.background_spawn(async move { db.restore_previous(&key).map_err(|e| e.to_string()) })
+                .await
+        } else {
+            match cx.background_spawn(async move { super::review_models::prepare(whisper) }).await {
+                Err(e) => Err(e),
+                Ok(root) => {
+                    cx.update(|cx| set_working(&id, work, cx));
+                    cx.background_spawn(async move { super::review::run(&db, &key, &root, whisper, &locale) })
+                        .await
+                }
+            }
+        };
+        cx.update(|cx| {
+            let translate = whisper && result.is_ok();
+            finish_job(
+                &id,
+                result.err().map(|text| Note {
+                    text,
+                    about: About::Transcription,
+                }),
+                cx,
+            );
+            if automatic {
+                super::summary_jobs::saved(&lib, &id, cx);
+            }
+            if translate {
+                start_translation(&lib, &id, cx);
+            }
+        });
+    })
+    .detach();
 }

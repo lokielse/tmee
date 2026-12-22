@@ -5,11 +5,15 @@ use tmee_model::{MeetingId, TrackKind};
 
 use crate::{Error, Library, Result};
 
-const COLS: &str = "id, meeting_id, track, start_ms, end_ms, text, translation";
+const COLS: &str = "id, meeting_id, track, start_ms, end_ms, text, translation, cluster, speaker";
 
 fn row_segment(r: &Row) -> rusqlite::Result<Segment> {
     let track: String = r.get(2)?;
     Ok(Segment {
+        speaker: match r.get(7)? {
+            Some(cluster) => Some(tmee_model::live::Speaker { cluster, name: r.get(8)? }),
+            None => None,
+        },
         id: SegmentId(r.get(0)?),
         meeting: MeetingId(r.get(1)?),
         track: track.parse::<TrackKind>().map_err(|e| {
@@ -24,9 +28,9 @@ fn row_segment(r: &Row) -> rusqlite::Result<Segment> {
 
 fn insert(conn: &Connection, s: &Segment) -> rusqlite::Result<usize> {
     conn.execute(
-        "INSERT INTO segments (id, meeting_id, track, start_ms, end_ms, text, translation)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![s.id.0, s.meeting.0, s.track.as_str(), s.start_ms, s.end_ms, s.text, s.translation],
+        "INSERT INTO segments (id, meeting_id, track, start_ms, end_ms, text, translation, cluster, speaker)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![s.id.0, s.meeting.0, s.track.as_str(), s.start_ms, s.end_ms, s.text, s.translation, s.speaker.as_ref().map(|v| v.cluster), s.speaker.as_ref().map(|v| &v.name)],
     )
 }
 
@@ -90,5 +94,46 @@ impl Library {
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(&tmp, dir.join("transcript.json"))?;
         Ok(())
+    }
+}
+
+impl Library {
+    pub fn has_previous(&self, id: &MeetingId) -> Result<bool> {
+        Ok(self
+            .conn()
+            .query_row("SELECT EXISTS(SELECT 1 FROM previous_transcripts WHERE meeting_id=?1)", [&id.0], |r| {
+                r.get(0)
+            })?)
+    }
+
+    /// Compare-and-swap after slow local inference. Never overwrite intervening edits.
+    pub fn save_review(&self, id: &MeetingId, before: &[Segment], after: &[Segment]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if query(&tx, id)? != before || after.is_empty() || after.iter().any(|s| &s.meeting != id) {
+            return Err(Error::Forbidden("Transcript changed. Please try again."));
+        }
+        if !before.is_empty() {
+            tx.execute(
+                "INSERT OR REPLACE INTO previous_transcripts VALUES (?1,?2)",
+                params![id.0, serde_json::to_string(before)?],
+            )?;
+        }
+        tx.execute("DELETE FROM segments WHERE meeting_id=?1", [&id.0])?;
+        for line in after {
+            insert(&tx, line)?;
+        }
+        tx.commit()?;
+        drop(conn);
+        self.write_transcript_json(id)
+    }
+
+    pub fn restore_previous(&self, id: &MeetingId) -> Result<()> {
+        let current = self.segments(id)?;
+        let body: String = self
+            .conn()
+            .query_row("SELECT body FROM previous_transcripts WHERE meeting_id=?1", [&id.0], |r| r.get(0))?;
+        let previous: Vec<Segment> = serde_json::from_str(&body)?;
+        self.save_review(id, &current, &previous)
     }
 }

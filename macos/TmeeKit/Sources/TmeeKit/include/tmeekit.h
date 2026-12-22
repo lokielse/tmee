@@ -224,6 +224,11 @@ void tmee_translator_free(tmee_handle h);
 // starts at max(offsets_ms[i], 0). Paused at 0, rate 1. NULL on failure (a missing or unreadable
 // file, no audio track, n == 0, or not ready within 10 s) with `*err` set to TMEE_ERR_OTHER.
 tmee_handle tmee_player_open(const char *const *paths, const int64_t *offsets_ms, uint32_t n, int32_t *err);
+// As above. If video is non-NULL, also insert its first video track at max(video_offset_ms, 0).
+tmee_handle tmee_player_open_media(const char *const *paths, const int64_t *offsets_ms, uint32_t n,
+                                   const char *video, int64_t video_offset_ms, int32_t *err);
+// Shows the video window on the main queue. Closing the window leaves playback alone.
+void tmee_player_show_video(tmee_handle h);
 
 // Plays at the current rate; from 0 when at the end.
 void tmee_player_play(tmee_handle h);

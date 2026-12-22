@@ -75,6 +75,33 @@ Languages apply to the next recording:
 - **Live Transcript** turns transcribing while recording off; you can still transcribe a meeting
   later from its page.
 
+## Review a recording
+
+Use **Search** in the sidebar to find words or phrases in the original transcript or translation
+across all folders. Select a result to play from that sentence. Search shows the first 100 matches,
+starting with the newest meetings.
+
+For screen recordings, **Show video** opens a resizable window. Play, pause, change speed or jump
+to a transcript line in the meeting window to control audio and video together.
+
+Open **Review** on a saved meeting to process it on your Mac.
+
+- **Identify speakers** groups voices in the system audio, or in the room for a mic-only recording.
+  Each line is assigned to the voice with the most overlap. Use **Rename** in the same menu to
+  label all of that speaker’s lines. Recent names are shortcuts, never automatic identity matches.
+  Running identification again resets the names. To run it before automatic summaries on future
+  recordings with a transcript, enable **Identify speakers after recording** in the menu bar.
+- **Refine with Whisper** transcribes saved audio with multilingual Whisper Small and refreshes
+  translations if enabled. Check names and technical terms before relying on the new transcript.
+- **Restore previous transcript** swaps the current transcript with the last version saved before
+  identification or refinement. Regenerate an existing summary to reflect edits.
+
+The first use downloads [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4)
+and the selected models from GitHub, up to 64 MB for speaker identification (pyannote and WeSpeaker)
+or 670 MB for refinement (Silero VAD and Whisper). Tmee verifies SHA-256 checksums and caches the
+files in `~/Library/Application Support/Tmee/review-models`. Processing works offline after setup.
+These downloads are optional. Recordings stay on your Mac.
+
 ## Summaries
 
 A meeting's page has a summary next to the transcript: decisions, your tasks, others' tasks and open

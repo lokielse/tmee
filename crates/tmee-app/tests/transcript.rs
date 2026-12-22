@@ -9,6 +9,7 @@ use tmee_model::{AudioPreset, MeetingId, TrackKind};
 
 fn seg(track: TrackKind, start_ms: i64, text: &str) -> Segment {
     Segment {
+        speaker: None,
         id: SegmentId::new(),
         meeting: MeetingId("m".into()),
         track,

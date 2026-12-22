@@ -260,6 +260,10 @@ impl AppState {
         self.update(|s| s.folder = folder)
     }
 
+    pub fn set_identify_speakers(&mut self, on: bool) -> Result<()> {
+        self.update(|s| s.identify_speakers = on)
+    }
+
     pub fn set_reminder_enabled(&mut self, on: bool) -> Result<()> {
         self.update(|s| s.reminder_enabled = on)
     }

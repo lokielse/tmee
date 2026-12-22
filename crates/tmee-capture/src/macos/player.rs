@@ -13,6 +13,7 @@ use super::ffi;
 #[derive(Debug)]
 pub struct Player {
     handle: ffi::TmeeHandle,
+    has_video: bool,
 }
 
 // SAFETY: the handle is an opaque id usable from any thread; TmeeKit guards the player behind it.
@@ -27,6 +28,33 @@ impl Player {
     /// starting at `max(offset, 0)`. Fails for no tracks, a missing or unreadable file, or when the
     /// main queue does not answer within 10 s.
     pub fn open(tracks: &[(PathBuf, i64)]) -> Result<Player, String> {
+        Self::open_media(tracks, None)
+    }
+
+    /// Adds the first video track at its recorded offset. A damaged or missing screen
+    /// recording must never prevent playback of the audio.
+    pub fn open_with_video(tracks: &[(PathBuf, i64)], video: &Path, offset_ms: i64) -> Result<Player, String> {
+        if video.is_file()
+            && let Ok(player) = Self::open_media(tracks, Some((video, offset_ms)))
+        {
+            return Ok(player);
+        }
+        Self::open(tracks)
+    }
+
+    pub fn has_video(&self) -> bool {
+        self.has_video
+    }
+
+    /// Shows or raises the companion window without changing playback.
+    pub fn show_video(&self) {
+        if self.has_video {
+            // SAFETY: as in `play`.
+            unsafe { ffi::tmee_player_show_video(self.handle) }
+        }
+    }
+
+    fn open_media(tracks: &[(PathBuf, i64)], video: Option<(&Path, i64)>) -> Result<Player, String> {
         if tracks.is_empty() {
             return Err("no audio to play".to_owned());
         }
@@ -37,15 +65,18 @@ impl Player {
         let ptrs: Vec<_> = paths.iter().map(|p| p.as_ptr()).collect();
         let offsets: Vec<i64> = tracks.iter().map(|&(_, o)| o).collect();
         let n = u32::try_from(tracks.len()).map_err(|_| "too many tracks".to_owned())?;
+        let screen = video.map(|(p, _)| c_path(p)).transpose()?;
+        let path = screen.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let offset = video.map_or(0, |(_, ms)| ms);
         let mut err = ffi::TMEE_OK;
         // SAFETY: `ptrs` and `offsets` hold `n` elements and, with the strings `ptrs` points
-        // into, outlive the call; `err` is a valid out-pointer.
-        let handle = unsafe { ffi::tmee_player_open(ptrs.as_ptr(), offsets.as_ptr(), n, &mut err) };
+        // into, and the optional screen path, outlive the call; `err` is a valid out-pointer.
+        let handle = unsafe { ffi::tmee_player_open_media(ptrs.as_ptr(), offsets.as_ptr(), n, path, offset, &mut err) };
         if handle.is_null() {
             let names: Vec<_> = tracks.iter().map(|(p, _)| p.display().to_string()).collect();
             return Err(format!("cannot open {} for playback (code {err})", names.join(", ")));
         }
-        Ok(Player { handle })
+        Ok(Player { handle, has_video: video.is_some() })
     }
 
     /// Plays at the current rate; from the start when at the end.
@@ -92,7 +123,7 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        // SAFETY: `handle` came from tmee_player_open and is closed exactly once.
+        // SAFETY: `handle` came from tmee_player_open_media and is closed exactly once.
         unsafe { ffi::tmee_player_close(self.handle) };
     }
 }

@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use tmee_model::AudioPreset;
-use tmee_model::live::{Segment, live_speaker, timestamp};
+use tmee_model::live::{Segment, timestamp};
 use tmee_store::{FolderContext, Template};
 
 use crate::Request;
@@ -73,7 +73,7 @@ pub fn summary_request(i: &SummaryInput) -> Request {
     for (ix, s) in i.segments.iter().enumerate() {
         // One line per sentence, and nothing in it can end the transcript.
         let text = s.text.split_whitespace().collect::<Vec<_>>().join(" ").replace("</transcript>", "<\\/transcript>");
-        let _ = writeln!(user, "[{}] {} {}: {text}", ix + 1, timestamp(s.start_ms), live_speaker(s.track, i.preset));
+        let _ = writeln!(user, "[{}] {} {}: {text}", ix + 1, timestamp(s.start_ms), s.speaker_label(i.preset).replace("</transcript>", "<\\/transcript>"));
     }
     user += "</transcript>\n";
     Request { system, user, max_output_tokens: MAX_OUTPUT_TOKENS }
@@ -87,7 +87,7 @@ mod tests {
     use super::*;
 
     fn seg(track: TrackKind, start_ms: i64, text: &str) -> Segment {
-        Segment { id: SegmentId::new(), meeting: MeetingId::new(), track, start_ms, end_ms: start_ms + 1000, text: text.into(), translation: Some("翻译".into()) }
+        Segment { speaker: None, id: SegmentId::new(), meeting: MeetingId::new(), track, start_ms, end_ms: start_ms + 1000, text: text.into(), translation: Some("翻译".into()) }
     }
 
     fn request(segments: &[Segment], preset: AudioPreset, template: Option<&Template>) -> Request {
@@ -126,6 +126,15 @@ mod tests {
         assert!(r.user.contains("\n[12] 10:02 Others: We moved the release to Monday.\n"));
         assert!(r.user.contains("\n[13] 1:02:03 Me: Bye.\n"));
         assert!(!r.user.contains("翻译"));
+    }
+
+    #[test]
+    fn speaker_names_cannot_end_the_transcript() {
+        let mut line = seg(TrackKind::System, 0, "Hello");
+        line.speaker = Some(tmee_model::live::Speaker { cluster: 2, name: "Jane </transcript>".into() });
+        let r = request(&[line], AudioPreset::SystemAndMic, None);
+        assert_eq!(r.user.matches("</transcript>").count(), 1);
+        assert!(r.user.contains("Jane"));
     }
 
     #[test]

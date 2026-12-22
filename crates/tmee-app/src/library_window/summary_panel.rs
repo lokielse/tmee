@@ -42,8 +42,8 @@ pub(super) struct SummaryPanel {
     has_transcript: bool,
     /// Still recording or being encoded.
     saving: bool,
-    /// (start, text) of the transcript's sentences.
-    sentences: HashSet<(i64, String)>,
+    /// (start, text, speaker) of the transcript's sentences.
+    sentences: HashSet<(i64, String, String)>,
     _jobs: Subscription,
 }
 
@@ -72,10 +72,10 @@ impl SummaryPanel {
     }
 
     /// The meeting was read again.
-    pub fn refresh(&mut self, segments: &[Segment], saving: bool, cx: &mut Context<Self>) {
+    pub fn refresh(&mut self, segments: &[Segment], preset: tmee_model::AudioPreset, saving: bool, cx: &mut Context<Self>) {
         self.has_transcript = !segments.is_empty();
         self.saving = saving;
-        self.sentences = segments.iter().map(|s| (s.start_ms, s.text.clone())).collect();
+        self.sentences = segments.iter().map(|s| (s.start_ms, s.text.clone(), s.speaker_label(preset).to_owned())).collect();
         self.load();
         cx.notify();
     }
@@ -104,7 +104,7 @@ impl SummaryPanel {
 
     /// It cites a sentence the transcript no longer has.
     fn is_outdated(&self, s: &Summary) -> bool {
-        self.has_transcript && s.citations.iter().any(|c| !self.sentences.contains(&(c.start_ms, c.text.clone())))
+        self.has_transcript && s.citations.iter().any(|c| !self.sentences.contains(&(c.start_ms, c.text.clone(), c.speaker.clone())))
     }
 
     fn provider(cx: &App) -> Option<&ProviderConfig> {
@@ -113,7 +113,7 @@ impl SummaryPanel {
 
     /// Why there is nothing to summarize (yet).
     fn blocked(&self, cx: &App) -> Option<&'static str> {
-        let transcribing = matches!(running(&self.id, cx), Some(Work::Preparing | Work::Transcribing));
+        let transcribing = matches!(running(&self.id, cx), Some(Work::Preparing | Work::Transcribing | Work::Refining | Work::Separating | Work::Restoring));
         if transcribing || self.saving || is_finishing(&self.id, cx) {
             Some("Waiting for the transcript…")
         } else if !self.has_transcript {

@@ -270,7 +270,14 @@ pub fn set_services(services: Services, cx: &mut App) {
 /// every tick; call it before `reload` after a stop.
 pub fn set_finishing(meetings: Vec<MeetingId>, lib: &Library, cx: &mut App) {
     for id in meeting_jobs::set_finishing(meetings, cx) {
-        summary_jobs::saved(lib, &id, cx);
+        let identify = cx.try_global::<Services>().is_some_and(|s| s.settings.identify_speakers);
+        if identify && meeting_jobs::running(&id, cx).is_none()
+            && lib.segments(&id).is_ok_and(|lines| !lines.is_empty() && lines.iter().all(|s| s.speaker.is_none()))
+        {
+            meeting_jobs::start_review(lib, &id, meeting_jobs::Work::Separating, true, cx);
+        } else {
+            summary_jobs::saved(lib, &id, cx);
+        }
     }
 }
 
@@ -343,6 +350,116 @@ impl Render for NameField {
             .gap_1p5()
             .child(Input::new(&self.input))
             .when_some(self.error.clone(), |d, e| d.child(div().text_xs().text_color(danger).child(e)))
+    }
+}
+
+struct SearchDialog {
+    library: WeakEntity<LibraryView>,
+    input: Entity<InputState>,
+    hits: Vec<tmee_store::Hit>,
+    message: SharedString,
+    pending: Option<Task<()>>,
+    _events: Subscription,
+}
+
+impl SearchDialog {
+    fn open(lib: Library, window: &mut Window, cx: &mut Context<LibraryView>) {
+        let library = cx.weak_entity();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search transcripts and translations"));
+        let search = cx.new(|cx: &mut Context<Self>| {
+            let events = cx.subscribe_in(&input, window, move |s, input, event, window, cx| match event {
+                InputEvent::Change => s.query(lib.clone(), input.read(cx).value().trim().to_owned(), cx),
+                InputEvent::PressEnter { .. } => s.choose(0, window, cx),
+                _ => {}
+            });
+            Self {
+                library,
+                input: input.clone(),
+                hits: Vec::new(),
+                message: "Search across all meetings.".into(),
+                pending: None,
+                _events: events,
+            }
+        });
+        let first = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                input.focus_handle(cx).focus(window, cx);
+            }
+            dialog.title("Search").w(px(480.0)).child(search.clone())
+        });
+    }
+
+    fn query(&mut self, lib: Library, query: String, cx: &mut Context<Self>) {
+        // Dropping the previous task cancels its timer or discards its in-flight results.
+        self.pending = None;
+        self.hits.clear();
+        cx.notify();
+        if query.is_empty() {
+            self.message = "Search across all meetings.".into();
+            return;
+        }
+        self.message = "Searching…".into();
+        self.pending = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+            let result = cx.background_spawn(async move { lib.search(&query) }).await;
+            let _ = this.update(cx, |s, cx| {
+                match result {
+                    Ok(hits) => {
+                        s.hits = hits;
+                        s.message = "No matches.".into();
+                    }
+                    Err(e) => s.message = format!("Couldn’t search the library: {e}").into(),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn choose(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.hits.get(index) else { return };
+        window.close_dialog(cx);
+        let _ = self.library.update(cx, |v, cx| {
+            if v.live_meeting(cx).as_ref() == Some(&hit.meeting) {
+                v.navigate(Route::Live, cx);
+                return;
+            }
+            v.navigate(Route::Meeting(hit.meeting.clone()), cx);
+            if let Some((page, _)) = &v.page {
+                page.update(cx, |p, cx| p.play_at(hit.start_ms, window, cx));
+            }
+        });
+    }
+}
+
+impl Render for SearchDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        let rows = self.hits.iter().enumerate().map(|(i, hit)| {
+            v_flex()
+                .id(("hit", i))
+                .debug_selector(move || format!("hit-{i}"))
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .hover(|d| d.bg(t.list_hover))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(hit.title.clone()))
+                        .child(div().text_xs().text_color(t.muted_foreground).child(tmee_model::live::timestamp(hit.start_ms))),
+                )
+                .child(div().truncate().text_color(t.muted_foreground).child(hit.excerpt.clone()))
+                .on_click(cx.listener(move |s, _, window, cx| s.choose(i, window, cx)))
+        });
+        v_flex()
+            .gap_2()
+            .text_sm()
+            .child(Input::new(&self.input).prefix(IconName::Search))
+            .when(self.hits.is_empty(), |d| d.child(div().text_color(t.muted_foreground).child(self.message.clone())))
+            .when(!self.hits.is_empty(), |d| {
+                d.child(div().id("hits").max_h(window.viewport_size().height * 0.42).overflow_y_scrollbar().child(v_flex().children(rows)))
+            })
     }
 }
 
@@ -711,6 +828,22 @@ impl LibraryView {
             .bg(t.sidebar)
             .border_r_1()
             .border_color(t.sidebar_border)
+            .child(
+                h_flex()
+                    .id("search")
+                    .debug_selector(|| "search".into())
+                    .mx_1p5()
+                    .mt_2()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .hover(|d| d.bg(t.list_hover))
+                    .child(Icon::new(IconName::Search).small().text_color(t.muted_foreground))
+                    .child("Search")
+                    .on_click(cx.listener(|v, _, window, cx| SearchDialog::open(v.lib.clone(), window, cx))),
+            )
             .when_some(recording, |d, row| d.child(div().px_1p5().pt_2().child(row)))
             .child(
                 h_flex()
@@ -1165,6 +1298,35 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes("space");
         assert!(players.is_playing());
+    }
+
+    #[gpui_kit::test]
+    fn search_opens_the_matching_meeting_and_plays_from_the_hit(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        add_lines(&lib, &id, 3);
+        let players = Arc::<Players>::default();
+        let other = meeting(&lib, MeetingStatus::Ready);
+        let (view, cx) = window(cx, &lib, &players);
+        go(&view, Route::Meeting(other), cx);
+        let target = cx.debug_bounds("search").unwrap();
+        cx.simulate_click(target.center(), Default::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("l i n e space");
+        cx.executor().advance_clock(std::time::Duration::from_millis(100));
+        cx.simulate_keystrokes("2");
+        cx.executor().advance_clock(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("hit-0").is_none());
+        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("hit-1").is_none());
+        let target = cx.debug_bounds("hit-0").unwrap();
+        cx.simulate_click(target.center(), Default::default());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!(v.route, Route::Meeting(id)));
+        assert_eq!((players.is_playing(), players.position()), (true, 4000));
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
     }
 
     #[gpui_kit::test]

@@ -79,6 +79,8 @@ pub(super) fn language_name(id: &str) -> String {
 
 /// The part of `Player` the page uses; tests fake it.
 pub(super) trait Playback: Send {
+    fn has_video(&self) -> bool;
+    fn show_video(&self);
     fn play(&self);
     fn pause(&self);
     fn seek(&self, ms: i64);
@@ -89,6 +91,12 @@ pub(super) trait Playback: Send {
 }
 
 impl Playback for Player {
+    fn has_video(&self) -> bool {
+        Player::has_video(self)
+    }
+    fn show_video(&self) {
+        Player::show_video(self)
+    }
     fn play(&self) {
         Player::play(self)
     }
@@ -112,11 +120,23 @@ impl Playback for Player {
     }
 }
 
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct PlaybackTracks {
+    audio: Vec<(PathBuf, i64)>,
+    screen: Option<(PathBuf, i64)>,
+}
+
 /// Opens a player over (file, offset in ms) tracks. Blocks: background threads only.
-pub(super) type OpenPlayer = Arc<dyn Fn(&[(PathBuf, i64)]) -> Result<Box<dyn Playback>, String> + Send + Sync>;
+pub(super) type OpenPlayer = Arc<dyn Fn(&PlaybackTracks) -> Result<Box<dyn Playback>, String> + Send + Sync>;
 
 pub(super) fn open_player() -> OpenPlayer {
-    Arc::new(|tracks| Player::open(tracks).map(|p| Box::new(p) as Box<dyn Playback>))
+    Arc::new(|tracks| {
+        let player = match &tracks.screen {
+            Some((path, offset)) => Player::open_with_video(&tracks.audio, path, *offset),
+            None => Player::open(&tracks.audio),
+        }?;
+        Ok(Box::new(player))
+    })
 }
 
 enum PlayerState {
@@ -129,6 +149,9 @@ enum PlayerState {
 
 fn work_label(work: Work) -> &'static str {
     match work {
+        Work::Separating => "Identifying speakers…",
+        Work::Refining => "Refining with Whisper…",
+        Work::Restoring => "Restoring…",
         Work::Preparing => "Preparing the speech model…",
         Work::Transcribing => "Transcribing…",
         Work::Translating => "Translating…",
@@ -139,6 +162,8 @@ fn work_label(work: Work) -> &'static str {
 pub(super) struct Back;
 
 pub(super) struct MeetingView {
+    names: std::collections::BTreeMap<i64,String>,
+    has_previous: bool,
     id: MeetingId,
     lib: Library,
     /// Name of the meeting's folder, on the back button.
@@ -157,7 +182,7 @@ pub(super) struct MeetingView {
     window: AnyWindowHandle,
     player: PlayerState,
     /// What `player` was opened with.
-    tracks: Vec<(PathBuf, i64)>,
+    tracks: PlaybackTracks,
     /// Where to go once the player is open, and whether to play.
     resume: Option<(i64, bool)>,
     /// Dropping it drops the player it may still open.
@@ -208,6 +233,8 @@ impl MeetingView {
             });
         });
         let mut v = MeetingView {
+            names: Default::default(),
+            has_previous: false,
             id,
             lib,
             folder: folder.clone(),
@@ -219,7 +246,7 @@ impl MeetingView {
             open,
             window,
             player: PlayerState::Waiting,
-            tracks: Vec::new(),
+            tracks: PlaybackTracks::default(),
             resume: None,
             opening: None,
             poll: None,
@@ -278,16 +305,23 @@ impl MeetingView {
     fn load(&mut self, cx: &mut Context<Self>) -> tmee_store::Result<()> {
         let meeting = self.lib.meeting(&self.id)?;
         let segments = self.lib.segments(&self.id)?;
+        self.names = segments.iter().filter_map(|s| s.speaker.as_ref().map(|sp| (sp.cluster, sp.name.clone()))).collect();
+        self.has_previous = self.lib.has_previous(&self.id)?;
         let model = TranscriptModel::from_segments(&segments, meeting.audio_preset);
         let tracks = self.lib.tracks(&self.id)?;
+        let preset = meeting.audio_preset;
         self.meeting = Some(meeting);
         self.set_model(model);
         let encoding = self.encoding();
-        self.summary.update(cx, |p, cx| p.refresh(&segments, encoding, cx));
+        self.summary.update(cx, |p, cx| p.refresh(&segments, preset, encoding, cx));
 
         let dir = self.lib.meeting_dir(&self.id);
         let audio = tracks.iter().filter(|t| matches!(t.kind, TrackKind::System | TrackKind::Mic));
-        let tracks: Vec<_> = audio.map(|t| (dir.join(&t.file_name), t.start_offset_ms)).collect();
+        let screen = tracks.iter().find(|t| t.kind == TrackKind::Screen);
+        let tracks = PlaybackTracks {
+            audio: audio.map(|t| (dir.join(&t.file_name), t.start_offset_ms)).collect(),
+            screen: screen.map(|t| (dir.join(&t.file_name), t.start_offset_ms)),
+        };
         if self.encoding() {
             self.close_player();
         } else if matches!(self.player, PlayerState::Waiting) || tracks != self.tracks {
@@ -372,7 +406,7 @@ impl MeetingView {
         self.close_player();
     }
 
-    fn open_player(&mut self, tracks: Vec<(PathBuf, i64)>, cx: &mut Context<Self>) {
+    fn open_player(&mut self, tracks: PlaybackTracks, cx: &mut Context<Self>) {
         if matches!(self.player, PlayerState::Ready(_)) {
             self.resume = Some((self.position_ms, self.playing));
         }
@@ -510,7 +544,7 @@ impl MeetingView {
     }
 
     /// Plays from `start`; asked while the player opens, it plays once it is open.
-    fn play_at(&mut self, start: i64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn play_at(&mut self, start: i64, window: &mut Window, cx: &mut Context<Self>) {
         match self.player {
             PlayerState::Ready(_) => {
                 self.seek(start, window, cx);
@@ -544,8 +578,113 @@ impl MeetingView {
 
     // ---- rendering ----
 
+    fn render_review(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.weak_entity();
+        let has_lines = !self.model.lines().is_empty();
+        let blocked = !self.can_transcribe(cx)
+            || matches!(
+                super::summary_jobs::state(&self.id, cx),
+                Some(super::summary_jobs::SummaryState::Writing(_) | super::summary_jobs::SummaryState::Waiting)
+            );
+        let names = self.names.clone();
+        let restore = self.has_previous;
+        Button::new("review")
+            .outline()
+            .xsmall()
+            .label("Review")
+            .dropdown_caret(true)
+            .disabled(blocked)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (work, title, description) in [
+                    (Work::Separating, "Identify speakers", "Group voices on this Mac and reset existing speaker names. The first run downloads up to 64 MB from GitHub. Audio stays on your Mac."),
+                    (Work::Refining, "Refine with Whisper", "Replace recognized speech and refresh translations. The first run downloads up to 670 MB from GitHub. Audio stays on your Mac. You can restore the previous transcript."),
+                    (Work::Restoring, "Restore previous transcript", "Swap this transcript with the previous version, including speaker names and translations."),
+                ] {
+                    if work == Work::Restoring && !restore {
+                        continue;
+                    }
+                    let this = this.clone();
+                    let item = PopupMenuItem::new(title).disabled(work == Work::Separating && !has_lines);
+                    menu = menu.item(item.on_click(move |_, window, cx| {
+                        let this = this.clone();
+                        window.open_alert_dialog(cx, move |alert, _, _| {
+                            let this = this.clone();
+                            alert.confirm().title(title).description(description).ok_text("Continue").on_ok(move |_, _, cx| {
+                                let _ = this.update(cx, |v, cx| {
+                                    if v.can_transcribe(cx) {
+                                        super::meeting_jobs::start_review(&v.lib, &v.id, work, false, cx);
+                                    }
+                                });
+                                true
+                            })
+                        });
+                    }));
+                }
+                if !names.is_empty() {
+                    menu = menu.separator();
+                }
+                for (&cluster, name) in &names {
+                    let this = this.clone();
+                    let name = name.clone();
+                    menu = menu.item(PopupMenuItem::new(format!("Rename {name}…")).on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |v, cx| v.rename_voice(cluster, &name, window, cx));
+                    }));
+                }
+                menu
+            })
+    }
+
+    fn rename_voice(&self, cluster: i64, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::input::{Input, InputState};
+        let field = cx.new(|cx| InputState::new(window, cx).default_value(name.to_owned()));
+        let recent = self.lib.recent_speakers().unwrap_or_default();
+        let this = cx.weak_entity();
+        let first = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                field.focus_handle(cx).focus(window, cx);
+                field.update(cx, |s, cx| s.select_all(window, cx));
+            }
+            let mut body = v_flex().gap_2().child(Input::new(&field));
+            if !recent.is_empty() {
+                let buttons = recent.iter().enumerate().map(|(i, name)| {
+                    let (field, name) = (field.clone(), name.clone());
+                    Button::new(("recent", i))
+                        .xsmall()
+                        .outline()
+                        .label(name.clone())
+                        .on_click(move |_, window, cx| {
+                            field.update(cx, |s, cx| s.set_value(name.clone(), window, cx));
+                        })
+                });
+                body = body
+                    .child(div().text_xs().child("Recent names"))
+                    .child(h_flex().flex_wrap().gap_1().children(buttons));
+            }
+            let (this, field) = (this.clone(), field.clone());
+            dialog.title("Rename speaker in this meeting").w(px(390.0)).child(body).footer(
+                gpui_kit::component::dialog::DialogFooter::new()
+                    .child(Button::new("cancel").label("Cancel").on_click(|_, w, cx| w.close_dialog(cx)))
+                    .child(
+                        div()
+                            .debug_selector(|| "save-speaker".into())
+                            .child(Button::new("save").primary().label("Save").on_click(move |_, w, cx| {
+                                let name = field.read(cx).value().to_string();
+                                let _ = this.update(cx, |v, cx| {
+                                    let result = v.lib.rename_speaker(&v.id, cluster, &name).map_err(|e| e.to_string());
+                                    w.close_dialog(cx);
+                                    v.reload(v.folder.clone(), cx);
+                                    show_error(result, cx);
+                                });
+                            })),
+                    ),
+            )
+        });
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let export = self.render_export(cx);
+        let review = self.render_review(cx);
         let t = cx.theme();
         let has_lines = !self.model.lines().is_empty();
         // Without lines the page itself says so.
@@ -578,6 +717,7 @@ impl MeetingView {
                     .w_full()
                     .gap_3()
                     .child(div().flex_1().min_w_0().truncate().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(review)
                     .when(has_lines, |d| {
                         d.child(export).child(
                             div().flex_none().debug_selector(|| "transcribe-again".into()).child(
@@ -734,6 +874,15 @@ impl MeetingView {
             ),
         )
         .child(time(self.duration_ms))
+        .when(matches!(&self.player, PlayerState::Ready(p) if p.has_video()), |bar| {
+            bar.child(div().flex_none().debug_selector(|| "show-video".into()).child(
+                Button::new("show-video").outline().xsmall().label("Show video").on_click(cx.listener(|v, _, _, _| {
+                    if let PlayerState::Ready(p) = &v.player {
+                        p.show_video();
+                    }
+                })),
+            ))
+        })
         .child(
             Button::new("rate").outline().xsmall().label(label).tooltip("Playback speed").disabled(!ready).dropdown_menu(move |mut menu, _, _| {
                 for (r, label) in RATES {
@@ -824,6 +973,7 @@ pub(crate) mod test_support {
     #[derive(Default)]
     pub struct Players {
         pub opened: Mutex<Vec<Vec<(PathBuf, i64)>>>,
+        pub shown: Mutex<Option<(PathBuf, i64)>>,
         pub alive: AtomicUsize,
         pub playing: AtomicUsize,
         pub position: AtomicI64,
@@ -837,13 +987,13 @@ pub(crate) mod test_support {
         pub(in crate::library_window) fn opener(self: &Arc<Self>) -> OpenPlayer {
             let players = self.clone();
             Arc::new(move |tracks| {
-                players.opened.lock().unwrap().push(tracks.to_vec());
+                players.opened.lock().unwrap().push(tracks.audio.clone());
                 if let Some(e) = players.fail.lock().unwrap().clone() {
                     return Err(e);
                 }
                 players.alive.fetch_add(1, Ordering::SeqCst);
                 players.position.store(0, Ordering::SeqCst);
-                Ok(Box::new(FakePlayer(players.clone())) as Box<dyn Playback>)
+                Ok(Box::new(FakePlayer(players.clone(), tracks.screen.clone())) as Box<dyn Playback>)
             })
         }
 
@@ -864,9 +1014,15 @@ pub(crate) mod test_support {
         }
     }
 
-    struct FakePlayer(Arc<Players>);
+    struct FakePlayer(Arc<Players>, Option<(PathBuf, i64)>);
 
     impl Playback for FakePlayer {
+        fn has_video(&self) -> bool {
+            self.1.is_some()
+        }
+        fn show_video(&self) {
+            *self.0.shown.lock().unwrap() = self.1.clone();
+        }
         fn play(&self) {
             self.0.playing.store(1, Ordering::SeqCst);
         }
@@ -994,6 +1150,7 @@ pub(crate) mod test_support {
         l.set_meeting_languages(id, "en-US", Some("zh-Hans")).unwrap();
         for i in 0..n {
             l.add_segment(&Segment {
+                speaker: None,
                 id: SegmentId::new(),
                 meeting: id.clone(),
                 track: TrackKind::System,
@@ -1334,6 +1491,23 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn show_video_uses_the_open_player(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Recovered);
+        let players = Arc::<Players>::default();
+        let (view, cx) = page(cx, &lib, &id, &players);
+        assert!(cx.debug_bounds("show-video").is_none());
+        let screen = tmee_store::TrackRecord { kind: TrackKind::Screen, file_name: "screen.mp4".into(), start_offset_ms: 375, sample_rate: 0, channels: 0 };
+        lib.add_track(&id, screen).unwrap();
+        reload(&view, cx);
+        let button = cx.debug_bounds("show-video").expect("video available");
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(players.opened(), 2);
+        assert_eq!(*players.shown.lock().unwrap(), Some((lib.meeting_dir(&id).join("screen.mp4"), 375)));
+    }
+
+    #[gpui_kit::test]
     fn swapped_files_reopen_at_the_same_place(cx: &mut TestAppContext) {
         let (_d, lib) = library();
         let id = meeting(&lib, MeetingStatus::Recovered);
@@ -1404,6 +1578,25 @@ mod tests {
     }
 
     /// Clicks "Transcribe again"; `true` when it asks.
+    #[gpui_kit::test]
+    fn renamed_voice_updates_every_line_in_the_page(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        add_lines(&lib, &id, 2);
+        let mut lines = lib.segments(&id).unwrap();
+        for s in &mut lines {
+            s.speaker = Some(tmee_model::live::Speaker { cluster: 1, name: "Speaker 1".into() });
+        }
+        lib.replace_segments(&id, &lines).unwrap();
+        let (page, cx) = page(cx, &lib, &id, &Arc::default());
+        cx.update(|w, cx| page.update(cx, |v, cx| v.rename_voice(1, "Alice", w, cx)));
+        cx.run_until_parked();
+        let save = cx.debug_bounds("save-speaker").expect("rename dialog");
+        cx.simulate_click(save.center(), Default::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(page.read(cx).model.lines().iter().all(|l| l.speaker == "Alice")));
+    }
+
     fn ask_again(cx: &mut VisualTestContext) -> bool {
         let button = cx.debug_bounds("transcribe-again").expect("drawn");
         cx.simulate_click(button.center(), Default::default());

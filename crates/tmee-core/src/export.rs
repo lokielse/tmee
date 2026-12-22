@@ -1,6 +1,6 @@
 //! Meetings as text files.
 
-use tmee_model::live::{Segment, live_speaker, timestamp};
+use tmee_model::live::{Segment, timestamp};
 use tmee_store::{Meeting, Summary};
 
 /// A cue is shown at least this long.
@@ -14,7 +14,7 @@ pub fn markdown(m: &Meeting, meta: &str, summary: Option<&Summary>, segs: &[Segm
     }
     out += "## Transcript\n";
     for s in segs {
-        out += &format!("\n**{} {}** {}\n", timestamp(s.start_ms), live_speaker(s.track, m.audio_preset), one_line(&s.text));
+        out += &format!("\n**{} {}** {}\n", timestamp(s.start_ms), s.speaker_label(m.audio_preset), one_line(&s.text));
         if let Some(t) = &s.translation {
             out += &format!("> {}\n", one_line(t));
         }

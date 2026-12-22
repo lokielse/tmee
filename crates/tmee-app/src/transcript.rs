@@ -22,7 +22,7 @@ pub enum LineKey {
 pub struct Line {
     pub key: LineKey,
     pub track: TrackKind,
-    pub speaker: &'static str,
+    pub speaker: String,
     /// Media timeline milliseconds.
     pub start_ms: i64,
     pub text: String,
@@ -68,7 +68,7 @@ impl TranscriptModel {
         Line {
             key: LineKey::Segment(s.id.clone()),
             track: s.track,
-            speaker: live_speaker(s.track, self.preset),
+            speaker: s.speaker_label(self.preset).into(),
             start_ms: s.start_ms,
             text: s.text.clone(),
             translation: s.translation.clone(),
@@ -109,7 +109,7 @@ impl TranscriptModel {
                     self.lines.push(Line {
                         key: LineKey::Partial(*track),
                         track: *track,
-                        speaker: live_speaker(*track, self.preset),
+                        speaker: live_speaker(*track, self.preset).into(),
                         start_ms: *start_ms,
                         text: text.clone(),
                         translation: None,
