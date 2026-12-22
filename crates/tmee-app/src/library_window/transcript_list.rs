@@ -36,7 +36,11 @@ pub fn speaker_rgb(speaker: &str) -> u32 {
     match speaker {
         "Me" => 0xFF9F0A,
         "Room" => 0xBF5AF2,
-        _ => 0x64D2FF,
+        "Others" => 0x64D2FF,
+        name => {
+            let colors = [0x5AC8FA, 0x30D158, 0xFF6482, 0xAC8EFD, 0x40C8B5];
+            colors[name.bytes().fold(0usize, |n, b| (n * 31 + b as usize) % colors.len())]
+        }
     }
 }
 
@@ -171,9 +175,9 @@ mod render {
             .mb(px(2.0))
             .text_size(px(11.0))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(speaker_text_color(line.speaker, dark))
-            .child(div().flex_none().size(px(6.0)).rounded_full().bg(speaker_color(line.speaker)))
-            .child(line.speaker)
+            .text_color(speaker_text_color(&line.speaker, dark))
+            .child(div().flex_none().size(px(6.0)).rounded_full().bg(speaker_color(&line.speaker)))
+            .child(line.speaker.clone())
     }
 
     /// The line's text in the bilingual hierarchy (without the speaker label).
@@ -214,6 +218,7 @@ mod tests {
 
     fn fin(track: TrackKind, start_ms: i64, text: &str) -> LiveEvent {
         LiveEvent::Final(Segment {
+            speaker: None,
             id: SegmentId::new(),
             meeting: MeetingId("m".into()),
             track,
@@ -277,9 +282,10 @@ mod tests {
         assert_eq!(line_text(&m.lines()[0]), LineText::Bilingual { primary: "你好。", secondary: "Hello." });
         m.apply(&partial(TrackKind::Mic, 10, "and"));
         assert_eq!(line_text(&m.lines()[1]), LineText::Partial("and"));
-        assert_eq!(speaker_rgb(m.lines()[0].speaker), 0x64D2FF);
-        assert_eq!(speaker_rgb(m.lines()[1].speaker), 0xFF9F0A);
+        assert_eq!(speaker_rgb(&m.lines()[0].speaker), 0x64D2FF);
+        assert_eq!(speaker_rgb(&m.lines()[1].speaker), 0xFF9F0A);
         assert_eq!(speaker_rgb("Room"), 0xBF5AF2);
+        assert_ne!(speaker_rgb("Speaker 1"), speaker_rgb("Speaker 2"));
     }
 }
 
@@ -314,6 +320,7 @@ mod scroll_tests {
 
     fn fin(track: TrackKind, start_ms: i64) -> LiveEvent {
         LiveEvent::Final(Segment {
+            speaker: None,
             id: SegmentId::new(),
             meeting: MeetingId("m".into()),
             track,

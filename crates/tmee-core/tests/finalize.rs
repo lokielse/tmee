@@ -351,6 +351,7 @@ fn recovery_writes_the_transcript_of_a_crashed_meeting() {
     let (crashed, quiet, broken) = (meeting(&l, None), meeting(&l, None), meeting(&l, None));
     for id in [&crashed, &broken] {
         l.add_segment(&Segment {
+            speaker: None,
             id: SegmentId::new(),
             meeting: id.clone(),
             track: TrackKind::Mic,

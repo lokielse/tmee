@@ -27,6 +27,10 @@ fn a_failed_track_writer_is_reported_and_the_other_track_is_still_finalized() {
     let d = tempfile::tempdir().unwrap();
     let l = Library::open(&d.path().join("tmee.sqlite"), &d.path().join("Library")).unwrap();
     // System (48 kHz stereo, 192 KB/s) hits the limit in < 1 s; the mic (8 kHz mono, 16 KB/s) never does.
+    // The limit is process-wide. Checkpoint schema migrations first so the WAL
+    // does not hit the test limit before the system audio file does.
+    rusqlite::Connection::open(d.path().join("tmee.sqlite")).unwrap()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
     limit_file_size(FILE_LIMIT);
     let sys = FakeAudioSource::new(TrackKind::System, 48_000, 2, 480, Duration::from_millis(10));
     let mic = FakeAudioSource::new(TrackKind::Mic, 8_000, 1, 80, Duration::from_millis(10));

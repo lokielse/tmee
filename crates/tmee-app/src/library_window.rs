@@ -155,6 +155,10 @@ mod live_view;
 #[cfg(target_os = "macos")]
 mod meeting_jobs;
 #[cfg(target_os = "macos")]
+mod review;
+#[cfg(target_os = "macos")]
+mod review_models;
+#[cfg(target_os = "macos")]
 mod meeting_view;
 #[cfg(target_os = "macos")]
 mod summary_jobs;
@@ -174,3 +178,6 @@ pub use summary_jobs::{SummaryNotice, stop_all as stop_summaries, take_notices a
 pub(crate) use view::shown_route;
 #[cfg(target_os = "macos")]
 pub use view::{CloseWindow, captions_changed, install, open_route, reload, set_finishing, set_live, set_recorder_status, set_services, sync_theme};
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use meeting_jobs::is_finishing;

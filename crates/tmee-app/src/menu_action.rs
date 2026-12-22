@@ -31,6 +31,7 @@ pub enum MenuAction {
     SetFolder(Option<FolderId>),
     /// Turn the meeting reminder on or off (persisted).
     SetReminder(bool),
+    SetIdentifySpeakers(bool),
     ShowPermissions,
     /// AI providers and summary templates.
     ShowSettings,

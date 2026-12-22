@@ -28,7 +28,7 @@ fn setup() -> (tempfile::TempDir, Library, MeetingId) {
 }
 
 fn old_segment(id: &MeetingId) -> Segment {
-    Segment { id: SegmentId::new(), meeting: id.clone(), track: TrackKind::Mic, start_ms: 5, end_ms: 9, text: "live".into(), translation: None }
+    Segment { speaker: None, id: SegmentId::new(), meeting: id.clone(), track: TrackKind::Mic, start_ms: 5, end_ms: 9, text: "live".into(), translation: None }
 }
 
 #[test]
@@ -80,7 +80,7 @@ fn all_tracks_failing_is_an_error_and_keeps_old_segments() {
 }
 
 fn segment(id: &MeetingId, track: TrackKind, start_ms: i64, text: &str) -> Segment {
-    Segment { id: SegmentId::new(), meeting: id.clone(), track, start_ms, end_ms: start_ms + 100, text: text.into(), translation: Some("译".into()) }
+    Segment { speaker: None, id: SegmentId::new(), meeting: id.clone(), track, start_ms, end_ms: start_ms + 100, text: text.into(), translation: Some("译".into()) }
 }
 
 fn texts(l: &Library, id: &MeetingId) -> Vec<String> {

@@ -217,6 +217,8 @@ impl MenuTarget {
         menu.addItem(&sep());
 
         menu.addItem(&self.item("Open Tmee Window", MenuAction::OpenLibrary, true, false));
+        let identify = m.settings.identify_speakers;
+        menu.addItem(&self.item("Identify speakers after recording (64 MB on first use)", MenuAction::SetIdentifySpeakers(!identify), true, identify));
         menu.addItem(&self.item("Remind me to record", MenuAction::SetReminder(!m.settings.reminder_enabled), true, m.settings.reminder_enabled));
         menu.addItem(&self.item("Settings…", MenuAction::ShowSettings, true, false));
         menu.addItem(&self.item("Permissions…", MenuAction::ShowPermissions, true, false));

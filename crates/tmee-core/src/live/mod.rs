@@ -374,6 +374,7 @@ impl TrackWorker {
 pub(crate) fn final_segment(meeting: &MeetingId, track: TrackKind, text: &str, start_ms: i64, end_ms: i64) -> Option<Segment> {
     let text = text.trim();
     (!text.is_empty()).then(|| Segment {
+        speaker: None,
         id: SegmentId::new(),
         meeting: meeting.clone(),
         track,

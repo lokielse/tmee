@@ -6,6 +6,7 @@
 
 import AVFoundation
 import Foundation
+import AppKit
 
 /// Longest `tmee_player_open` waits for the files to load and the item to become ready.
 private let openTimeout: DispatchTimeInterval = .seconds(10)
@@ -74,7 +75,35 @@ private final class Player: @unchecked Sendable {
         if player.rate != 0 { player.rate = r }
     }
 
+    @MainActor private var videoWindow: NSWindow?
+
+    @MainActor func showVideo() {
+        guard player.currentItem != nil else { return }
+        if videoWindow == nil {
+            let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 720, height: 405),
+                                  styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
+                                  backing: .buffered, defer: false)
+            // Keep the recording visible while the user seeks from the transcript.
+            window.isFloatingPanel = true
+            window.hidesOnDeactivate = true
+            window.title = "Tmee — Screen recording"
+            window.isReleasedWhenClosed = false
+            let layer = AVPlayerLayer(player: player)
+            layer.videoGravity = .resizeAspect
+            layer.backgroundColor = NSColor.black.cgColor
+            window.contentView?.layer = layer
+            window.contentView?.wantsLayer = true
+            window.center()
+            videoWindow = window
+        }
+        videoWindow?.orderFront(nil)
+    }
+
     func close() {
+        DispatchQueue.main.async { [self] in
+            videoWindow?.close()
+            videoWindow = nil
+        }
         player.pause()
         player.replaceCurrentItem(with: nil)
     }
@@ -110,16 +139,21 @@ private enum PlayerRegistry {
     }
 }
 
-/// A composition with each file's first audio track inserted at its offset (negative → 0).
-private func compose(_ files: [(URL, Int64)]) async throws -> AVMutableComposition {
+/// Insert the first track of each requested type at its offset (negative → 0).
+private func compose(_ files: [(URL, Int64, AVMediaType)]) async throws -> AVMutableComposition {
     let composition = AVMutableComposition()
-    for (url, offsetMs) in files {
+    for (url, offsetMs, type) in files {
         let asset = AVURLAsset(url: url)
-        guard let source = try await asset.loadTracks(withMediaType: .audio).first else {
-            throw CaptureFailure(code: tmeeErrOther, message: "no audio track in \(url.path)")
+        guard let source = try await asset.loadTracks(withMediaType: type).first else {
+            throw CaptureFailure(code: tmeeErrOther, message: "no \(type.rawValue) track in \(url.path)")
         }
         let range = try await source.load(.timeRange)
-        guard let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+        if type == .video {
+            guard range.duration.isNumeric, range.duration.seconds > 0, try await source.load(.isPlayable) else {
+                throw CaptureFailure(code: tmeeErrOther, message: "unplayable video")
+            }
+        }
+        guard let track = composition.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid) else {
             throw CaptureFailure(code: tmeeErrOther, message: "cannot add a composition track")
         }
         try track.insertTimeRange(range, of: source, at: CMTime(value: max(offsetMs, 0), timescale: 1000))
@@ -141,11 +175,18 @@ private func waitUntilReady(_ item: AVPlayerItem, deadline: DispatchTime) -> Boo
 @_cdecl("tmee_player_open")
 public func tmeePlayerOpen(_ paths: UnsafePointer<UnsafePointer<CChar>?>?, _ offsets: UnsafePointer<Int64>?,
                            _ n: UInt32, _ err: UnsafeMutablePointer<Int32>?) -> UnsafeMutableRawPointer? {
+    tmeePlayerOpenMedia(paths, offsets, n, nil, 0, err)
+}
+
+@_cdecl("tmee_player_open_media")
+public func tmeePlayerOpenMedia(_ paths: UnsafePointer<UnsafePointer<CChar>?>?, _ offsets: UnsafePointer<Int64>?,
+                                _ n: UInt32, _ video: UnsafePointer<CChar>?, _ videoOffsetMs: Int64,
+                                _ err: UnsafeMutablePointer<Int32>?) -> UnsafeMutableRawPointer? {
     guard let paths, let offsets, n > 0 else {
         err?.pointee = tmeeErrOther
         return nil
     }
-    var files: [(URL, Int64)] = []
+    var files: [(URL, Int64, AVMediaType)] = []
     for i in 0..<Int(n) {
         guard let p = paths[i] else {
             err?.pointee = tmeeErrOther
@@ -157,7 +198,10 @@ public func tmeePlayerOpen(_ paths: UnsafePointer<UnsafePointer<CChar>?>?, _ off
             err?.pointee = tmeeErrOther
             return nil
         }
-        files.append((url, offsets[i]))
+        files.append((url, offsets[i], .audio))
+    }
+    if let video {
+        files.append((URL(fileURLWithPath: String(cString: video)), videoOffsetMs, .video))
     }
     let deadline = DispatchTime.now() + openTimeout
     let composed = blocking(timeout: deadline) { () async -> Result<AVMutableComposition, Error> in
@@ -189,6 +233,12 @@ public func tmeePlayerOpen(_ paths: UnsafePointer<UnsafePointer<CChar>?>?, _ off
     let durationMs = d.isNumeric ? Int64((d.seconds * 1000).rounded()) : 0
     err?.pointee = tmeeOK
     return PlayerRegistry.insert(Player(player: player, durationMs: durationMs))
+}
+
+@_cdecl("tmee_player_show_video")
+public func tmeePlayerShowVideo(_ h: UnsafeMutableRawPointer?) {
+    guard let p = PlayerRegistry.get(h) else { return }
+    DispatchQueue.main.async { p.showVideo() }
 }
 
 @_cdecl("tmee_player_play")

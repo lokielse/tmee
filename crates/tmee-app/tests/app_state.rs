@@ -279,6 +279,7 @@ fn settings_persist_last_choices() {
         app.set_video(Some(target.clone())).unwrap();
         app.set_folder(Some(folder.clone())).unwrap();
         app.set_reminder_enabled(false).unwrap();
+        app.set_identify_speakers(true).unwrap();
     }
     // Written on every change: a fresh load sees every choice.
     let loaded = Settings::load(&e.settings_path);
@@ -287,6 +288,7 @@ fn settings_persist_last_choices() {
     assert_eq!(loaded.video, Some(target));
     assert_eq!(loaded.folder, Some(folder));
     assert!(!loaded.reminder_enabled);
+    assert!(loaded.identify_speakers);
     assert_eq!(loaded.hotkey, "Ctrl+Alt+Cmd+R");
     assert_eq!(app(&e).settings(), &loaded);
 }
@@ -616,6 +618,7 @@ fn old_settings_file_loads_with_new_defaults() {
     let s = Settings::load(&e.settings_path);
     assert_eq!(s.preset, AudioPreset::MicOnly);
     assert!(!s.reminder_enabled && s.permissions_explained);
+    assert!(!s.identify_speakers);
     assert_eq!(s.meeting_language, "en-US");
     assert_eq!(s.user_language, None);
     assert!(s.translation_enabled && s.live_transcript);

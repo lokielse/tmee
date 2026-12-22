@@ -5,6 +5,8 @@ mod meetings;
 mod paths;
 mod schema;
 mod segments;
+mod review;
+pub use review::Hit;
 mod summaries;
 mod templates;
 

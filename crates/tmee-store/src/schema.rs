@@ -3,7 +3,7 @@ use tmee_model::FolderId;
 
 use crate::{Error, Result};
 
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 const V1: &str = "
 CREATE TABLE folders (
@@ -105,6 +105,27 @@ pub fn init(conn: &mut Connection) -> Result<FolderId> {
         tx.commit()?;
     }
 
+    if version < 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch("
+            ALTER TABLE segments ADD COLUMN cluster INTEGER;
+            ALTER TABLE segments ADD COLUMN speaker TEXT;
+            CREATE TABLE previous_transcripts(meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE, body TEXT NOT NULL);
+            CREATE VIRTUAL TABLE transcript_index USING fts5(text, translation, tokenize='trigram');
+            INSERT INTO transcript_index(rowid,text,translation) SELECT rowid,text,translation FROM segments;
+            CREATE TRIGGER index_insert AFTER INSERT ON segments BEGIN
+                INSERT INTO transcript_index(rowid,text,translation) VALUES(new.rowid,new.text,new.translation);
+            END;
+            CREATE TRIGGER index_delete AFTER DELETE ON segments BEGIN
+                DELETE FROM transcript_index WHERE rowid=old.rowid;
+            END;
+            CREATE TRIGGER index_update AFTER UPDATE OF text,translation ON segments BEGIN
+                UPDATE transcript_index SET text=new.text,translation=new.translation WHERE rowid=new.rowid;
+            END;
+        ")?;
+        tx.pragma_update(None, "user_version", 4)?;
+        tx.commit()?;
+    }
     let existing: Option<String> =
         conn.query_row("SELECT id FROM folders WHERE is_inbox = 1", [], |r| r.get(0)).optional()?;
     match existing {

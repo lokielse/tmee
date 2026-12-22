@@ -67,7 +67,16 @@ impl LiveUi {
     /// stop a recording, and after each `AppState::poll`; cheap when nothing changed.
     pub fn sync(&mut self, cx: &mut App) {
         let s = self.state.read(cx);
-        let (current, finishing, lib) = (s.current_meeting(), s.finishing_meetings(), s.library().clone());
+        let (current, mut finishing, lib) = (s.current_meeting(), s.finishing_meetings(), s.library().clone());
+        // A self-stop can finish both encoders and transcription in one poll. Expose
+        // the transition for one tick so the review and summary jobs run exactly once.
+        if let Some(ended) = &self.meeting
+            && current.as_ref() != Some(ended)
+            && !s.stop_failed(ended)
+            && !finishing.contains(ended)
+        {
+            finishing.push(ended.clone());
+        }
         // Before the reloads below, which must know what is still being written.
         library_window::set_finishing(finishing, &lib, cx);
         if current == self.meeting {
@@ -290,13 +299,14 @@ mod tests {
             });
             cx.run_until_parked();
         }
-        fn texts(&self, cx: &mut TestAppContext) -> Vec<(&'static str, String)> {
-            cx.update(|cx| self.ui.transcript().read(cx).lines().iter().map(|l| (l.speaker, l.text.clone())).collect())
+        fn texts(&self, cx: &mut TestAppContext) -> Vec<(String, String)> {
+            cx.update(|cx| self.ui.transcript().read(cx).lines().iter().map(|l| (l.speaker.clone(), l.text.clone())).collect())
         }
     }
 
     fn fin(meeting: &MeetingId, text: &str) -> AppEvent {
         AppEvent::Live(LiveEvent::Final(Segment {
+            speaker: None,
             id: SegmentId::new(),
             meeting: meeting.clone(),
             track: TrackKind::Mic,
@@ -322,7 +332,7 @@ mod tests {
             assert_eq!(captions::ended(cx).map(|e| e.meeting), Some(first.clone()));
             e.ui.apply(&[fin(&first, "two")], cx);
         });
-        assert_eq!(e.texts(cx), vec![("Me", "one".to_owned()), ("Me", "two".to_owned())]);
+        assert_eq!(e.texts(cx), vec![("Me".to_owned(), "one".to_owned()), ("Me".to_owned(), "two".to_owned())]);
 
         cx.update(|cx| e.state.update(cx, |s, _| s.set_preset(AudioPreset::MicOnly)).unwrap());
         let second = e.start(cx);
@@ -330,7 +340,7 @@ mod tests {
             assert_eq!((captions::ended(cx), cx.windows().len()), (None, 1));
             e.ui.apply(&[fin(&second, "three")], cx);
         });
-        assert_eq!(e.texts(cx), vec![("Room", "three".to_owned())]);
+        assert_eq!(e.texts(cx), vec![("Room".to_owned(), "three".to_owned())]);
         e.stop(cx);
     }
 
@@ -416,6 +426,29 @@ mod tests {
         cx.update(|cx| {
             assert_eq!(shown_route(cx), Some(Route::Meeting(id.clone())));
             assert_eq!(captions::ended(cx), Some(Ended { meeting: id, ok: true }));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn instant_stop_still_has_a_finishing_transition(cx: &mut TestAppContext) {
+        let mut e = env(StartView::MenuBarOnly, cx);
+        let id = e.start(cx);
+        cx.update(|cx| e.state.update(cx, |s, _| s.stop())).unwrap();
+        for _ in 0..500 {
+            if cx.update(|cx| e.state.update(cx, |s, _| {
+                s.poll();
+                s.finishing_meetings().is_empty()
+            })) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.update(|cx| {
+            assert!(e.state.read(cx).finishing_meetings().is_empty());
+            e.ui.sync(cx);
+            assert!(library_window::is_finishing(&id, cx));
+            e.ui.sync(cx);
+            assert!(!library_window::is_finishing(&id, cx));
         });
     }
 

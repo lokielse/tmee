@@ -74,6 +74,8 @@ pub struct Settings {
     pub hotkey: String,
     /// Meeting reminder notification (Task 11).
     pub reminder_enabled: bool,
+    /// Group voices locally before automatic summaries.
+    pub identify_speakers: bool,
     /// The one-time permissions explanation was shown.
     pub permissions_explained: bool,
     /// Speech locale of meetings (BCP 47).
@@ -99,6 +101,7 @@ impl Default for Settings {
             folder: None,
             hotkey: DEFAULT_HOTKEY.to_owned(),
             reminder_enabled: true,
+            identify_speakers: false,
             permissions_explained: false,
             meeting_language: DEFAULT_MEETING_LANGUAGE.to_owned(),
             user_language: None,

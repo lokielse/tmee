@@ -24,6 +24,7 @@ fn meeting(l: &Library) -> MeetingId {
 
 fn seg(m: &MeetingId, track: TrackKind, start: i64, text: &str) -> Segment {
     Segment {
+        speaker: None,
         id: SegmentId::new(),
         meeting: m.clone(),
         track,
@@ -55,7 +56,7 @@ fn v1_database_migrates() {
     }
     let l = Library::open(&db, &d.path().join("Library")).unwrap();
     let c = Connection::open(&db).unwrap();
-    assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 3);
+    assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 4);
     let m = l.meeting(&"00000000-0000-0000-0000-000000000002".parse().unwrap()).unwrap();
     assert_eq!(m.language, None);
     assert_eq!(m.translate_to, None);
@@ -126,4 +127,49 @@ fn transcript_json_matches_rows() {
     let segs: Vec<Segment> = serde_json::from_value(v["segments"].clone()).unwrap();
     assert_eq!(segs, vec![a]);
     assert!(!dir.join("transcript.json.tmp").exists());
+}
+
+#[test]
+fn search_is_literal_and_follows_translation_and_deletion() {
+    let (_d, l) = lib();
+    let a = meeting(&l);
+    let b = meeting(&l);
+    let s = seg(&a, TrackKind::System, 700, "Launch \"beta\"");
+    l.add_segment(&s).unwrap();
+    l.add_segment(&seg(&b, TrackKind::Mic, 1, "launch")).unwrap();
+    assert_eq!(l.search("LAUNCH").unwrap().len(), 2);
+    assert_eq!(l.search("\"beta\"").unwrap()[0].start_ms, 700);
+    l.set_translation(&s.id, "周一发布").unwrap();
+    for q in ["发布", "一发布"] {
+        assert_eq!(l.search(q).unwrap()[0].excerpt, "周一发布");
+    }
+    l.delete_meeting(&a).unwrap();
+    assert!(l.search("一发布").unwrap().is_empty());
+}
+
+#[test]
+fn restore_preserves_renames_and_translation_without_affecting_other_meetings() {
+    let (_d, l) = lib();
+    let a = meeting(&l);
+    let b = meeting(&l);
+    for m in [&a, &b] {
+        let mut line = seg(m, TrackKind::System, 20, "old");
+        line.speaker = Some(tmee_model::live::Speaker {
+            cluster: 1,
+            name: "Speaker 1".into(),
+        });
+        line.translation = Some("旧".into());
+        l.add_segment(&line).unwrap();
+    }
+    l.rename_speaker(&a, 1, "Jane").unwrap();
+    let before = l.segments(&a).unwrap();
+    assert_eq!(before[0].speaker.as_ref().unwrap().name, "Jane");
+    assert_eq!(l.recent_speakers().unwrap(), ["Jane"]);
+    assert_eq!(l.segments(&b).unwrap()[0].speaker.as_ref().unwrap().name, "Speaker 1");
+    l.save_review(&a, &before, &[seg(&a, TrackKind::System, 30, "new")]).unwrap();
+    assert!(l.has_previous(&a).unwrap());
+    assert!(l.save_review(&a, &before, &before).is_err());
+    l.restore_previous(&a).unwrap();
+    assert_eq!(l.segments(&a).unwrap(), before);
+    assert!(l.search("new").unwrap().is_empty());
 }

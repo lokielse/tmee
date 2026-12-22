@@ -93,6 +93,7 @@ fn a_summary_keeps_its_quotes_when_segments_are_replaced() {
     let (_d, l) = lib();
     let m = meeting(&l);
     l.add_segment(&Segment {
+        speaker: None,
         id: SegmentId::new(),
         meeting: m.clone(),
         track: TrackKind::System,

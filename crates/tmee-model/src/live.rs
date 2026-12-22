@@ -10,9 +10,24 @@ use crate::{AudioPreset, MeetingId, TrackKind};
 
 uuid_id!(SegmentId);
 
+/// The cluster is local to this meeting. Names never serve as identifiers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Speaker {
+    pub cluster: i64,
+    pub name: String,
+}
+
+impl Segment {
+    pub fn speaker_label(&self, preset: AudioPreset) -> &str {
+        self.speaker.as_ref().map_or_else(|| live_speaker(self.track, preset), |s| &s.name)
+    }
+}
+
 /// One transcribed sentence. Times are milliseconds on the media timeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Segment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<Speaker>,
     pub id: SegmentId,
     pub meeting: MeetingId,
     pub track: TrackKind,

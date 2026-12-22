@@ -295,8 +295,8 @@ pub(super) fn line_row(line: &Line, t: &Theme) -> Div {
                         .mb(px(1.0))
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(speaker_text_color(line.speaker, style.dark))
-                        .child(line.speaker),
+                        .text_color(speaker_text_color(&line.speaker, style.dark))
+                        .child(line.speaker.clone()),
                 )
                 .child(line_body(line, &style)),
         )

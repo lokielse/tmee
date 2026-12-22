@@ -1,7 +1,7 @@
 //! Turns the line numbers a model cites into links to the sentences.
 
 use tmee_model::AudioPreset;
-use tmee_model::live::{Segment, live_speaker};
+use tmee_model::live::Segment;
 use tmee_store::Citation;
 
 use tmee_model::live::timestamp;
@@ -79,7 +79,7 @@ fn resolve_line(line: &str, segments: &[Segment], preset: AudioPreset, out: &mut
             }
             out.push_str(&format!("[{}](tmee://cite/{n})", timestamp(s.start_ms)));
             if cited.iter().all(|c| c.n as usize != n) {
-                cited.push(Citation { n: n as u32, start_ms: s.start_ms, speaker: live_speaker(s.track, preset).into(), text: s.text.clone() });
+                cited.push(Citation { n: n as u32, start_ms: s.start_ms, speaker: s.speaker_label(preset).into(), text: s.text.clone() });
             }
         }
         rest = &rest[after..];
@@ -120,6 +120,7 @@ mod tests {
     fn segments() -> Vec<Segment> {
         (0..20)
             .map(|i| Segment {
+                speaker: None,
                 id: SegmentId::new(),
                 meeting: MeetingId::new(),
                 track: TrackKind::System,

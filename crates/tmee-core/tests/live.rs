@@ -256,6 +256,7 @@ fn blank_finals_are_dropped() {
 fn translate_missing_fills_only_missing() {
     let (_d, l, id) = setup();
     let seg = |text: &str, start_ms: i64, translation: Option<&str>| Segment {
+        speaker: None,
         id: SegmentId::new(),
         meeting: id.clone(),
         track: TrackKind::System,
@@ -391,6 +392,7 @@ fn translate_missing_stops_at_an_unavailable_translator() {
     let (_d, l, id) = setup();
     for i in 0..5 {
         let s = Segment {
+            speaker: None,
             id: SegmentId::new(),
             meeting: id.clone(),
             track: TrackKind::Mic,
