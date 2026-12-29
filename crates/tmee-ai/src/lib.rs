@@ -4,6 +4,7 @@
 //! only to the provider passed in.
 
 mod anthropic_api;
+mod ask;
 mod citations;
 pub mod cli;
 mod error;
@@ -22,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::Notify;
 
+pub use ask::{ASK_PROMPT_VERSION, AskOptions, ask};
 pub use citations::resolve;
 pub use error::AiError;
 pub use prompt::{PROMPT_VERSION, SummaryInput, summary_request};

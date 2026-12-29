@@ -29,7 +29,7 @@ Was Friday the deadline for sending invitations or the day the beta goes live?
 When a meeting moves quickly in a second language, a few missed words can change what you take away.
 
 - **During the call**, press **⌃⌥⌘R** to record system audio and your microphone independently of the meeting platform. Keep bilingual captions above your call or record from the menu bar.
-- **After the call**, click a timestamp in the summary to hear the exact words behind a decision. Export the notes as Markdown or the captions as SRT.
+- **After the call**, click a timestamp in the summary to hear the exact words behind a decision, or ask what you missed. Export the notes as Markdown or the captions as SRT.
 - **Across meetings**, group calls by project and give each folder its own terminology and summary template.
 
 Audio stays on your Mac. Summaries are optional. Choose a local model, a hosted API or a CLI agent you already use.
@@ -108,6 +108,12 @@ A meeting's page has a summary next to the transcript: decisions, your tasks, ot
 questions, written in your language. Each item links to the sentence it comes from; click the time to
 hear it.
 
+### Ask about a meeting
+
+**Ask**, next to the summary, answers questions about the meeting from its transcript: what was decided
+about a topic, who took a task, what a term meant. An answer links to the sentences it rests on, like
+the summary, and a follow-up question is understood together with the last ones.
+
 ### Choose a provider
 
 Open Settings (⌘,) → AI and click **Add**.
@@ -131,8 +137,10 @@ The base URL of every provider can be changed, for example to use a gateway.
 ### What leaves your Mac?
 
 Only the text of the transcript is sent, together with the title, your name and the folder's
-settings, and only to the provider you chose: when you press Summarize, or after each meeting if you
-turn that on (it is off by default). Tmee never switches to another provider by itself.
+settings, and only to the provider you chose: when you press Summarize, when you ask a question, or
+after each meeting if you turn automatic summaries on (they are off by default). A question is sent
+with the last three questions about that meeting and their answers. Questions go to the provider of
+summaries unless you choose another one for them. Tmee never switches to another provider by itself.
 
 API keys are kept in the macOS Keychain. If you build Tmee yourself, macOS may ask for access to them
 again after each build, because the app's signature changes.

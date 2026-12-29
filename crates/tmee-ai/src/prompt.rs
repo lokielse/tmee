@@ -54,6 +54,47 @@ fn me_rule(user_name: Option<&str>, preset: AudioPreset) -> String {
     }
 }
 
+/// What is known about a meeting, for the reader of a prompt.
+pub(crate) struct Material<'a> {
+    pub title: &'a str,
+    /// Local time.
+    pub started_at: &'a str,
+    pub context: &'a FolderContext,
+    pub segments: &'a [Segment],
+    pub preset: AudioPreset,
+}
+
+/// The tags that mark the parts of a prompt.
+const TAGS: [&str; 5] = ["project", "glossary", "transcript", "earlier", "question"];
+
+/// `text` without anything that opens or closes a part of a prompt.
+pub(crate) fn inert(text: &str) -> String {
+    let mut out = text.to_owned();
+    for tag in TAGS {
+        out = out.replace(&format!("</{tag}>"), &format!("<\\/{tag}>")).replace(&format!("<{tag}>"), &format!("<\\{tag}>"));
+    }
+    out
+}
+
+/// The meeting as the start of a prompt: its title, its folder's brief and glossary, and its
+/// transcript with one numbered line per sentence.
+pub(crate) fn material(m: &Material) -> String {
+    let mut user = format!("Meeting: {}\nStarted: {}\n", m.title, m.started_at);
+    for (tag, text) in [("project", &m.context.brief), ("glossary", &m.context.glossary)] {
+        if !text.trim().is_empty() {
+            let _ = write!(user, "\n<{tag}>\n{}\n</{tag}>\n", text.trim());
+        }
+    }
+    user += "\n<transcript>\n";
+    for (ix, s) in m.segments.iter().enumerate() {
+        // One line per sentence, and nothing in it can end the transcript.
+        let text = inert(&s.text.split_whitespace().collect::<Vec<_>>().join(" "));
+        let _ = writeln!(user, "[{}] {} {}: {text}", ix + 1, timestamp(s.start_ms), inert(s.speaker_label(m.preset)));
+    }
+    user += "</transcript>\n";
+    user
+}
+
 /// The request for a summary of the meeting.
 pub fn summary_request(i: &SummaryInput) -> Request {
     let user_name = i.user_name.map(str::trim).filter(|n| !n.is_empty());
@@ -62,20 +103,7 @@ pub fn summary_request(i: &SummaryInput) -> Request {
         .replace("{{language}}", i.language)
         .replace("{{me}}", &me_rule(user_name, i.preset))
         .replace("{{sections}}", sections);
-
-    let mut user = format!("Meeting: {}\nStarted: {}\n", i.title, i.started_at);
-    for (tag, text) in [("project", &i.context.brief), ("glossary", &i.context.glossary)] {
-        if !text.trim().is_empty() {
-            let _ = write!(user, "\n<{tag}>\n{}\n</{tag}>\n", text.trim());
-        }
-    }
-    user += "\n<transcript>\n";
-    for (ix, s) in i.segments.iter().enumerate() {
-        // One line per sentence, and nothing in it can end the transcript.
-        let text = s.text.split_whitespace().collect::<Vec<_>>().join(" ").replace("</transcript>", "<\\/transcript>");
-        let _ = writeln!(user, "[{}] {} {}: {text}", ix + 1, timestamp(s.start_ms), s.speaker_label(i.preset).replace("</transcript>", "<\\/transcript>"));
-    }
-    user += "</transcript>\n";
+    let user = material(&Material { title: i.title, started_at: i.started_at, context: i.context, segments: i.segments, preset: i.preset });
     Request { system, user, max_output_tokens: MAX_OUTPUT_TOKENS }
 }
 

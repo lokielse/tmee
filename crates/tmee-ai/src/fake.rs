@@ -8,6 +8,7 @@ pub struct FakeModel {
     pieces: Vec<String>,
     error: Option<AiError>,
     hang: bool,
+    pace: std::time::Duration,
     /// Every request it got.
     pub requests: Mutex<Vec<Request>>,
 }
@@ -15,7 +16,13 @@ pub struct FakeModel {
 impl FakeModel {
     /// Answers with these pieces.
     pub fn answering(pieces: &[&str]) -> Self {
-        FakeModel { pieces: pieces.iter().map(|p| p.to_string()).collect(), error: None, hang: false, requests: Mutex::default() }
+        FakeModel { pieces: pieces.iter().map(|p| p.to_string()).collect(), error: None, hang: false, pace: Default::default(), requests: Mutex::default() }
+    }
+
+    /// Waits this long before each piece, like a model that writes as it thinks.
+    pub fn paced(mut self, pace: std::time::Duration) -> Self {
+        self.pace = pace;
+        self
     }
 
     /// Sends its pieces, then fails.
@@ -39,6 +46,10 @@ impl TextModel for FakeModel {
     fn generate(&self, req: &Request, cancel: &Cancel, on_text: &mut dyn FnMut(&str)) -> Result<Completion, AiError> {
         self.requests.lock().unwrap().push(req.clone());
         for p in &self.pieces {
+            std::thread::sleep(self.pace);
+            if cancel.is_cancelled() {
+                return Err(AiError::Cancelled);
+            }
             on_text(p);
         }
         while self.hang && !cancel.is_cancelled() {

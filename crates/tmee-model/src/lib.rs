@@ -49,6 +49,7 @@ uuid_id!(FolderId);
 uuid_id!(MeetingId);
 uuid_id!(TemplateId);
 uuid_id!(SummaryId);
+uuid_id!(AnswerId);
 
 pub mod live;
 

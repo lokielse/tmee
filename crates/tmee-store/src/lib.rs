@@ -1,5 +1,6 @@
 //! Local library: SQLite index, folders, and per-meeting directories.
 
+mod answers;
 mod folders;
 mod meetings;
 mod paths;
@@ -16,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use rusqlite::{Connection, OpenFlags};
 use tmee_model::FolderId;
 
+pub use answers::Answer;
 pub use folders::{Folder, FolderContext};
 pub use meetings::{Meeting, NewMeeting, TrackRecord};
 pub use paths::{default_db_path, default_media_root};

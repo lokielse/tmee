@@ -1,5 +1,6 @@
-//! One meeting's page: header (back, title, meta line), the transcript, the player bar and the
-//! summary beside them (`summary_panel`), or behind a tab when the page is narrow.
+//! One meeting's page: header (back, title, meta line), the transcript, the player bar and, beside
+//! them, its summary (`summary_panel`) or the questions about it (`ask_panel`); those are behind
+//! tabs when the page is narrow.
 //!
 //! Playback: the player opens in the background once the meeting is saved, and reopens when a
 //! reload finds other track files (the .caf → .m4a swap). It belongs to the page: leaving the page
@@ -31,7 +32,9 @@ use super::live_view::{LiveView, line_row};
 use super::meeting_jobs::{
     About, Finishing, Jobs, Note, Services, Work, clear_translation_note, is_finishing, note, running, start_transcription, start_translation, wants_translation,
 };
-use super::summary_panel::{PlayFrom, SummaryPanel};
+use super::ask_panel::AskPanel;
+use super::cited_text::PlayFrom;
+use super::summary_panel::SummaryPanel;
 use super::transcript_list::ListSync;
 use super::view::{SIDEBAR_WIDTH, show_error};
 use super::{duration_label, started_at_label};
@@ -42,8 +45,48 @@ use crate::transcript::TranscriptModel;
 const POLL: Duration = Duration::from_millis(100);
 /// After the user scrolled, playback leaves the list alone this long.
 const SCROLL_REST: Duration = Duration::from_secs(3);
-/// Below this width the summary is behind a tab.
+/// Below this width the summary and the questions are behind tabs.
 const WIDE: Pixels = px(860.0);
+
+/// What is beside the transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Side {
+    Summary,
+    Ask,
+}
+
+impl Side {
+    const ALL: [Side; 2] = [Side::Summary, Side::Ask];
+
+    fn name(self) -> &'static str {
+        match self {
+            Side::Summary => "Summary",
+            Side::Ask => "Ask",
+        }
+    }
+}
+
+/// A side panel's header was asked for the other panel.
+pub(super) struct ShowSide(pub Side);
+
+fn is_narrow(window: &Window) -> bool {
+    window.viewport_size().width - SIDEBAR_WIDTH < WIDE
+}
+
+/// How a side panel's header starts: on a wide page with the switch between the panels, on a
+/// narrow one, where the page's tabs do that, with the panel's name.
+pub(super) fn side_title(side: Side, window: &Window, on_switch: impl Fn(&Side, &mut Window, &mut App) + 'static) -> AnyElement {
+    if is_narrow(window) {
+        return div().text_sm().font_weight(FontWeight::SEMIBOLD).child(side.name()).into_any_element();
+    }
+    let tabs = TabBar::new("side-switch")
+        .segmented()
+        .small()
+        .selected_index(side as usize)
+        .on_click(move |ix: &usize, window, cx| on_switch(&Side::ALL[*ix], window, cx))
+        .children(Side::ALL.map(Side::name));
+    div().debug_selector(|| "side-switch".into()).child(tabs).into_any_element()
+}
 const SKIP_MS: i64 = 10_000;
 const RATES: [(f32, &str); 4] = [(1.0, "1×"), (1.25, "1.25×"), (1.5, "1.5×"), (2.0, "2×")];
 
@@ -201,9 +244,12 @@ pub(super) struct MeetingView {
     current: Option<usize>,
 
     pub(super) summary: Entity<SummaryPanel>,
-    _summary_sub: Subscription,
-    /// On a narrow page: the summary is shown, not the transcript.
-    summary_tab: bool,
+    pub(super) ask: Entity<AskPanel>,
+    /// Their citations and their switches.
+    _panel_subs: [Subscription; 4],
+    side: Side,
+    /// On a narrow page: `side` is shown, not the transcript.
+    side_tab: bool,
 
     /// `stop` was called: nothing starts any more.
     left: bool,
@@ -225,13 +271,13 @@ impl MeetingView {
         });
         let (slider, slider_sub) = Self::new_slider(0, 0, cx);
         let summary = cx.new(|cx| SummaryPanel::new(id.clone(), lib.clone(), cx));
-        let summary_sub = cx.subscribe(&summary, |v, _, ev: &PlayFrom, cx| {
-            let (ms, this, window) = (ev.0, cx.weak_entity(), v.window);
-            // The event comes from inside the window's own update.
-            cx.defer(move |cx| {
-                let _ = window.update(cx, |_, window, cx| this.update(cx, |v, cx| v.play_at(ms, window, cx)));
-            });
-        });
+        let ask = cx.new(|cx| AskPanel::new(id.clone(), lib.clone(), cx));
+        let panel_subs = [
+            cx.subscribe(&summary, |v, _, ev: &PlayFrom, cx| v.play_cited(ev.0, cx)),
+            cx.subscribe(&ask, |v, _, ev: &PlayFrom, cx| v.play_cited(ev.0, cx)),
+            cx.subscribe(&summary, |v, _, ev: &ShowSide, cx| v.show_side(ev.0, cx)),
+            cx.subscribe(&ask, |v, _, ev: &ShowSide, cx| v.show_side(ev.0, cx)),
+        ];
         let mut v = MeetingView {
             names: Default::default(),
             has_previous: false,
@@ -259,8 +305,10 @@ impl MeetingView {
             rate: 1.0,
             current: None,
             summary,
-            _summary_sub: summary_sub,
-            summary_tab: false,
+            ask,
+            _panel_subs: panel_subs,
+            side: Side::Summary,
+            side_tab: false,
             left: false,
             translated: false,
             _globals: [
@@ -275,6 +323,26 @@ impl MeetingView {
 
     pub fn id(&self) -> &MeetingId {
         &self.id
+    }
+
+    #[cfg(test)]
+    pub(super) fn side(&self) -> Side {
+        self.side
+    }
+
+    /// Shows the summary or the questions beside the transcript.
+    pub(super) fn show_side(&mut self, side: Side, cx: &mut Context<Self>) {
+        self.side = side;
+        cx.notify();
+    }
+
+    /// A citation was clicked in a side panel.
+    fn play_cited(&mut self, ms: i64, cx: &mut Context<Self>) {
+        let (this, window) = (cx.weak_entity(), self.window);
+        // The event comes from inside the window's own update.
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| this.update(cx, |v, cx| v.play_at(ms, window, cx)));
+        });
     }
 
     /// Still recording or being encoded: its files are about to change.
@@ -314,6 +382,7 @@ impl MeetingView {
         self.set_model(model);
         let encoding = self.encoding();
         self.summary.update(cx, |p, cx| p.refresh(&segments, preset, encoding, cx));
+        self.ask.update(cx, |p, cx| p.refresh(!segments.is_empty(), encoding, cx));
 
         let dir = self.lib.meeting_dir(&self.id);
         let audio = tracks.iter().filter(|t| matches!(t.kind, TrackKind::System | TrackKind::Mic));
@@ -919,12 +988,15 @@ impl MeetingView {
         let tabs = TabBar::new("page-tabs")
             .segmented()
             .small()
-            .selected_index(self.summary_tab as usize)
+            .selected_index(if self.side_tab { 1 + self.side as usize } else { 0 })
             .on_click(cx.listener(|v, ix: &usize, _, cx| {
-                v.summary_tab = *ix == 1;
+                v.side_tab = *ix > 0;
+                if let Some(side) = ix.checked_sub(1) {
+                    v.side = Side::ALL[side];
+                }
                 cx.notify();
             }))
-            .children(["Transcript", "Summary"]);
+            .children(["Transcript", Side::Summary.name(), Side::Ask.name()]);
         h_flex().flex_none().justify_center().py_1p5().border_b_1().border_color(cx.theme().border).child(div().debug_selector(|| "page-tabs".into()).child(tabs))
     }
 }
@@ -932,19 +1004,19 @@ impl MeetingView {
 impl Render for MeetingView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = v_flex().size_full().min_w_0().child(self.render_header(cx));
-        if window.viewport_size().width - SIDEBAR_WIDTH < WIDE {
+        let side: AnyView = match self.side {
+            Side::Summary => self.summary.clone().into(),
+            Side::Ask => self.ask.clone().into(),
+        };
+        if is_narrow(window) {
             let page = page.child(self.render_tabs(cx));
-            let page = if self.summary_tab {
-                page.child(div().flex_1().min_h_0().w_full().child(self.summary.clone()))
-            } else {
-                page.child(self.render_transcript(cx))
-            };
+            let page = if self.side_tab { page.child(div().flex_1().min_h_0().w_full().child(side)) } else { page.child(self.render_transcript(cx)) };
             return page.child(self.render_player(cx)).into_any_element();
         }
         let page = page.child(self.render_transcript(cx)).child(self.render_player(cx));
         h_resizable("meeting-page")
             .child(resizable_panel().child(page))
-            .child(resizable_panel().size(px(340.0)).size_range(px(280.0)..px(520.0)).fixed().child(self.summary.clone()))
+            .child(resizable_panel().size(px(340.0)).size_range(px(280.0)..px(520.0)).fixed().child(side))
             .into_any_element()
     }
 }

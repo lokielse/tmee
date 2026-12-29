@@ -40,6 +40,25 @@ pub(crate) fn unwrapped(answer: &str) -> &str {
     }
 }
 
+/// The destination of citation links, before the citation's number.
+const CITE: &str = "](tmee://cite/";
+
+/// A resolved body without its citation links.
+pub(crate) fn without_citations(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(at) = rest.find(CITE) {
+        let (Some(open), Some(end)) = (rest[..at].rfind('['), rest[at..].find(')')) else {
+            out.push_str(&rest[..at + CITE.len()]);
+            rest = &rest[at + CITE.len()..];
+            continue;
+        };
+        out.push_str(rest[..open].trim_end_matches(' '));
+        rest = &rest[at + end + 1..];
+    }
+    out + rest
+}
+
 fn resolve_line(line: &str, segments: &[Segment], preset: AudioPreset, out: &mut String, cited: &mut Vec<Citation>) {
     let mut rest = line;
     while let Some(at) = rest.find(['`', '[', '【']) {
@@ -77,7 +96,7 @@ fn resolve_line(line: &str, segments: &[Segment], preset: AudioPreset, out: &mut
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push(' ');
             }
-            out.push_str(&format!("[{}](tmee://cite/{n})", timestamp(s.start_ms)));
+            out.push_str(&format!("[{}{CITE}{n})", timestamp(s.start_ms)));
             if cited.iter().all(|c| c.n as usize != n) {
                 cited.push(Citation { n: n as u32, start_ms: s.start_ms, speaker: s.speaker_label(preset).into(), text: s.text.clone() });
             }
@@ -171,6 +190,16 @@ mod tests {
         }
         assert_eq!(body("`a` [3]"), "`a` [2:00](tmee://cite/3)");
         assert_eq!(body("it's 5` tall [3]"), "it's 5` tall [2:00](tmee://cite/3)");
+    }
+
+    #[test]
+    fn citations_can_be_taken_out_again() {
+        for text in ["- Ship Monday [3]\n- Again [3][12], then [4].", "[3] first", "none", "a [link](https://a.b) stays [3]"] {
+            let resolved = body(text);
+            let plain = text.replace(" [3][12]", "").replace(" [3]", "").replace("[3] ", " ").replace(" [4]", "");
+            assert_eq!(without_citations(&resolved), plain, "{resolved}");
+        }
+        assert_eq!(without_citations("broken ](tmee://cite/3"), "broken ](tmee://cite/3");
     }
 
     #[test]
