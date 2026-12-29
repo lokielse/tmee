@@ -103,6 +103,7 @@ mod app {
             cx.set_activation_policy(ActivationPolicy::Accessory);
             library_window::install(cx);
             let mtm = MainThreadMarker::new().expect("gpui runs on the main thread");
+            let ai = Ai { backend: Arc::new(SystemAi), keys: Arc::new(Keychain) };
             let state = cx.new(|_| {
                 AppState::new(AppDeps {
                     library: lib.clone(),
@@ -110,9 +111,9 @@ mod app {
                     sources: Box::new(MacSourceFactory),
                     session_deps: Box::new(SessionDeps::default),
                     live: Arc::new(MacLiveFactory),
+                    ai: ai.clone(),
                 })
             });
-            let ai = Ai { backend: Arc::new(SystemAi), keys: Arc::new(Keychain) };
             let settings = state.read(cx).settings().clone();
             library_window::set_services(Services { live: state.read(cx).live_factory(), settings: settings.clone(), ai: ai.clone() }, cx);
             let lists = Arc::new(Mutex::new(Lists::default()));

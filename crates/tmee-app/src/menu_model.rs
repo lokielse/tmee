@@ -35,8 +35,13 @@ pub fn language_items(opts: &[LanguageOption], selected: &str) -> Vec<LangItem> 
 }
 
 /// "Translate To": like `language_items`, but only the user can download these languages.
-/// Languages the meeting's cannot be translated to are last, disabled.
-pub fn translation_items(opts: &[LanguageOption], selected: &str) -> Vec<LangItem> {
+/// Languages the meeting's cannot be translated to are last, disabled. When a provider translates
+/// (`by_provider`), what macOS has or supports does not matter: every language can be chosen.
+pub fn translation_items(opts: &[LanguageOption], selected: &str, by_provider: bool) -> Vec<LangItem> {
+    if by_provider {
+        let all: Vec<_> = opts.iter().map(|o| LanguageOption { status: LangStatus::Installed, ..o.clone() }).collect();
+        return items(&all, selected, "");
+    }
     items(opts, selected, " — download in System Settings")
 }
 

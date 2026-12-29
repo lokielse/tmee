@@ -8,13 +8,13 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tmee_capture::macos::translate::TRANSLATION_SETTINGS_URL;
 use tmee_model::MeetingId;
 
 use super::transcript_list::{LineStyle, ListSync, line_body, speaker_text_color};
 use crate::app_state::{RecorderStatus, format_elapsed};
 use crate::menu_action::MenuAction;
-use crate::transcript::{Line, LiveStatus, TranscriptModel};
+use crate::settings_window;
+use crate::transcript::{Line, LiveStatus, TranscriptModel, TranslationHint};
 
 /// The recording red (`systemRed`, dark variant), used for the dot in the sidebar and header.
 const RECORDING_RED: u32 = 0xFF453A;
@@ -187,7 +187,7 @@ impl LiveView {
     }
 
     /// Notes under the header once lines exist: live transcript failed, translation hint.
-    pub(super) fn render_notes(failed: Option<String>, hint: Option<String>, t: &Theme) -> Option<Div> {
+    pub(super) fn render_notes(failed: Option<String>, hint: Option<TranslationHint>, t: &Theme) -> Option<Div> {
         if failed.is_none() && hint.is_none() {
             return None;
         }
@@ -204,12 +204,12 @@ impl LiveView {
                 .when_some(failed, |d, f| d.child(f))
                 .when_some(hint, |d, h| {
                     d.child(
-                        h_flex().gap_2().child(div().min_w_0().child(h)).child(
+                        h_flex().gap_2().child(div().min_w_0().child(h.text)).child(
                             Button::new("translation-settings")
                                 .link()
                                 .xsmall()
                                 .label("Open Settings")
-                                .on_click(|_, _, cx| cx.open_url(TRANSLATION_SETTINGS_URL)),
+                                .on_click(move |_, _, cx| settings_window::fix_translation(h.by_provider, cx)),
                         ),
                     )
                 }),
@@ -329,7 +329,7 @@ impl Render for LiveView {
         let model = self.handle.model.read(cx);
         let empty = model.lines().is_empty();
         let status = model.status();
-        let hint = model.translation_hint().map(str::to_owned);
+        let hint = model.translation_hint();
         let failed = match &status {
             LiveStatus::Failed(reason) if !empty => Some(unavailable_copy(reason)),
             _ => None,

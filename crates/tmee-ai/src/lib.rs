@@ -17,6 +17,7 @@ mod prompt;
 mod provider;
 mod sse;
 mod summarize;
+mod translate;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +30,7 @@ pub use error::AiError;
 pub use prompt::{PROMPT_VERSION, SummaryInput, summary_request};
 pub use provider::{ApiKey, ProviderConfig, ProviderKind, build, default_base_url, list_models, normalize_base_url, presets, sends_key_in_clear};
 pub use summarize::{BUILT_IN_TEMPLATE, SummaryOptions, built_in_template, summarize};
+pub use translate::{ModelTranslator, TRANSLATE_PROMPT_VERSION, TranslateOptions};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {

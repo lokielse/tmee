@@ -46,6 +46,8 @@ pub struct AiSettings {
     pub summary_provider: Option<String>,
     /// The id of the provider that answers questions. `None`: the one that writes summaries.
     pub ask_provider: Option<String>,
+    /// The id of the provider that translates what is said. `None`: macOS does, on this Mac.
+    pub translation_provider: Option<String>,
     /// How others call the user; used to find their tasks.
     pub user_name: Option<String>,
     /// Summarize each meeting once its transcript is there. Off until the user turns it on.
@@ -66,6 +68,13 @@ impl AiSettings {
     pub fn ask_provider(&self) -> Option<&ProviderConfig> {
         let chosen = self.ask_provider.as_ref().and_then(|id| self.providers.iter().find(|p| p.id == *id));
         chosen.or_else(|| self.summary_provider())
+    }
+
+    /// The provider that translates instead of macOS. Never an agent: starting its program for
+    /// every sentence is too slow for captions.
+    pub fn translation_provider(&self) -> Option<&ProviderConfig> {
+        let id = self.translation_provider.as_ref()?;
+        self.providers.iter().find(|p| p.id == *id && p.cli.is_none())
     }
 }
 
@@ -164,6 +173,9 @@ pub fn default_settings_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use tmee_ai::ProviderKind;
+    use tmee_ai::cli::{AgentId, CliConfig};
+
     use super::*;
 
     #[test]
@@ -179,5 +191,20 @@ mod tests {
         // Settings written before questions existed.
         let old: AiSettings = serde_json::from_str(r#"{"summary_provider":"a"}"#).unwrap();
         assert_eq!(old.ask_provider, None);
+    }
+
+    #[test]
+    fn only_a_provider_with_an_api_translates() {
+        let api = ProviderConfig { id: "api".into(), ..tmee_ai::presets().remove(0) };
+        let agent = ProviderConfig { id: "agent".into(), kind: ProviderKind::Cli, cli: Some(CliConfig::new(AgentId::Claude)), ..api.clone() };
+        let mut ai = AiSettings { providers: vec![api, agent], summary_provider: Some("api".into()), ..AiSettings::default() };
+        assert_eq!(ai.translation_provider(), None, "macOS translates until a provider is chosen for it");
+        ai.translation_provider = Some("api".into());
+        assert_eq!(ai.translation_provider().map(|p| p.id.as_str()), Some("api"));
+        // An agent starts a program for every answer: too slow for a sentence of a caption.
+        ai.translation_provider = Some("agent".into());
+        assert_eq!(ai.translation_provider(), None);
+        ai.translation_provider = Some("gone".into());
+        assert_eq!(ai.translation_provider(), None);
     }
 }

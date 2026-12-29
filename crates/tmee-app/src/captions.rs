@@ -17,11 +17,11 @@ use gpui_kit::*;
 use objc2_app_kit::{NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameDarkAqua, NSView, NSWindowStyleMask};
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use tmee_capture::macos::notify::notify;
-use tmee_capture::macos::translate::TRANSLATION_SETTINGS_URL;
 use tmee_model::MeetingId;
 
 use crate::library_window::captions_changed;
 use crate::library_window::transcript_list::{LineStyle, ListSync, caption_lines, line_turn, speaker_color};
+use crate::settings_window;
 use crate::transcript::{LiveStatus, TranscriptModel};
 
 /// Finals shown while not hovered (partials come on top of these).
@@ -471,7 +471,7 @@ impl Render for CaptionsView {
         let model = self.model.read(cx);
         let status = model.status();
         let has_lines = !model.lines().is_empty();
-        let hint = model.translation_hint().map(str::to_owned);
+        let hint = model.translation_hint();
         let failed = matches!(status, LiveStatus::Failed(_));
         let body = if !has_lines {
             div().flex_1().min_h_0().flex().flex_col().justify_center().child(self.render_status(&status))
@@ -502,8 +502,8 @@ impl Render for CaptionsView {
                 d.child(
                     Self::note()
                         .text_color(WHITE.opacity(0.62))
-                        .child(div().min_w_0().child(hint))
-                        .child(Self::link("translation-settings", "Open Settings", |cx| cx.open_url(TRANSLATION_SETTINGS_URL))),
+                        .child(div().min_w_0().child(hint.text))
+                        .child(Self::link("translation-settings", "Open Settings", move |cx| settings_window::fix_translation(hint.by_provider, cx))),
                 )
             })
             .when_some(self.ended.clone(), |d, ended| {

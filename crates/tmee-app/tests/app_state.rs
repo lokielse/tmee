@@ -4,8 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tmee_ai::cli::{AgentModel, AgentStatus, CliConfig, SignIn};
+use tmee_ai::fake::FakeModel;
+use tmee_ai::{AiError, ApiKey, ProviderConfig, TextModel};
+use tmee_app::ai::{Ai, AiBackend};
 use tmee_app::app_state::{AppDeps, AppEvent, AppState, LiveFactory, MicDevice, RecorderStatus, SourceFactory};
-use tmee_app::settings::{CaptureTargetRef, Settings, StartView};
+use tmee_app::keychain::MemoryKeys;
+use tmee_app::settings::{AiSettings, CaptureTargetRef, Settings, StartView};
 use tmee_capture::caf::read_caf_info;
 use tmee_capture::source::{AudioSource, CaptureError, FakeAudioSource, VideoSource};
 use tmee_core::finalize::Encoder;
@@ -15,7 +20,29 @@ use tmee_core::session::SessionDeps;
 use tmee_model::fake::{FakeStt, FakeTranslator};
 use tmee_model::live::{SttEngine, SttUpdate, Translator};
 use tmee_model::{AudioPreset, TrackKind};
-use tmee_store::Library;
+use tmee_store::{FolderContext, Library};
+
+/// Every provider is this one model.
+struct OneModel(Arc<FakeModel>);
+
+impl AiBackend for OneModel {
+    fn agent_status(&self, _: &CliConfig) -> AgentStatus {
+        AgentStatus { program: None, sign_in: SignIn::Unknown }
+    }
+    fn agent_models(&self, _: &CliConfig) -> Vec<AgentModel> {
+        Vec::new()
+    }
+    fn list_models(&self, _: &ProviderConfig, _: Option<&ApiKey>) -> Result<Vec<String>, AiError> {
+        Ok(Vec::new())
+    }
+    fn build(&self, _: &ProviderConfig, _: Option<ApiKey>) -> Result<Arc<dyn TextModel>, AiError> {
+        Ok(self.0.clone())
+    }
+}
+
+fn one_model(model: &Arc<FakeModel>) -> Ai {
+    Ai { backend: Arc::new(OneModel(model.clone())), keys: Arc::new(MemoryKeys::default()) }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 enum Made {
@@ -103,13 +130,15 @@ struct Env {
     settings_path: PathBuf,
     factory: FakeFactory,
     live: FakeLive,
+    ai: Ai,
 }
 
 fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open(&dir.path().join("tmee.sqlite"), &dir.path().join("media")).unwrap();
     let settings_path = dir.path().join("settings.json");
-    Env { _dir: dir, lib, settings_path, factory: FakeFactory::default(), live: FakeLive::default() }
+    let ai = one_model(&Arc::new(FakeModel::answering(&["OK"])));
+    Env { _dir: dir, lib, settings_path, factory: FakeFactory::default(), live: FakeLive::default(), ai }
 }
 
 fn spoken(text: &str, start_s: f64) -> SttUpdate {
@@ -131,6 +160,7 @@ fn app_with(e: &Env, session_deps: Box<dyn Fn() -> SessionDeps>) -> AppState {
         sources: Box::new(e.factory.clone()),
         session_deps,
         live: Arc::new(e.live.clone()),
+        ai: e.ai.clone(),
     })
 }
 
@@ -505,6 +535,32 @@ fn recording_starts_live_pipeline_with_languages() {
     // Both tracks' streams run the script.
     let tracks: Vec<_> = e.lib.segments(&id).unwrap().into_iter().map(|s| s.track).collect();
     assert!(tracks.len() == 2 && tracks.contains(&TrackKind::Mic) && tracks.contains(&TrackKind::System), "tracks: {tracks:?}");
+}
+
+/// The provider chosen for translation gets every sentence, with what the folder says.
+#[test]
+fn a_chosen_provider_translates_the_recording() {
+    let mut e = env();
+    e.live.stt = Arc::new(FakeStt::new().script(vec![spoken("Hello everyone.", 0.0)]));
+    let model = Arc::new(FakeModel::answering(&["大家好。"]));
+    e.ai = one_model(&model);
+    let folder = e.lib.create_folder("Atlas").unwrap();
+    e.lib.set_folder_context(&folder, &FolderContext { brief: String::new(), glossary: "Priya: data lead".into(), template: None }).unwrap();
+    let mut app = app(&e);
+    app.set_folder(Some(folder)).unwrap();
+    let provider = tmee_ai::presets().into_iter().find(|p| p.id == "ollama").unwrap();
+    app.set_ai(AiSettings { translation_provider: Some(provider.id.clone()), providers: vec![provider], ..AiSettings::default() }).unwrap();
+    app.start_recording().unwrap();
+
+    let events = poll_until(&mut app, |evs| live_events(evs).iter().any(|l| matches!(l, LiveEvent::Translated { .. })));
+    assert!(live_events(&events).iter().any(|l| matches!(l, LiveEvent::Translated { text, .. } if text == "大家好。")), "events: {events:?}");
+    assert!(e.live.translators.lock().unwrap().is_empty(), "macOS does not translate as well");
+    let sent = model.requests.lock().unwrap()[0].clone();
+    assert!(sent.system.contains("from en-US to zh-Hans"), "{}", sent.system);
+    assert!(sent.user.contains("<glossary>\nPriya: data lead\n</glossary>") && sent.user.contains("Hello everyone."), "{}", sent.user);
+
+    app.stop().unwrap();
+    poll_until_settled(&mut app);
 }
 
 #[test]

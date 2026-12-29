@@ -166,7 +166,7 @@ impl SettingsView {
         let lists = self.lists.lock().unwrap_or_else(|p| p.into_inner());
         let options = lists.translation.as_ref().filter(|(from, _)| *from == s.meeting_language).map(|(_, l)| l.as_slice());
         let selected = if s.translation_enabled { state.user_language() } else { String::new() };
-        languages(options, translation_items(options.unwrap_or_default(), &selected))
+        languages(options, translation_items(options.unwrap_or_default(), &selected, s.ai.translation_provider().is_some()))
     }
 
     // ---- rendering ----

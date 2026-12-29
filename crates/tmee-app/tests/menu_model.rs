@@ -32,16 +32,25 @@ fn language_items_mark_downloadable_and_disable_unsupported() {
             item("en", "English", false, false),
         ]
     );
-    assert_eq!(translation_items(&options(), "")[2], item("de", "German — download in System Settings", true, false));
+    assert_eq!(translation_items(&options(), "", false)[2], item("de", "German — download in System Settings", true, false));
 }
 
 #[test]
 fn selected_language_is_checked() {
     let checked = |items: Vec<LangItem>| items.into_iter().filter(|i| i.checked).collect::<Vec<_>>();
     assert_eq!(checked(language_items(&options(), "ja")), vec![item("ja", "Japanese", true, true)]);
-    assert_eq!(checked(translation_items(&options(), "de")), vec![item("de", "German — download in System Settings", true, true)]);
+    assert_eq!(checked(translation_items(&options(), "de", false)), vec![item("de", "German — download in System Settings", true, true)]);
     // Same language as the meeting: still shown as the choice.
-    assert_eq!(checked(translation_items(&options(), "en")), vec![item("en", "English", false, true)]);
+    assert_eq!(checked(translation_items(&options(), "en", false)), vec![item("en", "English", false, true)]);
+}
+
+/// What macOS has downloaded or supports says nothing about a provider.
+#[test]
+fn a_provider_translates_to_every_language_without_a_download() {
+    assert_eq!(
+        translation_items(&options(), "de", true),
+        vec![item("zh-Hans", "Chinese, Simplified", true, false), item("en", "English", true, false), item("de", "German", true, true), item("ja", "Japanese", true, false)]
+    );
 }
 
 #[test]

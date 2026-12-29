@@ -23,6 +23,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tmee_ai::cli::{AgentId, AgentStatus, CliConfig, spec, specs};
 use tmee_ai::{ApiKey, ProviderConfig, ProviderKind, presets};
+use tmee_capture::macos::translate::TRANSLATION_SETTINGS_URL;
 use tmee_store::Library;
 
 use self::providers::{EditorEvent, Line, ProviderEditor, agent_line, api_line, choice_label};
@@ -68,6 +69,22 @@ impl Global for Deps {}
 
 /// The choice of the provider that answers questions while none is chosen for that.
 const SAME_AS_SUMMARIES: &str = "Same as summaries";
+/// What translates until a provider is chosen for it.
+const TRANSLATION_BY_MAC: &str = "macOS · on this Mac";
+
+/// The providers that are quick enough to translate what is being said: an agent starts a
+/// program for every answer.
+fn translators(ai: &AiSettings) -> Vec<&ProviderConfig> {
+    ai.providers.iter().filter(|p| p.cli.is_none()).collect()
+}
+
+/// Where the sentences of a meeting go to be translated.
+fn translation_note(ai: &AiSettings) -> String {
+    match ai.translation_provider() {
+        Some(p) => format!("Sends each sentence to {} as it is said, with the folder's brief and glossary.", p.name),
+        None => "Translates on this Mac, with the languages downloaded in System Settings.".into(),
+    }
+}
 
 pub fn install(deps: Deps, cx: &mut App) {
     cx.set_global(deps);
@@ -176,6 +193,17 @@ pub fn open(tab: Tab, cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// Opens where a translation problem is fixed: the AI tab when a provider translates, else the
+/// translation languages of macOS.
+pub fn fix_translation(by_provider: bool, cx: &mut App) {
+    if by_provider {
+        // A click arrives inside its window's own update.
+        cx.defer(|cx| open(Tab::Ai, cx));
+    } else {
+        cx.open_url(TRANSLATION_SETTINGS_URL);
+    }
 }
 
 /// What the window shows below its tabs.
@@ -410,6 +438,8 @@ impl SettingsView {
                 ai.summary_provider.take_if(|p| *p == id);
                 // Questions go where summaries go again, as their picker then says.
                 ai.ask_provider.take_if(|p| *p == id);
+                // Kept, a provider added later with this name would get every sentence unasked.
+                ai.translation_provider.take_if(|p| *p == id);
             },
             cx,
         );
@@ -462,6 +492,25 @@ impl SettingsView {
             }
             menu
         });
+        let this = cx.entity().downgrade();
+        let choices: Vec<ProviderConfig> = translators(&ai).into_iter().cloned().collect();
+        let translating = ai.translation_provider().map(|p| p.id.clone());
+        let translating_label = ai.translation_provider().map_or_else(|| TRANSLATION_BY_MAC.into(), choice_label);
+        let translation_picker =
+            Button::new("translation-provider").outline().small().label(translating_label).dropdown_caret(true).disabled(choices.is_empty()).dropdown_menu(move |mut menu, _, _| {
+                let choose = |id: Option<String>| {
+                    let this = this.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        let id = id.clone();
+                        let _ = this.update(cx, |v, cx| v.change(|ai| ai.translation_provider = id, cx));
+                    }
+                };
+                menu = menu.item(PopupMenuItem::new(TRANSLATION_BY_MAC).checked(translating.is_none()).on_click(choose(None))).separator();
+                for p in &choices {
+                    menu = menu.item(PopupMenuItem::new(choice_label(p)).checked(translating.as_ref() == Some(&p.id)).on_click(choose(Some(p.id.clone()))));
+                }
+                menu
+            });
         let automatic = match &chosen {
             Some(p) => format!("Sends each transcript to {}.", p.name),
             None => "Choose a provider first.".into(),
@@ -473,6 +522,7 @@ impl SettingsView {
             .child(field("Your name", cx).child(column().child(Input::new(&self.user_name).small()).child(hint("Used to find your tasks.", cx))))
             .child(field("Summaries use", cx).child(div().flex().child(picker)))
             .child(field("Questions use", cx).child(div().flex().child(ask_picker)))
+            .child(field("Translation uses", cx).child(column().child(div().flex().child(translation_picker)).child(hint(translation_note(&ai), cx))))
             .child(
                 field("Automatic", cx).child(
                     column()

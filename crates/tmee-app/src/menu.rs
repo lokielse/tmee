@@ -287,7 +287,8 @@ impl MenuTarget {
         let mut v = vec![self.item("Off", MenuAction::SetTranslation(false), true, !on), NSMenuItem::separatorItem(self.mtm())];
         // Which languages are available depends on the meeting language.
         let languages = lists.translation.as_ref().filter(|(from, _)| *from == m.settings.meeting_language).map(|(_, l)| l.as_slice());
-        let items = translation_items(languages.unwrap_or_default(), if on { &m.user_language } else { "" });
+        let by_provider = m.settings.ai.translation_provider().is_some();
+        let items = translation_items(languages.unwrap_or_default(), if on { &m.user_language } else { "" }, by_provider);
         v.extend(self.language_menu(items, languages, |id| MenuAction::SetUserLanguage(Some(id))));
         v
     }

@@ -7,7 +7,8 @@
 **Follow the conversation in your language. Replay the decisions later.**
 
 A free, open-source **meeting recorder for macOS** with live bilingual captions, optional screen
-recording and AI summaries linked to the original audio. Transcription and translation run on your Mac.
+recording and AI summaries linked to the original audio. Transcription and translation run on your Mac
+unless you choose an AI provider for them.
 
 [![Download for macOS](https://img.shields.io/github/v/release/lokielse/tmee?label=Download&logo=apple&color=e34432)](https://github.com/lokielse/tmee/releases/latest)
 ![macOS 26+](https://img.shields.io/badge/macOS-26%2B-black?logo=apple)
@@ -137,6 +138,21 @@ Open Settings (⌘,) → AI and click **Add**.
 
 The base URL of every provider can be changed, for example to use a gateway.
 
+### Translate with a provider
+
+macOS translates on your Mac, one sentence at a time. **Translation uses**, in the same settings,
+gives the captions to one of your API key providers instead. The model reads the folder's brief and
+glossary and the last few sentences with each new one, so names and technical terms come out the way
+your team writes them, and every language can be chosen without a download.
+
+Each sentence is one request while people talk: choose a small, fast model. Ollama and LM Studio
+keep the translation on your Mac. Agents are not offered, because starting one for every sentence is
+too slow for captions.
+
+If the provider stops answering, the captions go on with the original text and Tmee says why. The
+sentences it missed are translated when you open the meeting afterwards. Tmee does not go back to
+macOS by itself.
+
 ### What leaves your Mac?
 
 Only the text of the transcript is sent, together with the title, your name and the folder's
@@ -144,6 +160,10 @@ settings, and only to the provider you chose: when you press Summarize, when you
 after each meeting if you turn automatic summaries on (they are off by default). A question is sent
 with the last three questions about that meeting and their answers. Questions go to the provider of
 summaries unless you choose another one for them. Tmee never switches to another provider by itself.
+
+A provider you chose for translation gets every sentence of a recording as it is said, with the
+folder's brief and glossary and the four sentences before it with their translations. It gets
+nothing while translation is off, or while macOS translates.
 
 API keys are kept in the macOS Keychain. If you build Tmee yourself, macOS may ask for access to them
 again after each build, because the app's signature changes.

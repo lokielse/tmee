@@ -41,6 +41,8 @@ pub struct LiveUi {
     /// Told once per recording.
     stt_failure_told: bool,
     translation_told: bool,
+    /// A provider translates the recording instead of macOS.
+    translated_by_provider: bool,
 }
 
 impl LiveUi {
@@ -53,6 +55,7 @@ impl LiveUi {
             meeting: None,
             stt_failure_told: false,
             translation_told: false,
+            translated_by_provider: false,
         }
     }
 
@@ -91,8 +94,11 @@ impl LiveUi {
 
     fn started(&mut self, meeting: MeetingId, cx: &mut App) {
         let settings = self.state.read(cx).settings().clone();
+        // As `AppState` chose when the recording started.
+        let by_provider = settings.ai.translation_provider().is_some();
+        self.translated_by_provider = by_provider;
         self.transcript = cx.new(|_| {
-            let mut m = TranscriptModel::new(settings.preset);
+            let mut m = TranscriptModel::new(settings.preset).translated_by_provider(by_provider);
             if !settings.live_transcript {
                 m.apply(&LiveEvent::SttFailed { track: None, reason: LIVE_OFF.into() });
             }
@@ -138,7 +144,9 @@ impl LiveUi {
                 }
                 LiveEvent::TranslationUnavailable(hint) if !std::mem::replace(&mut self.translation_told, true) => {
                     let body = format!("Live translation isn't available, so captions show the original only. {hint}");
-                    notices.push(Notice { id: "translation-unavailable", body, url: Some(TRANSLATION_SETTINGS_URL) });
+                    // A click opens where a language is downloaded; a provider is fixed in Tmee.
+                    let url = (!self.translated_by_provider).then_some(TRANSLATION_SETTINGS_URL);
+                    notices.push(Notice { id: "translation-unavailable", body, url });
                 }
                 _ => {}
             }
@@ -207,13 +215,13 @@ mod tests {
     use tmee_model::{AudioPreset, MeetingId, TrackKind};
     use tmee_store::Library;
 
-    use super::LiveUi;
+    use super::{LiveUi, TRANSLATION_SETTINGS_URL};
     use crate::app_state::{AppDeps, AppEvent, AppState, LiveFactory, MicDevice, SourceFactory};
     use crate::captions::{self, Ended};
     use crate::library_window::{self, Route, shown_route};
     use crate::menu_action::MenuAction;
-    use crate::settings::{CaptureTargetRef, StartView};
-    use crate::transcript::LiveStatus;
+    use crate::settings::{AiSettings, CaptureTargetRef, StartView};
+    use crate::transcript::{LiveStatus, TranslationHint};
 
     struct Fakes;
 
@@ -268,6 +276,7 @@ mod tests {
                 SessionDeps { encoder: None, disk_free: Box::new(move |_: &Path| free.load(Ordering::Relaxed)), ..SessionDeps::default() }
             }),
             live: Arc::new(Fakes),
+            ai: crate::ai::test_support::ai(&Arc::default()),
         };
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -454,6 +463,34 @@ mod tests {
         let mut e = env(StartView::MenuBarOnly, cx);
         e.start(cx);
         cx.update(|cx| assert!(!captions::is_open(cx) && cx.windows().is_empty()));
+        e.stop(cx);
+    }
+
+    /// A language to download is fixed in the settings of macOS; a provider in Tmee's.
+    #[gpui_kit::test]
+    fn a_translation_problem_points_to_where_it_is_fixed(cx: &mut TestAppContext) {
+        let mut e = env(StartView::MenuBarOnly, cx);
+        let problem = |text: &str| AppEvent::Live(LiveEvent::TranslationUnavailable(text.into()));
+        e.start(cx);
+        cx.update(|cx| {
+            let notices = e.ui.apply(&[problem("Download German")], cx);
+            assert_eq!(notices[0].url, Some(TRANSLATION_SETTINGS_URL));
+            let hint = e.ui.transcript().read(cx).translation_hint();
+            assert_eq!(hint, Some(TranslationHint { text: "Download German".into(), by_provider: false }));
+        });
+        e.stop(cx);
+
+        let provider = tmee_ai::presets().into_iter().find(|p| p.id == "ollama").unwrap();
+        let ai = AiSettings { translation_provider: Some(provider.id.clone()), providers: vec![provider], ..AiSettings::default() };
+        cx.update(|cx| e.state.update(cx, |s, _| s.set_ai(ai)).unwrap());
+        e.start(cx);
+        cx.update(|cx| {
+            let notices = e.ui.apply(&[problem("Ollama can't be reached.")], cx);
+            assert_eq!((notices[0].id, notices[0].url), ("translation-unavailable", None));
+            assert!(notices[0].body.ends_with("Ollama can't be reached."), "{}", notices[0].body);
+            let hint = e.ui.transcript().read(cx).translation_hint();
+            assert_eq!(hint, Some(TranslationHint { text: "Ollama can't be reached.".into(), by_provider: true }));
+        });
         e.stop(cx);
     }
 
