@@ -29,6 +29,7 @@ use super::folder_settings;
 use super::live_view::{LiveHandle, LiveView, status_glyph, status_text};
 use super::meeting_jobs::{self, Services};
 use super::meeting_view::{Back, MeetingView, OpenPlayer, open_player};
+use super::ask_jobs;
 use super::summary_jobs;
 use super::{FolderSection, LibraryModel, MeetingRow, Route, route_for_row};
 use crate::app_state::RecorderStatus;
@@ -773,6 +774,7 @@ impl LibraryView {
             "Its recordings are removed from this Mac.",
             move |v, cx| {
                 summary_jobs::cancel(&id, cx);
+                ask_jobs::cancel(&id, cx);
                 let r = v.lib.delete_meeting(&id);
                 let r = v.changed("delete the meeting", r, cx);
                 v.report(r, cx);
@@ -1194,6 +1196,7 @@ mod tests {
     use tmee_store::Library;
 
     use super::super::meeting_view::test_support::{Players, add_lines, library, meeting, services};
+    use super::super::ask_jobs;
     use super::super::summary_jobs;
     use super::{FolderAction, LibraryView, Route, captions, folder_actions, install, only_captions};
     use crate::transcript::TranscriptModel;
@@ -1388,20 +1391,23 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn deleting_the_meeting_cancels_its_job(cx: &mut TestAppContext) {
+    fn deleting_the_meeting_cancels_its_jobs(cx: &mut TestAppContext) {
         let (_d, lib) = library();
         let id = meeting(&lib, MeetingStatus::Ready);
         add_lines(&lib, &id, 1);
         cx.update(|cx| cx.set_global(services(&Arc::default())));
         let (view, cx) = window(cx, &lib, &Arc::default());
-        // Without a provider the job fails at once, which is a state to forget too.
+        // Without a provider the jobs fail at once, which is a state to forget too.
         cx.update(|_, cx| summary_jobs::start(&lib, &id, None, cx));
+        cx.update(|_, cx| ask_jobs::start(&lib, &id, "Why?", cx));
         assert!(cx.update(|_, cx| summary_jobs::state(&id, cx)).is_some());
+        assert!(cx.update(|_, cx| ask_jobs::asked(&id, cx)).is_some());
         cx.update(|window, cx| view.update(cx, |v, cx| v.delete_meeting(id.clone(), "Sync".into(), window, cx)));
         cx.run_until_parked();
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert!(lib.meeting(&id).is_err());
         assert_eq!(cx.update(|_, cx| summary_jobs::state(&id, cx)), None);
+        assert_eq!(cx.update(|_, cx| ask_jobs::asked(&id, cx)), None);
     }
 }

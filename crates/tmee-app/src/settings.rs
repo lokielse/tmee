@@ -44,6 +44,8 @@ pub struct AiSettings {
     pub providers: Vec<ProviderConfig>,
     /// The id of the provider that writes summaries.
     pub summary_provider: Option<String>,
+    /// The id of the provider that answers questions. `None`: the one that writes summaries.
+    pub ask_provider: Option<String>,
     /// How others call the user; used to find their tasks.
     pub user_name: Option<String>,
     /// Summarize each meeting once its transcript is there. Off until the user turns it on.
@@ -57,6 +59,13 @@ impl AiSettings {
     pub fn summary_provider(&self) -> Option<&ProviderConfig> {
         let id = self.summary_provider.as_ref()?;
         self.providers.iter().find(|p| p.id == *id)
+    }
+
+    /// What answers questions about meetings: the provider chosen for that, else the one of
+    /// summaries.
+    pub fn ask_provider(&self) -> Option<&ProviderConfig> {
+        let chosen = self.ask_provider.as_ref().and_then(|id| self.providers.iter().find(|p| p.id == *id));
+        chosen.or_else(|| self.summary_provider())
     }
 }
 
@@ -151,4 +160,24 @@ impl Settings {
 /// `~/Library/Application Support/Tmee/settings.json`
 pub fn default_settings_path() -> Option<PathBuf> {
     tmee_store::default_db_path().ok()?.parent().map(|d| d.join("settings.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn questions_go_where_summaries_go_unless_another_provider_is_chosen() {
+        let provider = |id: &str| ProviderConfig { id: id.into(), ..tmee_ai::presets().remove(0) };
+        let mut ai = AiSettings { providers: vec![provider("a"), provider("b")], ..AiSettings::default() };
+        assert_eq!(ai.ask_provider(), None, "nothing is chosen at all");
+        ai.summary_provider = Some("a".into());
+        assert_eq!(ai.ask_provider().map(|p| p.id.as_str()), Some("a"));
+        ai.ask_provider = Some("b".into());
+        assert_eq!(ai.ask_provider().map(|p| p.id.as_str()), Some("b"));
+        assert_eq!(ai.summary_provider().map(|p| p.id.as_str()), Some("a"));
+        // Settings written before questions existed.
+        let old: AiSettings = serde_json::from_str(r#"{"summary_provider":"a"}"#).unwrap();
+        assert_eq!(old.ask_provider, None);
+    }
 }

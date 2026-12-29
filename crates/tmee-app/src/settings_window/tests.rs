@@ -213,6 +213,21 @@ fn removing_a_provider_deletes_its_key_and_the_choice(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn removing_the_provider_of_answers_leaves_them_to_the_one_of_summaries(cx: &mut TestAppContext) {
+    let (t, view, cx) = window(cx, FakeAi::default());
+    save(&add_agent(&view, AgentId::Claude, cx), cx);
+    let e = add(&view, "ollama", cx);
+    fill(&e, In::Model, "llama", cx);
+    save(&e, cx);
+    view.update(cx, |v, cx| v.change(|ai| ai.ask_provider = Some("ollama".into()), cx));
+    assert_eq!(settings(&t, cx).ask_provider().map(|p| p.id.clone()).as_deref(), Some("ollama"));
+    view.update(cx, |v, cx| v.remove_provider("ollama".into(), cx));
+    cx.run_until_parked();
+    let ai = settings(&t, cx);
+    assert_eq!((ai.ask_provider.as_deref(), ai.ask_provider().map(|p| p.id.as_str())), (None, Some("claude")));
+}
+
+#[gpui_kit::test]
 fn a_saved_key_is_never_shown(cx: &mut TestAppContext) {
     let (t, view, cx) = window(cx, FakeAi::default());
     let e = add(&view, "anthropic", cx);

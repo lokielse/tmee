@@ -204,6 +204,7 @@ mod app {
                     eprintln!("tmee: stop on quit failed: {e}");
                 }
                 library_window::stop_summaries(cx);
+                library_window::stop_answers(cx);
                 // CLI agents run on their own when Tmee is gone; this is enough to end them.
                 cx.background_executor().timer(Duration::from_millis(100))
             })
@@ -584,6 +585,7 @@ mod app {
                     self.quit_requested.get_or_insert_with(Instant::now);
                     self.start_after_recovery = false;
                     library_window::stop_summaries(cx);
+                    library_window::stop_answers(cx);
                     match self.stop(cx) {
                         Err(tmee_app::app_state::Error::NotRecording) => Ok(()),
                         Err(e) => {

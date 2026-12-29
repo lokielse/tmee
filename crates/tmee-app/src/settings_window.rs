@@ -44,6 +44,9 @@ struct Deps {
 
 impl Global for Deps {}
 
+/// The choice of the provider that answers questions while none is chosen for that.
+const SAME_AS_SUMMARIES: &str = "Same as summaries";
+
 pub fn install(state: Entity<AppState>, ai: Ai, cx: &mut App) {
     cx.set_global(Deps { state, ai });
 }
@@ -316,6 +319,8 @@ impl SettingsView {
                 ai.saved_keys.remove(&id);
                 // Nothing takes its place by itself: that would send transcripts somewhere else.
                 ai.summary_provider.take_if(|p| *p == id);
+                // Questions go where summaries go again, as their picker then says.
+                ai.ask_provider.take_if(|p| *p == id);
             },
             cx,
         );
@@ -352,6 +357,22 @@ impl SettingsView {
             }
             menu
         });
+        let (this, choices, asking) = (cx.entity().downgrade(), ai.providers.clone(), ai.ask_provider.clone());
+        let asking_label = ai.ask_provider.as_ref().and_then(|id| ai.providers.iter().find(|p| p.id == *id)).map_or_else(|| SAME_AS_SUMMARIES.into(), choice_label);
+        let ask_picker = Button::new("ask-provider").outline().small().label(asking_label).dropdown_caret(true).disabled(choices.is_empty()).dropdown_menu(move |mut menu, _, _| {
+            let choose = |id: Option<String>| {
+                let this = this.clone();
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    let id = id.clone();
+                    let _ = this.update(cx, |v, cx| v.change(|ai| ai.ask_provider = id, cx));
+                }
+            };
+            menu = menu.item(PopupMenuItem::new(SAME_AS_SUMMARIES).checked(asking.is_none()).on_click(choose(None))).separator();
+            for p in &choices {
+                menu = menu.item(PopupMenuItem::new(choice_label(p)).checked(asking.as_ref() == Some(&p.id)).on_click(choose(Some(p.id.clone()))));
+            }
+            menu
+        });
         let automatic = match &chosen {
             Some(p) => format!("Sends each transcript to {}.", p.name),
             None => "Choose a provider first.".into(),
@@ -362,6 +383,7 @@ impl SettingsView {
             .gap_4()
             .child(field("Your name", cx).child(column().child(Input::new(&self.user_name).small()).child(hint("Used to find your tasks.", cx))))
             .child(field("Summaries use", cx).child(div().flex().child(picker)))
+            .child(field("Questions use", cx).child(div().flex().child(ask_picker)))
             .child(
                 field("Automatic", cx).child(
                     column()

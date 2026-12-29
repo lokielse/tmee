@@ -3,7 +3,7 @@ use tmee_model::FolderId;
 
 use crate::{Error, Result};
 
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 
 const V1: &str = "
 CREATE TABLE folders (
@@ -74,6 +74,21 @@ CREATE TABLE summaries (
 );
 ";
 
+const V5: &str = "
+CREATE TABLE answers (
+    id TEXT PRIMARY KEY,
+    meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    question TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_version INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    citations TEXT NOT NULL
+);
+CREATE INDEX answers_meeting ON answers(meeting_id, created_at);
+";
+
 /// Configures the connection, migrates the schema, seeds the Inbox and returns its id.
 pub fn init(conn: &mut Connection) -> Result<FolderId> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -124,6 +139,12 @@ pub fn init(conn: &mut Connection) -> Result<FolderId> {
             END;
         ")?;
         tx.pragma_update(None, "user_version", 4)?;
+        tx.commit()?;
+    }
+    if version < 5 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(V5)?;
+        tx.pragma_update(None, "user_version", 5)?;
         tx.commit()?;
     }
     let existing: Option<String> =

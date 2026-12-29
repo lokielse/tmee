@@ -5,8 +5,6 @@
 //! take minutes; at most `MAX_RUNNING` run at once and the others wait in line.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use gpui_kit::*;
 use tmee_ai::{AiError, Cancel, SummaryOptions, summarize};
@@ -14,11 +12,10 @@ use tmee_model::{MeetingId, TemplateId};
 use tmee_store::{Library, Summary};
 
 use super::meeting_jobs::Services;
+use super::model_stream::stream;
 use super::view::is_shown;
 
 const MAX_RUNNING: usize = 2;
-/// How often written text reaches the page.
-const POLL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SummaryState {
@@ -161,32 +158,22 @@ fn run(id: MeetingId, cx: &mut App) {
         template: job.template.clone(),
     };
     let (seq, lib, cancel) = (job.seq, job.lib.clone(), job.cancel.clone());
-    let text = Arc::new(Mutex::new(String::new()));
-    let worker = std::thread::spawn({
-        let (id, text) = (id.clone(), text.clone());
-        move || {
-            let model = services.ai.model(&provider)?;
-            summarize(&lib, &id, &*model, &options, &cancel, &mut |t| text.lock().unwrap().push_str(t))
-        }
-    });
     all.running += 1;
-    cx.spawn(async move |cx| {
-        let mut shown = 0;
-        while !worker.is_finished() {
-            cx.background_executor().timer(POLL).await;
-            let now = {
-                let text = text.lock().unwrap();
-                (text.len() > shown).then(|| text.clone())
-            };
-            if let Some(now) = now {
-                shown = now.len();
-                cx.update(|cx| set_text(&id, seq, now, cx));
-            }
+    let work = {
+        let id = id.clone();
+        move |on_text: &mut dyn FnMut(&str)| {
+            let model = services.ai.model(&provider)?;
+            summarize(&lib, &id, &*model, &options, &cancel, on_text)
         }
-        let result = worker.join().unwrap_or_else(|_| Err(AiError::Failed("Something went wrong while summarizing.".into())));
-        cx.update(|cx| finish(&id, seq, result, cx));
-    })
-    .detach();
+    };
+    let written = id.clone();
+    stream(
+        work,
+        "Something went wrong while summarizing.",
+        move |text, cx| set_text(&written, seq, text, cx),
+        move |result, cx| finish(&id, seq, result, cx),
+        cx,
+    );
 }
 
 fn set_text(id: &MeetingId, seq: u64, text: String, cx: &mut App) {

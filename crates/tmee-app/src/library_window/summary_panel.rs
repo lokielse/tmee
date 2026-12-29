@@ -9,25 +9,22 @@ use std::collections::HashSet;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::text::{TextView, TextViewStyle};
-use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tmee_ai::{AiError, ProviderConfig, built_in_template};
 use tmee_model::live::Segment;
 use tmee_model::{MeetingId, TemplateId};
-use tmee_store::{Citation, Library, Summary, Template};
+use tmee_store::{Library, Summary, Template};
 
+use super::cited_text::{PlayFrom, cited_text};
 use super::meeting_jobs::{Services, Work, is_finishing, running};
+use super::meeting_view::{ShowSide, Side, side_title};
 use super::started_at_label;
 use super::summary_jobs::{self, SummaryJobs, SummaryState};
-use super::transcript_list::speaker_text_color;
 use crate::ai::destination;
 use crate::settings_window::{self, Tab};
-
-/// A citation was clicked: play from here, in media milliseconds.
-pub(super) struct PlayFrom(pub i64);
 
 pub(super) struct SummaryPanel {
     id: MeetingId,
@@ -48,6 +45,19 @@ pub(super) struct SummaryPanel {
 }
 
 impl EventEmitter<PlayFrom> for SummaryPanel {}
+impl EventEmitter<ShowSide> for SummaryPanel {}
+
+/// Why a model has nothing to read (yet).
+pub(super) fn no_transcript(id: &MeetingId, has_transcript: bool, saving: bool, cx: &App) -> Option<&'static str> {
+    let transcribing = matches!(running(id, cx), Some(Work::Preparing | Work::Transcribing | Work::Refining | Work::Separating | Work::Restoring));
+    if transcribing || saving || is_finishing(id, cx) {
+        Some("Waiting for the transcript…")
+    } else if !has_transcript {
+        Some("Transcribe this recording first.")
+    } else {
+        None
+    }
+}
 
 impl SummaryPanel {
     pub fn new(id: MeetingId, lib: Library, cx: &mut Context<Self>) -> Self {
@@ -113,14 +123,7 @@ impl SummaryPanel {
 
     /// Why there is nothing to summarize (yet).
     fn blocked(&self, cx: &App) -> Option<&'static str> {
-        let transcribing = matches!(running(&self.id, cx), Some(Work::Preparing | Work::Transcribing | Work::Refining | Work::Separating | Work::Restoring));
-        if transcribing || self.saving || is_finishing(&self.id, cx) {
-            Some("Waiting for the transcript…")
-        } else if !self.has_transcript {
-            Some("Transcribe this recording first.")
-        } else {
-            None
-        }
+        no_transcript(&self.id, self.has_transcript, self.saving, cx)
     }
 
     fn can_start(&self, cx: &App) -> bool {
@@ -133,17 +136,12 @@ impl SummaryPanel {
         }
     }
 
-    fn follow_link(&self, url: &str, cx: &mut Context<Self>) {
-        if let Some(c) = self.summary().and_then(|s| citation(s, url)) {
-            cx.emit(PlayFrom(c.start_ms));
-        }
-    }
-
     // ---- rendering ----
 
-    fn render_header(&self, state: Option<&SummaryState>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_header(&self, state: Option<&SummaryState>, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let writing = matches!(state, Some(SummaryState::Waiting | SummaryState::Writing(_)));
         let this = cx.weak_entity();
+        let title = side_title(Side::Summary, window, cx.listener(|_, side: &Side, _, cx| cx.emit(ShowSide(*side))));
         let has_menu = !self.summaries.is_empty() || self.can_start(cx);
         h_flex()
             .flex_none()
@@ -153,7 +151,7 @@ impl SummaryPanel {
             .pr_2()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Summary"))
+            .child(title)
             .when(writing, |d| {
                 d.child(
                     div().debug_selector(|| "stop-summary".into()).child(
@@ -261,57 +259,35 @@ impl SummaryPanel {
     }
 
     fn render_text(&self, id: SharedString, text: SharedString, cx: &mut Context<Self>) -> TextView {
-        let (click, hover) = (cx.weak_entity(), cx.weak_entity());
-        TextView::markdown(id, text)
-            .style(TextViewStyle::default().paragraph_gap(rems(0.5)).heading_font_size(|_, _| px(13.0)))
-            .selectable(true)
-            .text_sm()
-            .link(|link, _| link.url.starts_with(CITE).then(|| link.clone()))
-            .image_source(|_| ImageSource::Resource(Resource::Embedded(SharedString::default())))
-            .on_link_click(move |url, _, _, cx| {
-                let _ = click.update(cx, |p, cx| p.follow_link(url, cx));
-            })
-            .link_tooltip(move |url, window, cx| {
-                let cited = hover.upgrade().and_then(|p| p.read(cx).summary().and_then(|s| citation(s, url).cloned()));
-                Tooltip::element(move |_, cx| quote(cited.as_ref(), cx)).build(window, cx)
-            })
+        let (shown, clicked) = (cx.weak_entity(), cx.weak_entity());
+        cited_text(
+            id,
+            text,
+            move |n, cx| shown.upgrade()?.read(cx).summary()?.citations.iter().find(|c| c.n == n).cloned(),
+            move |ms, cx| {
+                let _ = clicked.update(cx, |_, cx| cx.emit(PlayFrom(ms)));
+            },
+        )
     }
 }
 
-/// The destination of citation links, before the citation's number.
-const CITE: &str = "tmee://cite/";
-
-fn citation<'a>(s: &'a Summary, url: &str) -> Option<&'a Citation> {
-    let n: u32 = url.strip_prefix(CITE)?.parse().ok()?;
-    s.citations.iter().find(|c| c.n == n)
-}
-
-/// Who said what a citation points to.
-fn quote(c: Option<&Citation>, cx: &App) -> Div {
-    let dark = cx.theme().mode.is_dark();
-    v_flex().max_w(px(280.0)).py_1().gap_0p5().text_xs().when_some(c, |d, c| {
-        d.child(div().font_weight(FontWeight::SEMIBOLD).text_color(speaker_text_color(&c.speaker, dark)).child(c.speaker.clone()))
-            .child(c.text.clone())
-    })
-}
-
-fn open_settings(cx: &mut App) {
+pub(super) fn open_settings(cx: &mut App) {
     // The click arrives inside this window's own update.
     cx.defer(|cx| settings_window::open(Tab::Ai, cx));
 }
 
-fn centered() -> Div {
+pub(super) fn centered() -> Div {
     v_flex().flex_1().items_center().justify_center().gap_3().px_8().pb_8().text_sm().text_center()
 }
 
 impl Render for SummaryPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = summary_jobs::state(&self.id, cx);
         let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
         let footer = |text: SharedString| div().flex_none().px_4().py_2().border_t_1().border_color(border).text_xs().text_color(muted).child(text);
         let scroll = |id: &'static str| div().id(id).flex_1().min_h_0().overflow_y_scroll().px_4().py_3();
         let waiting = |label: SharedString| centered().text_color(muted).child(h_flex().gap_2().child(Spinner::new().xsmall()).child(label));
-        let page = v_flex().size_full().min_w_0().child(self.render_header(state.as_ref(), cx));
+        let page = v_flex().size_full().min_w_0().child(self.render_header(state.as_ref(), window, cx));
 
         let failure = match &state {
             Some(SummaryState::Waiting) => return page.child(waiting("Waiting for other summaries…".into())),
@@ -542,8 +518,9 @@ mod tests {
         cx.simulate_resize(size(px(780.0), px(520.0)));
         cx.run_until_parked();
         assert!(cx.debug_bounds("summarize").is_none() && cx.debug_bounds("transcript").is_some());
+        // The middle one of the three tabs.
         let tabs = cx.debug_bounds("page-tabs").unwrap();
-        cx.simulate_click(point(tabs.right() - px(20.0), tabs.center().y), Modifiers::default());
+        cx.simulate_click(tabs.center(), Modifiers::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("summarize").is_some() && cx.debug_bounds("transcript").is_none());
     }
