@@ -1,9 +1,12 @@
 //! Local, opt-in second pass on finalized recordings. All offsets are on the media timeline.
 use std::path::Path;
 use std::process::Command;
+use tmee_ai::Cancel;
 use tmee_model::live::{Segment, SegmentId, Speaker};
 use tmee_model::{AudioPreset, MeetingId, TrackKind};
 use tmee_store::Library;
+
+use super::review_models::{CANCELLED, run as run_program};
 
 type Row<'a> = (i64, i64, &'a str);
 
@@ -40,18 +43,15 @@ fn best<T: Copy>(rows: &[(i64, i64, T)], start: i64, end: i64) -> Option<T> {
         .map(|p| p.1)
 }
 
-fn infer(root: &Path, file: &Path, whisper: bool, language: &str) -> Result<String, String> {
+/// What the model says about one track. Cancelling ends the program that is running.
+fn infer(root: &Path, file: &Path, whisper: bool, language: &str, cancel: &Cancel) -> Result<String, String> {
+    // What a program complains about helps nobody; that it was cancelled is no failure.
+    let failed = |text: &str| if cancel.is_cancelled() { CANCELLED.to_owned() } else { text.to_owned() };
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let wav = tmp.path().join("audio.wav");
-    let convert = Command::new("/usr/bin/afconvert")
-        .arg(file)
-        .arg(&wav)
-        .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !convert.status.success() {
-        return Err("Could not decode this audio track.".into());
-    }
+    let mut convert = Command::new("/usr/bin/afconvert");
+    convert.arg(file).arg(&wav).args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"]);
+    run_program(&mut convert, cancel, || {}).map_err(|_| failed("Could not decode this audio track."))?;
     let bin = root.join("sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts/bin");
     let mut cmd = if whisper {
         let mut cmd = Command::new(bin.join("sherpa-onnx-vad-with-offline-asr"));
@@ -74,14 +74,13 @@ fn infer(root: &Path, file: &Path, whisper: bool, language: &str) -> Result<Stri
         ]);
         cmd
     };
-    let result = cmd.current_dir(root).arg(wav).output().map_err(|e| e.to_string())?;
-    if !result.status.success() {
-        return Err("Local processing failed. Check the recording and language.".into());
-    }
-    String::from_utf8(result.stdout).map_err(|e| e.to_string())
+    run_program(cmd.current_dir(root).arg(wav), cancel, || {}).map_err(|_| failed("Local processing failed. Check the recording and language."))
 }
 
-pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, whisper: bool, locale: &str) -> Result<(), String> {
+/// Names the speakers of the meeting's transcript, or with `whisper` writes the transcript again
+/// from its audio. Nothing is changed before all of it is done, so cancelling leaves the transcript
+/// as it was.
+pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, whisper: bool, locale: &str, cancel: &Cancel) -> Result<(), String> {
     let meeting = lib.meeting(id).map_err(|e| e.to_string())?;
     let before = lib.segments(id).map_err(|e| e.to_string())?;
     let mut after = before.clone();
@@ -97,9 +96,9 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, whisper: bool, loc
         if kind == TrackKind::Screen || (!whisper && kind != target) {
             continue;
         }
-        let output = match infer(root, &lib.meeting_dir(id).join(track.file_name), whisper, locale) {
+        let output = match infer(root, &lib.meeting_dir(id).join(track.file_name), whisper, locale, cancel) {
             Ok(out) => out,
-            Err(e) if whisper => {
+            Err(e) if whisper && !cancel.is_cancelled() => {
                 failed = Some(e);
                 continue;
             }
@@ -146,6 +145,9 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, whisper: bool, loc
                 }
             }
         }
+    }
+    if cancel.is_cancelled() {
+        return Err(CANCELLED.into());
     }
     if !changed {
         return Err(failed.unwrap_or_else(|| "No matching speech found. The transcript was kept.".into()));
@@ -210,21 +212,21 @@ fn local_review_round_trip() {
     )
     .unwrap();
     lib.set_status(&id, tmee_model::MeetingStatus::Ready).unwrap();
-    run(&lib, &id, &root, true, "en-US").unwrap();
+    run(&lib, &id, &root, true, "en-US", &Cancel::default()).unwrap();
     assert_eq!(lib.segments(&id).unwrap().len(), 4);
     assert_eq!(lib.meeting(&id).unwrap().language.as_deref(), Some("en-US"));
     assert!(lib.search("Monday").unwrap()[0].start_ms >= 1200);
-    run(&lib, &id, &root, false, "en-US").unwrap();
+    run(&lib, &id, &root, false, "en-US", &Cancel::default()).unwrap();
     lib.rename_speaker(&id, 1, "Alice").unwrap();
     let lines = lib.segments(&id).unwrap();
     assert_eq!(
         lines.iter().map(|s| s.speaker.as_ref().unwrap().name.as_str()).collect::<Vec<_>>(),
         ["Alice", "Speaker 2", "Alice", "Speaker 2"]
     );
-    run(&lib, &id, &root, true, "en-US").unwrap();
+    run(&lib, &id, &root, true, "en-US", &Cancel::default()).unwrap();
     lib.restore_previous(&id).unwrap();
     assert_eq!(lib.segments(&id).unwrap(), lines);
     lib.rename_speaker(&id, 2, "Alice").unwrap();
-    run(&lib, &id, &root, true, "en-US").unwrap();
+    run(&lib, &id, &root, true, "en-US", &Cancel::default()).unwrap();
     assert_eq!(lib.segments(&id).unwrap()[1].speaker.as_ref().unwrap().cluster, 2);
 }
