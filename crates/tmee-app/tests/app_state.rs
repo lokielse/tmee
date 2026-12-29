@@ -594,6 +594,63 @@ fn same_language_disables_translation() {
 }
 
 #[test]
+fn a_recording_is_in_the_language_of_its_folder() {
+    let mut e = env();
+    e.live.stt = Arc::new(FakeStt::new().script(vec![spoken("Guten Morgen.", 0.0)]));
+    let folder = e.lib.create_folder("Kunden").unwrap();
+    e.lib.set_folder_language(&folder, Some("de-DE")).unwrap();
+    let mut app = app(&e);
+    assert_eq!((app.folder_language(), app.meeting_language().as_str()), (None, "en-US"));
+
+    app.set_folder(Some(folder.clone())).unwrap();
+    assert_eq!(app.folder_language(), Some(("Kunden".to_owned(), "de-DE".to_owned())));
+    assert_eq!(app.meeting_language(), "de-DE");
+    assert_eq!(app.settings().meeting_language, "en-US", "what the other recordings are in stays");
+
+    app.start_recording().unwrap();
+    let id = app.current_meeting().unwrap();
+    let m = e.lib.meeting(&id).unwrap();
+    assert_eq!((m.language.as_deref(), m.translate_to.as_deref()), (Some("de-DE"), Some("zh-Hans")));
+    poll_until(&mut app, |evs| live_events(evs).iter().any(|l| matches!(l, LiveEvent::Translated { .. })));
+    assert_eq!(*e.live.translators.lock().unwrap(), vec![("de-DE".to_owned(), "zh-Hans".to_owned())]);
+    app.stop().unwrap();
+    poll_until_settled(&mut app);
+
+    // A folder in the user's own language: nothing to translate.
+    e.lib.set_folder_language(&folder, Some("zh-Hans")).unwrap();
+    app.start_recording().unwrap();
+    let id = app.current_meeting().unwrap();
+    let m = e.lib.meeting(&id).unwrap();
+    assert_eq!((m.language.as_deref(), m.translate_to.as_deref()), (Some("zh-Hans"), None));
+    app.stop().unwrap();
+    poll_until_settled(&mut app);
+
+    // The other folders' recordings are in the language chosen for recordings.
+    app.set_folder(None).unwrap();
+    assert_eq!((app.folder_language(), app.meeting_language().as_str()), (None, "en-US"));
+    app.start_recording().unwrap();
+    let id = app.current_meeting().unwrap();
+    assert_eq!(e.lib.meeting(&id).unwrap().language.as_deref(), Some("en-US"));
+    app.stop().unwrap();
+    poll_until_settled(&mut app);
+}
+
+#[test]
+fn a_folder_that_is_gone_leaves_its_language_to_the_inbox() {
+    let e = env();
+    let folder = e.lib.create_folder("Kunden").unwrap();
+    e.lib.set_folder_language(&folder, Some("de-DE")).unwrap();
+    let mut app = app(&e);
+    app.set_folder(Some(folder.clone())).unwrap();
+    e.lib.delete_folder(&folder).unwrap();
+    assert_eq!((app.folder_language(), app.meeting_language().as_str()), (None, "en-US"));
+
+    e.lib.set_folder_language(&e.lib.inbox(), Some("fr-FR")).unwrap();
+    assert_eq!(app.folder_language(), Some(("Inbox".to_owned(), "fr-FR".to_owned())));
+    assert_eq!(app.meeting_language(), "fr-FR");
+}
+
+#[test]
 fn live_off_starts_no_pipeline() {
     let e = env();
     let mut app = app(&e);

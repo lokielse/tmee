@@ -27,8 +27,11 @@ pub enum MenuAction {
     SetPreset(AudioPreset),
     SetMic(Option<String>),
     SetVideo(Option<CaptureTargetRef>),
-    /// `None`: the Inbox.
+    /// `None`: the Inbox. A folder with its own language makes it the next recording's.
     SetFolder(Option<FolderId>),
+    /// A folder's settings were saved with this language (`None`: it has none of its own now):
+    /// a missing speech model is downloaded.
+    FolderLanguageSet(Option<String>),
     /// Turn the meeting reminder on or off (persisted).
     SetReminder(bool),
     SetIdentifySpeakers(bool),

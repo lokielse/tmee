@@ -56,7 +56,7 @@ fn v1_database_migrates() {
     }
     let l = Library::open(&db, &d.path().join("Library")).unwrap();
     let c = Connection::open(&db).unwrap();
-    assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 5);
+    assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 6);
     let m = l.meeting(&"00000000-0000-0000-0000-000000000002".parse().unwrap()).unwrap();
     assert_eq!(m.language, None);
     assert_eq!(m.translate_to, None);

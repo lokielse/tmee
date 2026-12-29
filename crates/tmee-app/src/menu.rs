@@ -12,10 +12,10 @@ use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSImage, NSMenu, NSMenuDelegate, NSMenuItem};
 use objc2_foundation::NSString;
-use tmee_app::app_state::RecorderStatus;
+use tmee_app::app_state::{RecorderStatus, folder_language, target_folder};
 pub use tmee_app::menu_action::MenuAction;
 pub use tmee_app::menu_model::Lists;
-use tmee_app::menu_model::{LangItem, language_items, translation_items};
+use tmee_app::menu_model::{LangItem, folder_language_items, folder_language_note, language_items, translation_items};
 use tmee_app::settings::{CaptureTargetRef, Settings, StartView};
 use tmee_app::shortcut;
 use tmee_capture::macos::speech::LanguageOption;
@@ -187,11 +187,13 @@ impl MenuTarget {
         // Choices apply to the next recording, so they are locked while one runs.
         let (audio, video, meeting_language, translate_to) = {
             let lists = m.lists.lock().unwrap_or_else(|p| p.into_inner());
+            // A folder with its own language decides what the recording is in.
+            let of_folder = folder_language(&m.lib, m.settings.folder.as_ref());
             (
                 self.audio_items(&m, &lists.devices),
                 self.video_items(&m, &lists.targets),
-                self.meeting_language_items(&m, lists.speech.as_deref()),
-                self.translate_to_items(&m, &lists),
+                self.meeting_language_items(&m, lists.speech.as_deref(), of_folder.as_ref()),
+                self.translate_to_items(&m, &lists, of_folder.as_ref().map_or(m.settings.meeting_language.as_str(), |(_, language)| language)),
             )
         };
         menu.addItem(&self.submenu("Audio", idle, audio));
@@ -277,16 +279,24 @@ impl MenuTarget {
         v
     }
 
-    fn meeting_language_items(&self, m: &MenuModel, speech: Option<&[LanguageOption]>) -> Vec<Retained<NSMenuItem>> {
+    /// `of_folder`: the folder the recording goes to and its language, when it has its own.
+    fn meeting_language_items(&self, m: &MenuModel, speech: Option<&[LanguageOption]>, of_folder: Option<&(String, String)>) -> Vec<Retained<NSMenuItem>> {
+        if let Some((folder, language)) = of_folder {
+            let items = folder_language_items(language);
+            let mut v: Vec<_> = items.into_iter().map(|i| self.item(&i.title, MenuAction::SetMeetingLanguage(i.id), i.enabled, i.checked)).collect();
+            v.push(self.note(&folder_language_note(folder), None));
+            return v;
+        }
         let items = language_items(speech.unwrap_or_default(), &m.settings.meeting_language);
         self.language_menu(items, speech, MenuAction::SetMeetingLanguage)
     }
 
-    fn translate_to_items(&self, m: &MenuModel, lists: &Lists) -> Vec<Retained<NSMenuItem>> {
+    /// `meeting_language`: what the next recording is in.
+    fn translate_to_items(&self, m: &MenuModel, lists: &Lists, meeting_language: &str) -> Vec<Retained<NSMenuItem>> {
         let on = m.settings.translation_enabled;
         let mut v = vec![self.item("Off", MenuAction::SetTranslation(false), true, !on), NSMenuItem::separatorItem(self.mtm())];
         // Which languages are available depends on the meeting language.
-        let languages = lists.translation.as_ref().filter(|(from, _)| *from == m.settings.meeting_language).map(|(_, l)| l.as_slice());
+        let languages = lists.translation.as_ref().filter(|(from, _)| from == meeting_language).map(|(_, l)| l.as_slice());
         let by_provider = m.settings.ai.translation_provider().is_some();
         let items = translation_items(languages.unwrap_or_default(), if on { &m.user_language } else { "" }, by_provider);
         v.extend(self.language_menu(items, languages, |id| MenuAction::SetUserLanguage(Some(id))));
@@ -314,11 +324,7 @@ impl MenuTarget {
     fn folder_items(&self, m: &MenuModel) -> Vec<Retained<NSMenuItem>> {
         let inbox = m.lib.inbox();
         let folders = m.lib.list_folders().unwrap_or_default();
-        // Same rule as `AppState::target_folder`: a deleted folder means the Inbox.
-        let target = match &m.settings.folder {
-            Some(f) if folders.iter().any(|x| x.id == *f) => f.clone(),
-            _ => inbox.clone(),
-        };
+        let target = target_folder(&m.lib, m.settings.folder.as_ref());
         folders
             .into_iter()
             .map(|f| {

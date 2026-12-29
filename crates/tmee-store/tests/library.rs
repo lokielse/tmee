@@ -247,3 +247,49 @@ fn read_only_open_of_a_missing_library_creates_nothing() {
     assert!(Library::open_read_only(&db, &d.path().join("data/Library")).is_err());
     assert!(!d.path().join("data").exists());
 }
+
+#[test]
+fn a_folder_keeps_the_language_of_its_meetings() {
+    let (_d, l) = lib();
+    let f = l.create_folder("Kunden").unwrap();
+    assert_eq!(l.folder_language(&f).unwrap(), None);
+
+    l.set_folder_language(&f, Some("de-DE")).unwrap();
+    assert_eq!(l.folder_language(&f).unwrap().as_deref(), Some("de-DE"));
+    assert_eq!(l.folder_language(&l.inbox()).unwrap(), None, "only that folder");
+    // What else the folder knows is saved apart from it.
+    l.set_folder_context(&f, &tmee_store::FolderContext { brief: "Atlas".into(), ..Default::default() }).unwrap();
+    assert_eq!(l.folder_language(&f).unwrap().as_deref(), Some("de-DE"));
+    l.rename_folder(&f, "Clients").unwrap();
+    assert_eq!(l.folder_language(&f).unwrap().as_deref(), Some("de-DE"));
+
+    l.set_folder_language(&l.inbox(), Some("fr-FR")).unwrap();
+    assert_eq!(l.folder_language(&l.inbox()).unwrap().as_deref(), Some("fr-FR"));
+
+    l.set_folder_language(&f, None).unwrap();
+    assert_eq!(l.folder_language(&f).unwrap(), None);
+    l.set_folder_language(&l.inbox(), Some("")).unwrap();
+    assert_eq!(l.folder_language(&l.inbox()).unwrap(), None, "no language is none");
+}
+
+#[test]
+fn a_folder_that_is_gone_has_no_language() {
+    let (_d, l) = lib();
+    let f = l.create_folder("Gone").unwrap();
+    l.delete_folder(&f).unwrap();
+    assert!(matches!(l.folder_language(&f), Err(tmee_store::Error::NotFound(_))));
+    assert!(matches!(l.set_folder_language(&f, Some("de-DE")), Err(tmee_store::Error::NotFound(_))));
+}
+
+#[test]
+fn a_library_from_before_folder_languages_gains_them() {
+    let d = tempfile::tempdir().unwrap();
+    let (db, media) = (d.path().join("tmee.sqlite"), d.path().join("Library"));
+    let f = Library::open(&db, &media).unwrap().create_folder("Kunden").unwrap();
+    // As version 0.4.0 left it.
+    rusqlite::Connection::open(&db).unwrap().execute_batch("ALTER TABLE folders DROP COLUMN meeting_language; PRAGMA user_version = 5;").unwrap();
+    let l = Library::open(&db, &media).unwrap();
+    assert_eq!(l.folder_language(&f).unwrap(), None);
+    l.set_folder_language(&f, Some("de-DE")).unwrap();
+    assert_eq!(Library::open(&db, &media).unwrap().folder_language(&f).unwrap().as_deref(), Some("de-DE"));
+}

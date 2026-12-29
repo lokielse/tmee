@@ -149,6 +149,7 @@ mod app {
                 let _ = quit_tx.send(MenuAction::Quit);
             });
             settings_window::install(settings_window::Deps { state: state.clone(), ai: ai.clone(), lists: lists.clone(), actions: tx.clone() }, cx);
+            library_window::set_speech(library_window::Speech { lists: lists.clone(), actions: tx.clone() }, cx);
             cx.on_action(|_: &ShowSettings, cx| cx.defer(|cx| settings_window::open(settings_window::Tab::General, cx)));
             cx.bind_keys([KeyBinding::new("cmd-q", QuitTmee, None), KeyBinding::new("cmd-,", ShowSettings, None)]);
             cx.set_menus([
@@ -565,8 +566,10 @@ mod app {
                 }
                 MenuAction::SetMeetingLanguage(id) => {
                     self.languages.download_if_missing(&id);
-                    self.languages.refresh_translation(&id);
-                    self.state.update(cx, |s, _| s.set_meeting_language(id))
+                    let r = self.state.update(cx, |s, _| s.set_meeting_language(id));
+                    // A folder with its own language still decides what is translated from.
+                    self.languages.refresh_translation(&self.state.read(cx).meeting_language());
+                    r
                 }
                 MenuAction::SetUserLanguage(id) => self.state.update(cx, |s, _| {
                     s.set_user_language(id)?;
@@ -585,7 +588,21 @@ mod app {
                     }
                     self.state.update(cx, |s, _| s.set_video(t))
                 }
-                MenuAction::SetFolder(f) => self.state.update(cx, |s, _| s.set_folder(f)),
+                MenuAction::SetFolder(f) => {
+                    let r = self.state.update(cx, |s, _| s.set_folder(f));
+                    // The folder may have its own language.
+                    let language = self.state.read(cx).meeting_language();
+                    self.languages.download_if_missing(&language);
+                    self.languages.refresh_translation(&language);
+                    r
+                }
+                MenuAction::FolderLanguageSet(language) => {
+                    if let Some(language) = &language {
+                        self.languages.download_if_missing(language);
+                    }
+                    self.languages.refresh_translation(&self.state.read(cx).meeting_language());
+                    Ok(())
+                }
                 MenuAction::OpenLibrary => {
                     self.live.open_main(None, cx);
                     Ok(())
@@ -665,7 +682,7 @@ mod app {
         /// Refreshes the language, device and capture-target lists on background threads (listing
         /// windows waits on ScreenCaptureKit). The menu shows the new lists the next time it opens.
         fn refresh_lists(&self, cx: &App) {
-            self.languages.refresh(&self.state.read(cx).settings().meeting_language);
+            self.languages.refresh(&self.state.read(cx).meeting_language());
             if self.refreshing.swap(true, Ordering::AcqRel) {
                 return;
             }

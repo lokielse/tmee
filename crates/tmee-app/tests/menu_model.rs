@@ -1,7 +1,7 @@
 //! The language submenus' items.
 #![cfg(target_os = "macos")]
 
-use tmee_app::menu_model::{LangItem, language_items, translation_items};
+use tmee_app::menu_model::{LangItem, folder_language_items, folder_language_note, language_items, translation_items};
 use tmee_capture::macos::speech::{LangStatus, LanguageOption};
 
 fn option(id: &str, name: &str, status: LangStatus) -> LanguageOption {
@@ -59,4 +59,10 @@ fn a_choice_that_is_not_listed_stays_visible() {
     assert_eq!(language_items(&[], "en-US"), vec![item("en-US", "English (United States)", false, true)]);
     let items = language_items(&options(), "fr-FR");
     assert_eq!((items.len(), &items[0]), (5, &item("fr-FR", "French (France)", false, true)));
+}
+
+#[test]
+fn a_folders_language_is_shown_alone_and_cannot_be_changed() {
+    assert_eq!(folder_language_items("de-DE"), vec![item("de-DE", "German (Germany)", false, true)]);
+    assert_eq!(folder_language_note("Kunden"), "Set in the settings of “Kunden”");
 }

@@ -37,6 +37,12 @@ fn languages(options: Option<&[LanguageOption]>, items: Vec<LangItem>) -> Langua
     Languages { items, note }
 }
 
+/// What tells that the next recording is not in the language chosen here: it goes to a folder
+/// with its own.
+pub(super) fn folder_language_hint(folder: &str, language: &str) -> String {
+    format!("Recordings saved to “{folder}” are in {}: the folder has its own language.", language_label(language))
+}
+
 /// `list`'s items in `menu`; `pick` gets the id of the chosen one.
 fn language_menu(mut menu: PopupMenu, list: Languages, this: &WeakEntity<SettingsView>, pick: fn(&mut SettingsView, String, &mut Context<SettingsView>)) -> PopupMenu {
     for i in list.items {
@@ -164,7 +170,9 @@ impl SettingsView {
         let state = self.state.read(cx);
         let s = state.settings();
         let lists = self.lists.lock().unwrap_or_else(|p| p.into_inner());
-        let options = lists.translation.as_ref().filter(|(from, _)| *from == s.meeting_language).map(|(_, l)| l.as_slice());
+        // A folder with its own language decides what the next recording is translated from.
+        let meeting_language = state.meeting_language();
+        let options = lists.translation.as_ref().filter(|(from, _)| *from == meeting_language).map(|(_, l)| l.as_slice());
         let selected = if s.translation_enabled { state.user_language() } else { String::new() };
         languages(options, translation_items(options.unwrap_or_default(), &selected, s.ai.translation_provider().is_some()))
     }
@@ -232,9 +240,10 @@ impl SettingsView {
                     language_menu(menu.separator(), list, &this, |v, id, cx| v.set_translation(Some(id), cx))
                 }
             });
+        let of_folder = state.folder_language();
         let translation = if !s.translation_enabled {
             "Captions and transcripts stay in the meeting language."
-        } else if translation_target(&s, None, &*state.live_factory(), &s.meeting_language).is_none() {
+        } else if translation_target(&s, None, &*state.live_factory(), &state.meeting_language()).is_none() {
             "The same as the meeting language: nothing is translated."
         } else {
             "Captions and transcripts show both languages."
@@ -259,7 +268,12 @@ impl SettingsView {
                 cx.listener(|v, on: &bool, _, cx| v.set_live_transcript(*on, cx)),
                 cx,
             )))
-            .child(field("Language", cx).child(column().child(div().flex().child(meeting)).child(hint("What is spoken in your meetings. A new language downloads its speech model first.", cx))))
+            .child(field("Language", cx).child(
+                column()
+                    .child(div().flex().child(meeting))
+                    .child(hint("What is spoken in your meetings. A new language downloads its speech model first.", cx))
+                    .when_some(of_folder, |d, (folder, language)| d.child(div().debug_selector(|| "folder-language-note".into()).child(hint(folder_language_hint(&folder, &language), cx)))),
+            ))
             .child(field("Translate to", cx).child(column().child(div().flex().child(translate)).child(hint(translation, cx))))
             .child(field("Reminder", cx).child(toggle(
                 "reminder",

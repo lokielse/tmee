@@ -34,6 +34,17 @@ pub fn language_items(opts: &[LanguageOption], selected: &str) -> Vec<LangItem> 
     items(opts, selected, " — download")
 }
 
+/// "Meeting Language" while the folder the recording goes to has its own language: that language
+/// alone, checked. It cannot be changed here: the folder's settings say it.
+pub fn folder_language_items(language: &str) -> Vec<LangItem> {
+    vec![LangItem { id: language.to_owned(), title: language_label(language), enabled: false, checked: true }]
+}
+
+/// What says below a folder's language where it comes from.
+pub fn folder_language_note(folder: &str) -> String {
+    format!("Set in the settings of “{folder}”")
+}
+
 /// "Translate To": like `language_items`, but only the user can download these languages.
 /// Languages the meeting's cannot be translated to are last, disabled. When a provider translates
 /// (`by_provider`), what macOS has or supports does not matter: every language can be chosen.

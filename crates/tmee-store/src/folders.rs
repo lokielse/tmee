@@ -46,6 +46,25 @@ impl Library {
         Ok(())
     }
 
+    /// The language spoken in the folder's meetings (BCP 47), when the folder has its own.
+    pub fn folder_language(&self, id: &FolderId) -> Result<Option<String>> {
+        self.conn()
+            .query_row("SELECT meeting_language FROM folders WHERE id = ?1", params![id.0], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("folder {id}")))
+    }
+
+    /// `None`: the folder's meetings are in the language chosen for recordings. Allowed for the
+    /// Inbox too.
+    pub fn set_folder_language(&self, id: &FolderId, language: Option<&str>) -> Result<()> {
+        let language = language.filter(|l| !l.is_empty());
+        let n = self.conn().execute("UPDATE folders SET meeting_language = ?2 WHERE id = ?1", params![id.0, language])?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("folder {id}")));
+        }
+        Ok(())
+    }
+
     pub fn create_folder(&self, name: &str) -> Result<FolderId> {
         let id = FolderId::new();
         self.conn().execute(
