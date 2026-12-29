@@ -77,7 +77,8 @@ private final class Player: @unchecked Sendable {
 
     @MainActor private var videoWindow: NSWindow?
 
-    @MainActor func showVideo() {
+    /// `title`: what the window is called, in the app's language.
+    @MainActor func showVideo(title: String) {
         guard player.currentItem != nil else { return }
         if videoWindow == nil {
             let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 720, height: 405),
@@ -86,7 +87,6 @@ private final class Player: @unchecked Sendable {
             // Keep the recording visible while the user seeks from the transcript.
             window.isFloatingPanel = true
             window.hidesOnDeactivate = true
-            window.title = "Tmee — Screen recording"
             window.isReleasedWhenClosed = false
             let layer = AVPlayerLayer(player: player)
             layer.videoGravity = .resizeAspect
@@ -96,6 +96,8 @@ private final class Player: @unchecked Sendable {
             window.center()
             videoWindow = window
         }
+        // Also for a window that is open already: the meeting may have been renamed.
+        videoWindow?.title = title
         videoWindow?.orderFront(nil)
     }
 
@@ -236,9 +238,11 @@ public func tmeePlayerOpenMedia(_ paths: UnsafePointer<UnsafePointer<CChar>?>?, 
 }
 
 @_cdecl("tmee_player_show_video")
-public func tmeePlayerShowVideo(_ h: UnsafeMutableRawPointer?) {
+public func tmeePlayerShowVideo(_ h: UnsafeMutableRawPointer?, _ title: UnsafePointer<CChar>?) {
     guard let p = PlayerRegistry.get(h) else { return }
-    DispatchQueue.main.async { p.showVideo() }
+    // Copied now: the caller's string is gone by the time the main queue runs this.
+    let title = title.map { String(cString: $0) } ?? "Tmee"
+    DispatchQueue.main.async { p.showVideo(title: title) }
 }
 
 @_cdecl("tmee_player_play")
