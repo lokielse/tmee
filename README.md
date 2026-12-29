@@ -68,6 +68,19 @@ time without affecting the recording:
 
 "When Recording Starts" chooses which of them opens by itself (captions by default).
 
+In the main window, **Assistant** opens help with the meeting beside the live transcript, for when
+you lost the thread or do not know a word:
+
+- **Catch up** says what is being talked about right now and what led to it.
+- **Terms** lists the acronyms, names and jargon of the last few minutes, each with what it means
+  here. The folder's glossary comes first; what the model explains from its own knowledge is marked.
+- **Questions** suggests what you could ask now, worded in the language of the meeting so that you
+  can say it, with a line in your language about what it asks.
+
+A helper reads the transcript when you click its button, and again when you click **Update**;
+nothing is written by itself. The help is in your language and is not kept: it is gone when the
+recording ends. It needs a provider, see [Choose a provider](#choose-a-provider).
+
 The transcript calls what your microphone hears "Me" and what your Mac plays "Others". Without
 headphones the microphone also hears the others. macOS removes most of that; a line of yours that
 only repeats what the others say at that moment is left out of the transcript, and a caption that
@@ -198,6 +211,9 @@ after each meeting if you turn automatic summaries on (they are off by default).
 with the last three questions about that meeting and their answers. A question about a folder is sent
 with the transcripts, titles and dates of the folder's newest meetings and the last three questions
 about that folder. Questions go to the provider of summaries unless you choose another one for them.
+A click on one of the assistant's helpers during a recording sends what was said so far (in a long
+meeting about the last two hours of it) with the title, your name and the folder's brief and
+glossary; the assistant uses the provider of questions unless you choose another one for it.
 Tmee never switches to another provider by itself.
 
 A provider you chose for translation gets every sentence of a recording as it is said, with the

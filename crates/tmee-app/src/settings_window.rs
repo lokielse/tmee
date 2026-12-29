@@ -71,6 +71,8 @@ impl Global for Deps {}
 
 /// The choice of the provider that answers questions while none is chosen for that.
 const SAME_AS_SUMMARIES: &str = t!("Same as summaries");
+/// The choice of the provider that helps during meetings while none is chosen for that.
+const SAME_AS_QUESTIONS: &str = t!("Same as questions");
 /// What translates until a provider is chosen for it.
 const TRANSLATION_BY_MAC: &str = t!("macOS · on this Mac");
 
@@ -448,8 +450,10 @@ impl SettingsView {
                 ai.saved_keys.remove(&id);
                 // Nothing takes its place by itself: that would send transcripts somewhere else.
                 ai.summary_provider.take_if(|p| *p == id);
-                // Questions go where summaries go again, as their picker then says.
+                // Questions go where summaries go again, as their picker then says,
                 ai.ask_provider.take_if(|p| *p == id);
+                // and help during meetings where questions go.
+                ai.assist_provider.take_if(|p| *p == id);
                 // Kept, a provider added later with this name would get every sentence unasked.
                 ai.translation_provider.take_if(|p| *p == id);
             },
@@ -471,8 +475,31 @@ impl SettingsView {
 
     // ---- rendering ----
 
+    /// The picker of the provider for a task that goes where another task goes (`same` says
+    /// which) until one is chosen for it. `slot`: where the settings keep the chosen id, to show
+    /// it and to save another.
+    fn delegating_picker(id: &'static str, same: &'static str, slot: fn(&mut AiSettings) -> &mut Option<String>, ai: &mut AiSettings, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (this, chosen, choices) = (cx.entity().downgrade(), slot(ai).clone(), ai.providers.clone());
+        let label = chosen.as_ref().and_then(|id| choices.iter().find(|p| p.id == *id)).map_or_else(|| tr(same).into(), choice_label);
+        let picker = Button::new(id).outline().small().label(label).dropdown_caret(true).disabled(choices.is_empty()).dropdown_menu(move |mut menu, _, _| {
+            let choose = |id: Option<String>| {
+                let this = this.clone();
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    let id = id.clone();
+                    let _ = this.update(cx, |v, cx| v.change(|ai| *slot(ai) = id, cx));
+                }
+            };
+            menu = menu.item(PopupMenuItem::new(tr(same)).checked(chosen.is_none()).on_click(choose(None))).separator();
+            for p in &choices {
+                menu = menu.item(PopupMenuItem::new(choice_label(p)).checked(chosen.as_ref() == Some(&p.id)).on_click(choose(Some(p.id.clone()))));
+            }
+            menu
+        });
+        div().debug_selector(move || id.into()).child(picker)
+    }
+
     fn ai_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        let ai = self.settings(cx).clone();
+        let mut ai = self.settings(cx).clone();
         let chosen = ai.summary_provider().cloned();
         let label = chosen.as_ref().map_or_else(|| if ai.providers.is_empty() { tr("Add a provider below").into() } else { tr("Choose a provider").into() }, choice_label);
         let this = cx.entity().downgrade();
@@ -488,22 +515,8 @@ impl SettingsView {
             }
             menu
         });
-        let (this, choices, asking) = (cx.entity().downgrade(), ai.providers.clone(), ai.ask_provider.clone());
-        let asking_label = ai.ask_provider.as_ref().and_then(|id| ai.providers.iter().find(|p| p.id == *id)).map_or_else(|| tr(SAME_AS_SUMMARIES).into(), choice_label);
-        let ask_picker = Button::new("ask-provider").outline().small().label(asking_label).dropdown_caret(true).disabled(choices.is_empty()).dropdown_menu(move |mut menu, _, _| {
-            let choose = |id: Option<String>| {
-                let this = this.clone();
-                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    let id = id.clone();
-                    let _ = this.update(cx, |v, cx| v.change(|ai| ai.ask_provider = id, cx));
-                }
-            };
-            menu = menu.item(PopupMenuItem::new(tr(SAME_AS_SUMMARIES)).checked(asking.is_none()).on_click(choose(None))).separator();
-            for p in &choices {
-                menu = menu.item(PopupMenuItem::new(choice_label(p)).checked(asking.as_ref() == Some(&p.id)).on_click(choose(Some(p.id.clone()))));
-            }
-            menu
-        });
+        let ask_picker = Self::delegating_picker("ask-provider", SAME_AS_SUMMARIES, |ai| &mut ai.ask_provider, &mut ai, cx);
+        let assist_picker = Self::delegating_picker("assist-provider", SAME_AS_QUESTIONS, |ai| &mut ai.assist_provider, &mut ai, cx);
         let this = cx.entity().downgrade();
         let choices: Vec<ProviderConfig> = translators(&ai).into_iter().cloned().collect();
         let translating = ai.translation_provider().map(|p| p.id.clone());
@@ -534,6 +547,7 @@ impl SettingsView {
             .child(field(tr("Your name"), cx).child(column().child(Input::new(&self.user_name).small()).child(hint(tr("Used to find your tasks."), cx))))
             .child(field(tr("Summaries use"), cx).child(div().flex().child(picker)))
             .child(field(tr("Questions use"), cx).child(div().flex().child(ask_picker)))
+            .child(field(tr("Assistant uses"), cx).child(column().child(div().flex().child(assist_picker)).child(hint(tr("For help while a meeting is going on."), cx))))
             .child(field(tr("Translation uses"), cx).child(column().child(div().flex().child(translation_picker)).child(hint(translation_note(&ai), cx))))
             .child(
                 field(tr("Automatic"), cx).child(

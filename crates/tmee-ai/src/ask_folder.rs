@@ -37,7 +37,7 @@ const FEWER: usize = 4;
 
 /// Roughly how many tokens a model counts for `text`: one for four letters of Latin script, one
 /// for a character of any other.
-fn tokens(text: &str) -> usize {
+pub(crate) fn tokens(text: &str) -> usize {
     let ascii = text.bytes().filter(u8::is_ascii).count();
     ascii.div_ceil(4) + text.chars().filter(|c| !c.is_ascii()).count()
 }

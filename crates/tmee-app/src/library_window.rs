@@ -156,6 +156,10 @@ mod ask_jobs;
 #[cfg(target_os = "macos")]
 mod ask_panel;
 #[cfg(target_os = "macos")]
+mod assist_jobs;
+#[cfg(target_os = "macos")]
+mod assist_panel;
+#[cfg(target_os = "macos")]
 mod cited_text;
 #[cfg(target_os = "macos")]
 mod export;
@@ -187,6 +191,8 @@ pub(crate) use meeting_view::test_support;
 pub use meeting_jobs::{Services, stop_all as stop_reviews};
 #[cfg(target_os = "macos")]
 pub use ask_jobs::stop_all as stop_answers;
+#[cfg(target_os = "macos")]
+pub use assist_jobs::stop_all as stop_helpers;
 #[cfg(target_os = "macos")]
 pub use summary_jobs::{SummaryNotice, stop_all as stop_summaries, take_notices as take_summary_notices};
 #[cfg(all(test, target_os = "macos"))]
