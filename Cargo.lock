@@ -7535,6 +7535,7 @@ dependencies = [
  "tmee-ai",
  "tmee-capture",
  "tmee-core",
+ "tmee-mcp",
  "tmee-model",
  "tmee-store",
 ]
@@ -7563,6 +7564,16 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tmee-capture",
+ "tmee-model",
+ "tmee-store",
+]
+
+[[package]]
+name = "tmee-mcp"
+version = "0.3.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
  "tmee-model",
  "tmee-store",
 ]

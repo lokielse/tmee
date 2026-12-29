@@ -141,6 +141,26 @@ pub fn init(conn: &mut Connection) -> Result<FolderId> {
     }
 }
 
+/// Checks a read-only connection: the schema must be the current one (only the app migrates it)
+/// and the Inbox must exist. Returns the Inbox id.
+pub fn check_read_only(conn: &Connection) -> Result<FolderId> {
+    conn.pragma_update(None, "query_only", "ON")?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version > VERSION {
+        return Err(Error::Corrupt(format!("database schema {version} is newer than supported {VERSION}")));
+    }
+    if version < VERSION {
+        return Err(Error::Corrupt(format!(
+            "database schema {version} is older than {VERSION}; open Tmee once to upgrade the library"
+        )));
+    }
+    conn.query_row("SELECT id FROM folders WHERE is_inbox = 1", [], |r| r.get(0))
+        .optional()?
+        .map(FolderId)
+        .ok_or_else(|| Error::Corrupt("the library has no Inbox".into()))
+}
+
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

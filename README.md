@@ -145,6 +145,32 @@ names and terms, and which summary template to use. Write your own templates in 
 "Export" on a meeting's page saves it as Markdown (summary and transcript) or as SRT subtitles with
 the original text, the translation or both.
 
+## Use your meetings from an AI agent (MCP)
+
+Tmee includes a read-only [MCP](https://modelcontextprotocol.io) server, so agents such as Claude Code
+can browse and search your library. It runs on stdio from the app itself and never changes anything.
+Tools: `list_folders`, `list_meetings` (optionally in one folder), `get_transcript` (speakers,
+timestamps, original and/or translation), `get_summary` and `search` (full text).
+
+With Claude Code:
+
+```sh
+claude mcp add tmee -- /Applications/Tmee.app/Contents/MacOS/Tmee mcp
+```
+
+Other clients take the same command in their JSON configuration:
+
+```json
+{
+  "mcpServers": {
+    "tmee": { "command": "/Applications/Tmee.app/Contents/MacOS/Tmee", "args": ["mcp"] }
+  }
+}
+```
+
+It reads the library in `~/Library/Application Support/Tmee`. Point it at another data directory with
+`--data-dir <dir>` or the `TMEE_DATA_DIR` environment variable. Tmee doesn't have to be running.
+
 ## Development
 
 - Requires macOS 26+ on Apple Silicon with the Command Line Tools (`xcode-select --install`); full Xcode is not needed.

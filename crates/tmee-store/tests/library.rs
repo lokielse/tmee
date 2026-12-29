@@ -226,3 +226,24 @@ fn only_one_inbox_row_allowed() {
     let c = rusqlite::Connection::open(&db).unwrap();
     assert!(c.execute("INSERT INTO folders (id, name, created_at, is_inbox) VALUES ('x','Inbox2',0,1)", []).is_err());
 }
+
+#[test]
+fn read_only_open_reads_and_refuses_writes() {
+    let (d, l) = lib();
+    let f = l.create_folder("Work").unwrap();
+    new_meeting(&l, f.clone(), "m", 1);
+    let ro = Library::open_read_only(&d.path().join("tmee.sqlite"), &d.path().join("Library")).unwrap();
+    assert_eq!(ro.inbox(), l.inbox());
+    assert_eq!(ro.list_folders().unwrap().len(), 2);
+    assert_eq!(ro.list_meetings(Some(&f)).unwrap().len(), 1);
+    assert!(ro.create_folder("Nope").is_err());
+    assert_eq!(l.list_folders().unwrap().len(), 2);
+}
+
+#[test]
+fn read_only_open_of_a_missing_library_creates_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("data/tmee.sqlite");
+    assert!(Library::open_read_only(&db, &d.path().join("data/Library")).is_err());
+    assert!(!d.path().join("data").exists());
+}

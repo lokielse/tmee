@@ -10,14 +10,23 @@ mod permissions;
 #[cfg(target_os = "macos")]
 mod status_item;
 
-#[cfg(not(target_os = "macos"))]
 fn main() {
+    // `Tmee mcp [...]`: the read-only MCP server on stdio, without any UI.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("mcp") {
+        std::process::exit(tmee_mcp::cli(&args[1..]));
+    }
+    run_app();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_app() {
     eprintln!("Tmee currently runs on macOS only");
     std::process::exit(1);
 }
 
 #[cfg(target_os = "macos")]
-fn main() {
+fn run_app() {
     app::run();
 }
 

@@ -13,7 +13,7 @@ mod templates;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use tmee_model::FolderId;
 
 pub use folders::{Folder, FolderContext};
@@ -86,6 +86,20 @@ impl Library {
         std::fs::create_dir_all(media_root.join("meetings"))?;
         let mut conn = Connection::open(db_path)?;
         let inbox = schema::init(&mut conn)?;
+        Ok(Library { conn: Arc::new(Mutex::new(conn)), media_root: media_root.into(), inbox })
+    }
+
+    /// Opens an existing library without ever writing to it: no directories are created, the
+    /// schema is not migrated and every write fails. For readers outside the app (the MCP server).
+    pub fn open_read_only(db_path: &Path, media_root: &Path) -> Result<Library> {
+        if !db_path.is_file() {
+            return Err(Error::NotFound(format!("library database {}", db_path.display())));
+        }
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        let inbox = schema::check_read_only(&conn)?;
         Ok(Library { conn: Arc::new(Mutex::new(conn)), media_root: media_root.into(), inbox })
     }
 

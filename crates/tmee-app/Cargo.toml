@@ -24,6 +24,7 @@ tmee-store = { path = "../tmee-store" }
 tmee-capture = { path = "../tmee-capture" }
 tmee-core = { path = "../tmee-core" }
 tmee-ai = { path = "../tmee-ai" }
+tmee-mcp = { path = "../tmee-mcp" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui-kit = "1.0.0"
