@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.0](https://github.com/lokielse/tmee/compare/v0.3.0...v0.4.0) (2026-12-29)
+
+
+### Features
+
+* add a read-only MCP server ([#15](https://github.com/lokielse/tmee/issues/15)) ([85b3ac8](https://github.com/lokielse/tmee/commit/85b3ac89bdd813c43a92b829f85856ff251ca5d1))
+* add general settings with a changeable recording shortcut ([#19](https://github.com/lokielse/tmee/issues/19)) ([6f3ae68](https://github.com/lokielse/tmee/commit/6f3ae68eb8618efae5c4821a890ec6db442029a6))
+* ask questions about a meeting ([#17](https://github.com/lokielse/tmee/issues/17)) ([91b7aba](https://github.com/lokielse/tmee/commit/91b7aba6e33a9dacd0d1ed0bf451f9073e348f3f))
+
+
+### Bug Fixes
+
+* explain why a transcript could not be restored or replaced ([#14](https://github.com/lokielse/tmee/issues/14)) ([8dbd386](https://github.com/lokielse/tmee/commit/8dbd3868f500d25f1589d0669c6c8bc85b3bff69))
+* show the icon of the back 10 seconds button ([#18](https://github.com/lokielse/tmee/issues/18)) ([516b63f](https://github.com/lokielse/tmee/commit/516b63fff43561d046dc97d21c4cafed8a7dc815))
+
 ## [0.3.0](https://github.com/lokielse/tmee/compare/v0.2.1...v0.3.0) (2026-12-22)
 
 
