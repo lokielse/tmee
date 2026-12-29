@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.5.0](https://github.com/lokielse/tmee/compare/v0.4.0...v0.5.0) (2026-12-29)
+
+
+### Features
+
+* leave what the microphone repeats of the others out of the transcript ([#24](https://github.com/lokielse/tmee/issues/24)) ([f4f9d46](https://github.com/lokielse/tmee/commit/f4f9d46c5323ccc1e0c5c040fb694c8aa1a056df))
+* show the progress of review downloads and let them be cancelled ([#21](https://github.com/lokielse/tmee/issues/21)) ([b6b1495](https://github.com/lokielse/tmee/commit/b6b1495a44f04b7f5a676577c8875b4a48b33e2e))
+* translate with a chosen AI provider ([#20](https://github.com/lokielse/tmee/issues/20)) ([6aaf0a0](https://github.com/lokielse/tmee/commit/6aaf0a02e1609b3d931a948112155a7bbe957d1b))
+
+
+### Bug Fixes
+
+* do not take free space that macOS cannot tell for a full disk ([#25](https://github.com/lokielse/tmee/issues/25)) ([8bdc7e0](https://github.com/lokielse/tmee/commit/8bdc7e04db34231ab8caf0d903aa0deb4d4595e6))
+
 ## [0.4.0](https://github.com/lokielse/tmee/compare/v0.3.0...v0.4.0) (2026-12-29)
 
 
