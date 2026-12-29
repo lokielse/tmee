@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.6.0](https://github.com/lokielse/tmee/compare/v0.5.0...v0.6.0) (2026-12-29)
+
+
+### Features
+
+* let a folder have its own meeting language ([#28](https://github.com/lokielse/tmee/issues/28)) ([03d1886](https://github.com/lokielse/tmee/commit/03d18869b3e69e3f2841ad689b669326f2f8e5ce))
+* name a recording after the meeting app that is using the microphone ([#27](https://github.com/lokielse/tmee/issues/27)) ([7774805](https://github.com/lokielse/tmee/commit/777480515830558b159017f8e59fa230454ff74d))
+* refine transcripts with Whisper Turbo ([#26](https://github.com/lokielse/tmee/issues/26)) ([b2bf710](https://github.com/lokielse/tmee/commit/b2bf71027e0ee61ed48eeecb20f1ea370e5d7729))
+* tell when a newer version of Tmee is available ([#23](https://github.com/lokielse/tmee/issues/23)) ([39b4549](https://github.com/lokielse/tmee/commit/39b4549a5550854f3541a9f5fc57ebdabf20ad23))
+
 ## [0.5.0](https://github.com/lokielse/tmee/compare/v0.4.0...v0.5.0) (2026-12-29)
 
 
