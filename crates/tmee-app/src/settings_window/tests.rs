@@ -57,6 +57,7 @@ fn deps(cx: &mut TestAppContext, backend: FakeAi) -> T {
             sources: Box::new(NoSources),
             session_deps: Box::new(SessionDeps::default),
             live: Arc::new(Engines::default()),
+            ai: ai(&backend),
         })
     });
     let (tx, actions) = unbounded();
@@ -237,6 +238,39 @@ fn removing_the_provider_of_answers_leaves_them_to_the_one_of_summaries(cx: &mut
     cx.run_until_parked();
     let ai = settings(&t, cx);
     assert_eq!((ai.ask_provider.as_deref(), ai.ask_provider().map(|p| p.id.as_str())), (None, Some("claude")));
+}
+
+#[gpui_kit::test]
+fn only_providers_with_an_api_are_offered_to_translate(cx: &mut TestAppContext) {
+    let (t, view, cx) = window(cx, FakeAi::default());
+    assert_eq!(super::translation_note(&settings(&t, cx)), "Translates on this Mac, with the languages downloaded in System Settings.");
+    save(&add_agent(&view, AgentId::Claude, cx), cx);
+    let e = add(&view, "ollama", cx);
+    fill(&e, In::Model, "llama", cx);
+    save(&e, cx);
+    let ai = settings(&t, cx);
+    // An agent starts a program for every answer: far too slow for captions.
+    assert_eq!(super::translators(&ai).iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["ollama"]);
+    assert_eq!(ai.translation_provider, None, "adding a provider does not move translation to it");
+
+    view.update(cx, |v, cx| v.change(|ai| ai.translation_provider = Some("ollama".into()), cx));
+    assert_eq!(
+        super::translation_note(&settings(&t, cx)),
+        "Sends each sentence to Ollama as it is said, with the folder's brief and glossary."
+    );
+}
+
+#[gpui_kit::test]
+fn removing_the_provider_of_translations_leaves_them_to_this_mac(cx: &mut TestAppContext) {
+    let (t, view, cx) = window(cx, FakeAi::default());
+    let e = add(&view, "ollama", cx);
+    fill(&e, In::Model, "llama", cx);
+    save(&e, cx);
+    view.update(cx, |v, cx| v.change(|ai| ai.translation_provider = Some("ollama".into()), cx));
+    assert_eq!(settings(&t, cx).translation_provider().map(|p| p.id.as_str()), Some("ollama"));
+    view.update(cx, |v, cx| v.remove_provider("ollama".into(), cx));
+    cx.run_until_parked();
+    assert_eq!(settings(&t, cx).translation_provider, None);
 }
 
 #[gpui_kit::test]

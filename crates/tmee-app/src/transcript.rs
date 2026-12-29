@@ -40,6 +40,15 @@ pub enum LiveStatus {
     Failed(String),
 }
 
+/// Why translation is not shown, and where that is fixed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslationHint {
+    pub text: String,
+    /// A provider translates, so Tmee's settings fix it; else those of macOS do (a language to
+    /// download).
+    pub by_provider: bool,
+}
+
 pub struct TranscriptModel {
     preset: AudioPreset,
     lines: Vec<Line>,
@@ -48,11 +57,18 @@ pub struct TranscriptModel {
     status: LiveStatus,
     failed_tracks: Vec<TrackKind>,
     translation_hint: Option<String>,
+    translated_by_provider: bool,
 }
 
 impl TranscriptModel {
     pub fn new(preset: AudioPreset) -> Self {
-        TranscriptModel { preset, lines: Vec::new(), finals: 0, status: LiveStatus::Idle, failed_tracks: Vec::new(), translation_hint: None }
+        TranscriptModel { preset, lines: Vec::new(), finals: 0, status: LiveStatus::Idle, failed_tracks: Vec::new(), translation_hint: None, translated_by_provider: false }
+    }
+
+    /// A provider translates this recording instead of macOS.
+    pub fn translated_by_provider(mut self, yes: bool) -> Self {
+        self.translated_by_provider = yes;
+        self
     }
 
     /// The stored transcript of a meeting.
@@ -183,7 +199,7 @@ impl TranscriptModel {
     }
 
     /// Why translation is not shown (e.g. where to download the language), once reported.
-    pub fn translation_hint(&self) -> Option<&str> {
-        self.translation_hint.as_deref()
+    pub fn translation_hint(&self) -> Option<TranslationHint> {
+        self.translation_hint.clone().map(|text| TranslationHint { text, by_provider: self.translated_by_provider })
     }
 }

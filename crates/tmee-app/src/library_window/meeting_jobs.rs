@@ -4,17 +4,19 @@
 //! per meeting, and pages observe `Jobs` to reload when one changes.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::*;
 use tmee_core::live::translate_missing;
 use tmee_core::transcribe::transcribe_meeting;
 use tmee_model::MeetingId;
+use tmee_model::live::Translator;
 use tmee_store::{Library, Meeting};
 
 use crate::app_state::{LiveFactory, translation_target};
 use crate::ai::Ai;
 use crate::settings::Settings;
+use crate::translation;
 
 /// What transcribing and translating need. `library_window::set_services` replaces it; it is read
 /// each time a job starts.
@@ -57,6 +59,8 @@ pub(super) enum About {
     Translation,
     /// A translation language to download: System Settings can fix it.
     TranslationLanguage,
+    /// The provider chosen for translation cannot translate: Tmee's settings can fix it.
+    TranslationProvider,
 }
 
 /// What the last job left to tell the user.
@@ -186,7 +190,7 @@ pub(super) fn start_translation(lib: &Library, id: &MeetingId, cx: &mut App) {
     cx.spawn(async move |cx| {
         let translate = cx.background_spawn({
             let id = id.clone();
-            async move { translate(&lib, &meeting, &id, &*services.live, &from, &to) }
+            async move { translate(&lib, &meeting, &id, &services, &from, &to) }
         });
         let result = translate.await;
         cx.update(|cx| finish_job(&id, result.err(), cx));
@@ -194,16 +198,43 @@ pub(super) fn start_translation(lib: &Library, id: &MeetingId, cx: &mut App) {
     .detach();
 }
 
+/// A translator that remembers why its first sentence failed.
+struct Watched {
+    translator: Arc<dyn Translator>,
+    first_error: Mutex<Option<String>>,
+}
+
+impl Translator for Watched {
+    fn translate(&self, text: &str) -> Result<String, String> {
+        self.translator.translate(text).inspect_err(|e| {
+            self.first_error.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(|| e.clone());
+        })
+    }
+
+    fn is_unavailable(&self) -> bool {
+        self.translator.is_unavailable()
+    }
+}
+
 /// Blocking, and the Translation framework hangs on the main thread.
-fn translate(lib: &Library, m: &Meeting, id: &MeetingId, live: &dyn LiveFactory, from: &str, to: &str) -> Result<(), Note> {
+fn translate(lib: &Library, m: &Meeting, id: &MeetingId, s: &Services, from: &str, to: &str) -> Result<(), Note> {
     let failed = |e: tmee_store::Error| Note { text: format!("Couldn't translate this transcript: {e}"), about: About::Translation };
-    let translator = live.translator(from, to).map_err(|text| Note { text, about: About::TranslationLanguage })?;
+    // What can be done about a translator that cannot be made, or that translates nothing.
+    let about = if s.settings.ai.translation_provider().is_some() { About::TranslationProvider } else { About::TranslationLanguage };
+    let context = lib.folder_context(&m.folder).map_err(failed)?;
+    let translator = translation::translator(&*s.live, &s.ai, &s.settings.ai, &context, from, to).map_err(|text| Note { text, about })?;
+    let translator = Watched { translator, first_error: Mutex::default() };
     if m.translate_to.as_deref() != Some(to) {
         lib.set_meeting_languages(id, from, Some(to)).map_err(failed)?;
     }
-    let filled = translate_missing(lib, id, &*translator).map_err(failed)?;
+    let filled = translate_missing(lib, id, &translator).map_err(failed)?;
     if filled == 0 && lib.segments(id).map_err(failed)?.iter().any(|s| s.translation.is_none()) {
-        return Err(Note { text: "Couldn't translate this transcript.".into(), about: About::Translation });
+        // A provider says what to fix; what macOS says about a sentence helps nobody.
+        let why = translator.first_error.into_inner().unwrap_or_else(|p| p.into_inner()).filter(|_| about == About::TranslationProvider);
+        return Err(match why {
+            Some(text) => Note { text, about },
+            None => Note { text: "Couldn't translate this transcript.".into(), about: About::Translation },
+        });
     }
     lib.write_transcript_json(id).map_err(failed)
 }

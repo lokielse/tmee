@@ -40,7 +40,7 @@ use super::view::{SIDEBAR_WIDTH, show_error};
 use super::{duration_label, started_at_label};
 use crate::app_state::format_elapsed;
 use crate::menu_model::language_label;
-use crate::transcript::TranscriptModel;
+use crate::transcript::{TranscriptModel, TranslationHint};
 
 const POLL: Duration = Duration::from_millis(100);
 /// After the user scrolled, playback leaves the list alone this long.
@@ -977,7 +977,9 @@ impl MeetingView {
             return page.child(self.render_empty(note, cx));
         }
         let (hint, mut problem) = match note {
-            Some(n) if n.about == About::TranslationLanguage => (Some(n.text), None),
+            Some(n) if matches!(n.about, About::TranslationLanguage | About::TranslationProvider) => {
+                (Some(TranslationHint { text: n.text, by_provider: n.about == About::TranslationProvider }), None)
+            }
             n => (None, n.map(|n| n.text)),
         };
         if self.error.is_some() {
@@ -1246,10 +1248,13 @@ mod tests {
 
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::{AppContext as _, Entity, ListOffset, TestAppContext, VisualTestContext, px};
+    use tmee_ai::AiError;
+    use tmee_ai::fake::FakeModel;
     use tmee_model::{AudioPreset, FolderId, MeetingId, MeetingStatus, TrackKind};
-    use tmee_store::{Library, Meeting};
+    use tmee_store::{FolderContext, Library, Meeting};
 
     use super::test_support::*;
+    use crate::ai::test_support::{FakeAi, ai};
     use super::super::meeting_jobs::{About, Note, Services, Work, languages, note, running, set_finishing};
     use super::{MeetingView, PlayerState, language_name, meta_line, skip, started_at_label};
 
@@ -1499,6 +1504,60 @@ mod tests {
         cx.update(|_, cx| cx.set_global(services(&Arc::new(Engines { broken_translator: true, ..Default::default() }))));
         let (_view, cx) = page(cx, &lib, &other, &Arc::default());
         assert_eq!(cx.update(|_, cx| note(&other, cx)).map(|n| n.text), Some("Couldn't translate this transcript.".to_owned()));
+    }
+
+    /// Services whose provider for translation is this model.
+    fn translating(engines: &Arc<Engines>, model: Result<Arc<FakeModel>, AiError>) -> Services {
+        let backend = Arc::new(FakeAi::default());
+        backend.next.lock().unwrap().push(model);
+        let provider = tmee_ai::presets().into_iter().find(|p| p.id == "ollama").unwrap();
+        let mut s = Services { ai: ai(&backend), ..services(engines) };
+        s.settings.ai.translation_provider = Some(provider.id.clone());
+        s.settings.ai.providers = vec![provider];
+        s
+    }
+
+    #[gpui_kit::test]
+    fn the_chosen_provider_fills_in_missing_translations(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        add_lines(&lib, &id, 2);
+        untranslate(&lib, &id);
+        lib.set_folder_context(&lib.inbox(), &FolderContext { brief: String::new(), glossary: "Priya: data lead".into(), template: None }).unwrap();
+        let engines = Arc::new(Engines::default());
+        let model = Arc::new(FakeModel::answering(&["第一行"]));
+        cx.update(|cx| cx.set_global(translating(&engines, Ok(model.clone()))));
+        let (view, cx) = page(cx, &lib, &id, &Arc::default());
+        assert_eq!(texts(&view, cx)[1].1.as_deref(), Some("第一行"));
+        assert_eq!(engines.translators.load(Ordering::SeqCst), 0, "macOS does not translate as well");
+        let sent = model.requests.lock().unwrap()[0].user.clone();
+        assert!(sent.contains("Priya: data lead") && sent.ends_with("<text>\nline 1\n</text>\n"), "{sent}");
+        assert_eq!(cx.update(|_, cx| note(&id, cx)), None);
+    }
+
+    /// What is wrong with the provider is fixed in Tmee's settings, not in those of macOS.
+    #[gpui_kit::test]
+    fn a_provider_that_cannot_translate_says_why(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let (unset, refused) = (meeting(&lib, MeetingStatus::Ready), meeting(&lib, MeetingStatus::Ready));
+        for m in [&unset, &refused] {
+            add_lines(&lib, m, 2);
+            untranslate(&lib, m);
+        }
+        let engines = Arc::new(Engines::default());
+        let no_key = AiError::NotConfigured("Add an API key for Ollama in Settings.".into());
+        cx.update(|cx| cx.set_global(translating(&engines, Err(no_key))));
+        let (_view, cx) = page(cx, &lib, &unset, &Arc::default());
+        let expected = Note { text: "Add an API key for Ollama in Settings.".into(), about: About::TranslationProvider };
+        assert_eq!(cx.update(|_, cx| note(&unset, cx)), Some(expected));
+
+        let wrong_key = AiError::Auth("Ollama didn't accept the API key.".into());
+        let model = Arc::new(FakeModel::answering(&[]).failing(wrong_key));
+        cx.update(|_, cx| cx.set_global(translating(&engines, Ok(model))));
+        let (_view, cx) = page(cx, &lib, &refused, &Arc::default());
+        let expected = Note { text: "Ollama didn't accept the API key.".into(), about: About::TranslationProvider };
+        assert_eq!(cx.update(|_, cx| note(&refused, cx)), Some(expected));
+        assert_eq!(engines.translators.load(Ordering::SeqCst), 0);
     }
 
     #[gpui_kit::test]

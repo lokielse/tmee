@@ -80,10 +80,15 @@ fn translated_fills_line() {
 
     assert_eq!(m.translation_hint(), None);
     assert!(m.apply(&LiveEvent::TranslationUnavailable("Download Chinese".into())));
-    assert_eq!(m.translation_hint(), Some("Download Chinese"));
+    let hint = |by_provider| Some(tmee_app::transcript::TranslationHint { text: "Download Chinese".into(), by_provider });
+    assert_eq!(m.translation_hint(), hint(false), "macOS translates: its settings have the download");
     // It works after all.
     assert!(m.apply(&LiveEvent::Translated { id: b.id.clone(), text: "再见".into() }));
     assert_eq!(m.translation_hint(), None);
+
+    let mut by_provider = TranscriptModel::new(AudioPreset::SystemAndMic).translated_by_provider(true);
+    assert!(by_provider.apply(&LiveEvent::TranslationUnavailable("OpenAI didn't accept the API key.".into())));
+    assert!(by_provider.translation_hint().is_some_and(|h| h.by_provider), "Tmee's own settings fix a provider");
 }
 
 #[test]

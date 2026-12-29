@@ -65,7 +65,7 @@ pub(crate) struct Material<'a> {
 }
 
 /// The tags that mark the parts of a prompt.
-const TAGS: [&str; 5] = ["project", "glossary", "transcript", "earlier", "question"];
+const TAGS: [&str; 6] = ["project", "glossary", "transcript", "earlier", "question", "text"];
 
 /// `text` without anything that opens or closes a part of a prompt.
 pub(crate) fn inert(text: &str) -> String {

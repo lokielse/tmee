@@ -23,9 +23,10 @@
 //!
 //! Main thread: every `AppState` method may run on the UI's main thread, so none of them calls
 //! into the Translation framework (which answers through the main queue and would hang there).
-//! The translator is created lazily by the pipeline's translation thread on its first sentence
-//! (`LazyTranslator`); when that fails, the translator is unavailable for the whole recording and
-//! the pipeline reports it as `TranslationUnavailable`.
+//! Nor do they read the Keychain for the key of a provider that translates. The translator is
+//! created lazily by the pipeline's translation thread on its first sentence (`LazyTranslator`);
+//! when that fails, the translator is unavailable for the whole recording and the pipeline reports
+//! it as `TranslationUnavailable`.
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -40,7 +41,9 @@ use tmee_model::live::{SttEngine, Translator, needs_translation};
 use tmee_model::{AudioPreset, FolderId, MeetingId, TrackKind};
 use tmee_store::Library;
 
+use crate::ai::Ai;
 use crate::settings::{AiSettings, CaptureTargetRef, Settings, StartView};
+use crate::translation;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -108,6 +111,8 @@ pub struct AppDeps {
     /// Environment for each new session (`SessionDeps::default` in production).
     pub session_deps: Box<dyn Fn() -> SessionDeps>,
     pub live: Arc<dyn LiveFactory>,
+    /// For a provider that translates instead of macOS.
+    pub ai: Ai,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,13 +164,13 @@ struct Finishing {
     live: Option<Receiver<LiveEvent>>,
 }
 
+type Made = std::result::Result<Arc<dyn Translator>, String>;
+
 /// A translator created on its first use, on the calling (pipeline) thread; the result, or the
 /// error, is kept for the rest of the recording.
 struct LazyTranslator {
-    live: Arc<dyn LiveFactory>,
-    from: String,
-    to: String,
-    made: OnceLock<std::result::Result<Arc<dyn Translator>, String>>,
+    make: Box<dyn Fn() -> Made + Send + Sync>,
+    made: OnceLock<Made>,
 }
 
 impl Translator for LazyTranslator {
@@ -175,7 +180,7 @@ impl Translator for LazyTranslator {
     }
 
     fn translate(&self, text: &str) -> std::result::Result<String, String> {
-        match self.made.get_or_init(|| self.live.translator(&self.from, &self.to)) {
+        match self.made.get_or_init(|| (self.make)()) {
             Ok(t) => t.translate(text),
             Err(e) => Err(e.clone()),
         }
@@ -201,6 +206,7 @@ pub struct AppState {
     sources: Box<dyn SourceFactory>,
     session_deps: Box<dyn Fn() -> SessionDeps>,
     live: Arc<dyn LiveFactory>,
+    ai: Ai,
     active: Option<Active>,
     /// The recording started last, whose live events are forwarded.
     newest: Option<MeetingId>,
@@ -221,6 +227,7 @@ impl AppState {
             sources: deps.sources,
             session_deps: deps.session_deps,
             live: deps.live,
+            ai: deps.ai,
             active: None,
             newest: None,
             finishing: Vec::new(),
@@ -362,7 +369,8 @@ impl AppState {
             },
             None => (None, None),
         };
-        let cfg = SessionConfig { folder: self.target_folder(), title: meeting_title(), preset: s.preset, video: video_kind };
+        let folder = self.target_folder();
+        let cfg = SessionConfig { folder: folder.clone(), title: meeting_title(), preset: s.preset, video: video_kind };
         let (preset, meeting_language, live_on) = (s.preset, s.meeting_language.clone(), s.live_transcript);
         let translate_to = translation_target(s, None, &*self.live, &meeting_language);
         let session = RecordingSession::start_with_deps(&self.lib, cfg, Sources { audio, video }, (self.session_deps)())?;
@@ -377,8 +385,14 @@ impl AppState {
                 AudioPreset::MicOnly => vec![TrackKind::Mic],
             };
             let translator = translate_to.map(|to| {
-                let lazy = LazyTranslator { live: self.live.clone(), from: meeting_language.clone(), to, made: OnceLock::new() };
-                Arc::new(lazy) as Arc<dyn Translator>
+                // What the folder says about the project, for a provider that translates.
+                let context = self.lib.folder_context(&folder).unwrap_or_else(|e| {
+                    eprintln!("tmee: meeting {id}: cannot read its folder's brief and glossary: {e}");
+                    Default::default()
+                });
+                let (live, ai, settings, from) = (self.live.clone(), self.ai.clone(), s.ai.clone(), meeting_language.clone());
+                let make = move || translation::translator(&*live, &ai, &settings, &context, &from, &to);
+                Arc::new(LazyTranslator { make: Box::new(make), made: OnceLock::new() }) as Arc<dyn Translator>
             });
             let cfg = LiveConfig { meeting: id.clone(), preset, locale: meeting_language, tracks };
             let pipeline = LiveTranscript::start(self.lib.clone(), &session.bus(), session.media_clock(), cfg, self.live.stt(), Ok(translator));
@@ -666,14 +680,7 @@ pub fn format_elapsed(d: Duration) -> String {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use tmee_model::fake::FakeStt;
-
     use super::*;
-
-    /// Makes one translator (or fails to), which works until `dead`.
-    struct Factory {
-        made: std::result::Result<Arc<Mortal>, String>,
-    }
 
     #[derive(Default)]
     struct Mortal {
@@ -689,20 +696,9 @@ mod tests {
         }
     }
 
-    impl LiveFactory for Factory {
-        fn stt(&self) -> Arc<dyn SttEngine> {
-            Arc::new(FakeStt::new())
-        }
-        fn translator(&self, _: &str, _: &str) -> std::result::Result<Arc<dyn Translator>, String> {
-            self.made.clone().map(|t| t as Arc<dyn Translator>)
-        }
-        fn preferred_language(&self) -> String {
-            "zh-Hans".into()
-        }
-    }
-
+    /// Makes one translator (or fails to), which works until `dead`.
     fn lazy(made: std::result::Result<Arc<Mortal>, String>) -> LazyTranslator {
-        LazyTranslator { live: Arc::new(Factory { made }), from: "en".into(), to: "zh-Hans".into(), made: OnceLock::new() }
+        LazyTranslator { make: Box::new(move || made.clone().map(|t| t as Arc<dyn Translator>)), made: OnceLock::new() }
     }
 
     #[test]
