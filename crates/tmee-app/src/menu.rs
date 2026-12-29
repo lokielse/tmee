@@ -18,6 +18,7 @@ pub use tmee_app::menu_model::Lists;
 use tmee_app::menu_model::{LangItem, folder_language_items, folder_language_note, language_items, translation_items};
 use tmee_app::settings::{CaptureTargetRef, Settings, StartView};
 use tmee_app::shortcut;
+use tmee_app::updates::Version;
 use tmee_capture::macos::speech::LanguageOption;
 use tmee_capture::macos::{CaptureTarget, InputDevice};
 use tmee_model::{AudioPreset, VideoTargetKind};
@@ -37,6 +38,8 @@ pub struct MenuModel {
     /// The global shortcut could not be registered.
     pub hotkey_unavailable: bool,
     pub screen_granted: bool,
+    /// A newer Tmee than this one.
+    pub update: Option<Version>,
     pub lib: Library,
     pub lists: Arc<Mutex<Lists>>,
 }
@@ -215,6 +218,9 @@ impl MenuTarget {
         menu.addItem(&self.item("Settings…", MenuAction::ShowSettings, true, false));
         menu.addItem(&self.item("Permissions…", MenuAction::ShowPermissions, true, false));
         menu.addItem(&sep());
+        if let Some(new) = m.update {
+            menu.addItem(&self.item(&format!("Tmee {new} is available…"), MenuAction::ShowUpdate, true, false));
+        }
         let quit = self.item("Quit Tmee", MenuAction::Quit, true, false);
         quit.setKeyEquivalent(&NSString::from_str("q"));
         quit.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);

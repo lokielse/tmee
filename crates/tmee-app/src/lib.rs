@@ -19,3 +19,4 @@ pub mod settings_window;
 pub mod shortcut;
 pub mod transcript;
 pub mod translation;
+pub mod updates;

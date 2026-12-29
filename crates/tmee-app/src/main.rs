@@ -37,7 +37,7 @@ mod app {
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
     use gpui_kit::*;
@@ -53,6 +53,7 @@ mod app {
     use tmee_app::menu_model::language_label;
     use tmee_app::settings::default_settings_path;
     use tmee_app::settings_window;
+    use tmee_app::updates::{self, Checker};
     use tmee_capture::macos::notify::{self, NotifyAction, notify};
     use tmee_capture::macos::speech::{AppleSpeech, LangStatus, LanguageOption, speech_locales};
     use tmee_capture::macos::translate::translation_languages;
@@ -81,7 +82,9 @@ mod app {
         /// Tmee → Quit Tmee (Cmd-Q): the same finalize-waiting quit as the status item's Quit.
         QuitTmee,
         /// Tmee → Settings… (Cmd-,).
-        ShowSettings
+        ShowSettings,
+        /// Tmee → Check for Updates…
+        CheckForUpdates
     ]);
 
     pub fn run() {
@@ -126,6 +129,7 @@ mod app {
                 captions_open: false,
                 hotkey_unavailable: false,
                 screen_granted: permissions::screen_capture_granted(),
+                update: None,
                 lib: lib.clone(),
                 lists: lists.clone(),
             }));
@@ -151,9 +155,20 @@ mod app {
             settings_window::install(settings_window::Deps { state: state.clone(), ai: ai.clone(), lists: lists.clone(), actions: tx.clone() }, cx);
             library_window::set_speech(library_window::Speech { lists: lists.clone(), actions: tx.clone() }, cx);
             cx.on_action(|_: &ShowSettings, cx| cx.defer(|cx| settings_window::open(settings_window::Tab::General, cx)));
+            // The answer shows in the settings.
+            let check_tx = tx.clone();
+            cx.on_action(move |_: &CheckForUpdates, cx| {
+                let _ = check_tx.send(MenuAction::CheckForUpdates);
+                cx.defer(|cx| settings_window::open(settings_window::Tab::General, cx));
+            });
             cx.bind_keys([KeyBinding::new("cmd-q", QuitTmee, None), KeyBinding::new("cmd-,", ShowSettings, None)]);
             cx.set_menus([
-                Menu { name: "Tmee".into(), items: vec![MenuItem::action("Settings…", ShowSettings), MenuItem::separator(), MenuItem::action("Quit Tmee", QuitTmee)], disabled: false },
+                Menu { name: "Tmee".into(), items: vec![
+                        MenuItem::action("Settings…", ShowSettings),
+                        MenuItem::action("Check for Updates…", CheckForUpdates),
+                        MenuItem::separator(),
+                        MenuItem::action("Quit Tmee", QuitTmee),
+                    ], disabled: false },
                 Menu { name: "File".into(), items: vec![MenuItem::action("Close Window", library_window::CloseWindow)], disabled: false },
             ]);
             let live = LiveUi::new(state.clone(), tx.clone(), cx);
@@ -177,6 +192,7 @@ mod app {
                 start_after_recovery: false,
                 quit_requested: None,
                 reminder: Reminder::start(settings.reminder_enabled),
+                updates: Checker::github(SystemTime::now()),
             };
             ui.sync_hotkey(cx);
             ui.refresh_lists(cx);
@@ -266,6 +282,7 @@ mod app {
         /// When Quit was chosen: quit once nothing is recording or finishing, or at the deadline.
         quit_requested: Option<Instant>,
         reminder: Reminder,
+        updates: Checker,
     }
 
     /// A finished speech model download: the locale, and why it failed.
@@ -476,6 +493,7 @@ mod app {
 
             let s = self.state.read(cx);
             self.reminder.tick(s.settings().reminder_enabled, s.status() != RecorderStatus::Idle);
+            self.updates.tick(s.settings().check_for_updates, SystemTime::now());
             let status = s.status();
             let finishing = s.is_finishing();
             // Launch recovery is not waited for: an interrupted recovery runs again next launch.
@@ -500,6 +518,7 @@ mod app {
             m.quitting = quitting;
             m.captions_open = captions::is_open(cx);
             m.warnings = s.warnings().iter().map(warning_line).collect();
+            m.update = self.updates.state().available;
             let now = settings_window::Now { recording: status != RecorderStatus::Idle, shortcut_unavailable: m.hotkey_unavailable };
             if m.settings != *s.settings() {
                 m.settings = s.settings().clone();
@@ -511,6 +530,19 @@ mod app {
                 drop(m);
             }
             settings_window::set_now(now, cx);
+            settings_window::set_updates(self.updates.state(), cx);
+            self.announce_update(status != RecorderStatus::Idle, cx);
+        }
+
+        /// Tells about a newer version with a notification that opens its page.
+        fn announce_update(&mut self, recording: bool, cx: &mut App) {
+            let told = self.state.read(cx).settings().update_notified.clone();
+            let Some(new) = updates::news(self.updates.state(), told.as_deref(), recording) else { return };
+            notify("update", &format!("Tmee {new} is available"), "Click to see what is new and to download it.", Some(&new.page()), None);
+            // Remembered also when it cannot be saved, so it is told once in any case.
+            if let Err(e) = self.state.update(cx, |s, _| s.mark_update_notified(new.to_string())) {
+                eprintln!("tmee: {e}");
+            }
         }
 
         /// Registers the saved shortcut when it changed. There is none while the settings window
@@ -605,6 +637,16 @@ mod app {
                 }
                 MenuAction::OpenLibrary => {
                     self.live.open_main(None, cx);
+                    Ok(())
+                }
+                MenuAction::CheckForUpdates => {
+                    self.updates.check();
+                    Ok(())
+                }
+                MenuAction::ShowUpdate => {
+                    if let Some(new) = self.updates.state().available {
+                        cx.open_url(&new.page());
+                    }
                     Ok(())
                 }
                 MenuAction::SetIdentifySpeakers(on) => self.state.update(cx, |s, _| s.set_identify_speakers(on)),

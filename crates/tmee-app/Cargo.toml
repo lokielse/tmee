@@ -19,6 +19,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 crossbeam-channel = "0.5"
+# The versions and features that `tmee-ai` uses: the update check asks GitHub with them.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy"] }
+tokio = { version = "1", features = ["rt", "time"] }
 tmee-model = { path = "../tmee-model" }
 tmee-store = { path = "../tmee-store" }
 tmee-capture = { path = "../tmee-capture" }

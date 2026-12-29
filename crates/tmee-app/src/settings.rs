@@ -107,6 +107,10 @@ pub struct Settings {
     pub start_view: StartView,
     /// Last captions panel frame: x, y, width, height in screen points.
     pub captions_bounds: Option<[f32; 4]>,
+    /// Ask GitHub once a day whether there is a newer Tmee.
+    pub check_for_updates: bool,
+    /// The newest version a notification told about, so that each is told once.
+    pub update_notified: Option<String>,
     pub ai: AiSettings,
 }
 
@@ -127,6 +131,8 @@ impl Default for Settings {
             live_transcript: true,
             start_view: StartView::Captions,
             captions_bounds: None,
+            check_for_updates: true,
+            update_notified: None,
             ai: AiSettings::default(),
         }
     }

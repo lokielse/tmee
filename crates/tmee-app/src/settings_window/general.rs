@@ -18,6 +18,7 @@ use crate::menu_action::MenuAction;
 use crate::menu_model::{LangItem, language_items, language_label, translation_items};
 use crate::settings::{DEFAULT_HOTKEY, StartView};
 use crate::shortcut;
+use crate::updates::{Updates, Version};
 
 const START_VIEWS: [(StartView, &str); 3] = [(StartView::Captions, "Show captions"), (StartView::MainWindow, "Open main window"), (StartView::MenuBarOnly, "Menu bar only")];
 
@@ -249,6 +250,23 @@ impl SettingsView {
             "Captions and transcripts show both languages."
         };
 
+        let updates = cx.try_global::<Updates>().cloned().unwrap_or_default();
+        let check = Button::new("check-updates").outline().small().label("Check Now").disabled(updates.checking).on_click(cx.listener(|v, _, _, _| {
+            let _ = v.actions.send(MenuAction::CheckForUpdates);
+        }));
+        // Tmee installs nothing itself: the page of the release has the download.
+        let download = updates.available.map(|new| {
+            let page = Button::new("download-update").primary().small().label("Download…").on_click(move |_, _, cx| cx.open_url(&new.page()));
+            div().debug_selector(|| "download-update".into()).child(page)
+        });
+        let found = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().min_w_0().text_sm().child(updates.sentence(Version::current())))
+            .child(div().flex_none().debug_selector(|| "check-updates".into()).child(check))
+            .children(download);
+
         let folder = state.library().media_root().to_owned();
         let shown = home_relative(&folder);
 
@@ -299,6 +317,23 @@ impl SettingsView {
                 }),
                 cx,
             )))
+            .child(
+                field("Updates", cx).child(
+                    toggle(
+                        "check-for-updates",
+                        "Check for updates automatically",
+                        "Asks GitHub once a day. Nothing about you or your meetings is sent.",
+                        s.check_for_updates,
+                        false,
+                        cx.listener(|v, on: &bool, _, cx| {
+                            let on = *on;
+                            v.apply(|s| s.set_check_for_updates(on), cx);
+                        }),
+                        cx,
+                    )
+                    .child(found),
+                ),
+            )
             .child(
                 field("Recordings", cx).child(
                     column()
