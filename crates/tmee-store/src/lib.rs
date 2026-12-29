@@ -29,6 +29,8 @@ pub enum Error {
     Json(serde_json::Error),
     /// The operation is not allowed (e.g. deleting the Inbox).
     Forbidden(&'static str),
+    /// Why nothing was changed, as a sentence the user reads as it is.
+    Refused(&'static str),
     NotFound(String),
     /// Stored data could not be decoded.
     Corrupt(String),
@@ -43,6 +45,7 @@ impl std::fmt::Display for Error {
             Error::Io(e) => write!(f, "io error: {e}"),
             Error::Json(e) => write!(f, "json error: {e}"),
             Error::Forbidden(m) => write!(f, "not allowed: {m}"),
+            Error::Refused(m) => f.write_str(m),
             Error::NotFound(m) => write!(f, "not found: {m}"),
             Error::Corrupt(m) => write!(f, "corrupt data: {m}"),
         }

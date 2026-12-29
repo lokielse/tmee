@@ -59,7 +59,7 @@ impl Library {
     pub fn rename_speaker(&self, id: &MeetingId, cluster: i64, name: &str) -> Result<()> {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
-            return Err(Error::Forbidden("Use a name of 1–60 characters on one line."));
+            return Err(Error::Refused("Use a name of 1–60 characters on one line."));
         }
         if self.conn().execute(
             "UPDATE segments SET speaker=?3 WHERE meeting_id=?1 AND cluster=?2",
