@@ -16,7 +16,7 @@ use tmee_model::MeetingId;
 use tmee_model::live::Translator;
 use tmee_store::{Library, Meeting};
 
-use super::review_models::Progress;
+use super::review_models::{Progress, Whisper};
 use crate::app_state::{LiveFactory, translation_target};
 use crate::ai::Ai;
 use crate::settings::Settings;
@@ -53,7 +53,8 @@ pub(super) enum Work {
     /// Installing the speech model if it is missing.
     Preparing,
     Separating,
-    Refining,
+    /// Writing the transcript again with this Whisper.
+    Refining(Whisper),
     Restoring,
     Transcribing,
     Translating,
@@ -320,18 +321,18 @@ pub(crate) fn is_finishing(id: &MeetingId, cx: &App) -> bool {
 /// tests have their own.
 pub(crate) trait Reviewer: Send + Sync {
     /// Installs what is missing and returns where it is, as `review_models::prepare`.
-    fn prepare(&self, whisper: bool, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String>;
-    /// Rewrites the transcript (`whisper`) or names its speakers, as `review::run`.
-    fn run(&self, lib: &Library, id: &MeetingId, root: &Path, whisper: bool, locale: &str, cancel: &Cancel) -> Result<(), String>;
+    fn prepare(&self, whisper: Option<Whisper>, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String>;
+    /// Rewrites the transcript with `whisper`, or names its speakers, as `review::run`.
+    fn run(&self, lib: &Library, id: &MeetingId, root: &Path, whisper: Option<Whisper>, locale: &str, cancel: &Cancel) -> Result<(), String>;
 }
 
 struct LocalReview;
 
 impl Reviewer for LocalReview {
-    fn prepare(&self, whisper: bool, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String> {
+    fn prepare(&self, whisper: Option<Whisper>, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String> {
         super::review_models::prepare(whisper, cancel, progress)
     }
-    fn run(&self, lib: &Library, id: &MeetingId, root: &Path, whisper: bool, locale: &str, cancel: &Cancel) -> Result<(), String> {
+    fn run(&self, lib: &Library, id: &MeetingId, root: &Path, whisper: Option<Whisper>, locale: &str, cancel: &Cancel) -> Result<(), String> {
         super::review::run(lib, id, root, whisper, locale, cancel)
     }
 }
@@ -358,11 +359,14 @@ pub(super) fn start_review(lib: &Library, id: &MeetingId, work: Work, automatic:
     let Ok(m) = lib.meeting(id) else { return };
     let (locale, _) = languages(&m, services);
     let (lib, id) = (lib.clone(), id.clone());
-    let whisper = work == Work::Refining;
+    let whisper = match work {
+        Work::Refining(model) => Some(model),
+        _ => None,
+    };
     let done = {
         let (lib, id) = (lib.clone(), id.clone());
         move |result: Result<(), String>, cancelled: bool, cx: &mut App| {
-            let translate = whisper && result.is_ok();
+            let translate = whisper.is_some() && result.is_ok();
             set_downloading(&id, None, cx);
             // Whoever cancelled it knows why it stopped.
             let note = result.err().filter(|_| !cancelled).map(|text| Note { text, about: About::Transcription });
@@ -436,6 +440,8 @@ pub(crate) mod test_support {
         pub allowed: AtomicU8,
         /// How often a review ran to its end.
         pub reviewed: AtomicU8,
+        /// What each download and each review was for: speakers (`None`) or a Whisper model.
+        pub asked: Mutex<Vec<Option<Whisper>>>,
     }
 
     impl FakeReview {
@@ -451,12 +457,14 @@ pub(crate) mod test_support {
     }
 
     impl Reviewer for FakeReview {
-        fn prepare(&self, _: bool, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String> {
+        fn prepare(&self, whisper: Option<Whisper>, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String> {
+            self.asked.lock().unwrap().push(whisper);
             self.reports.iter().for_each(|p| progress(*p));
             self.wait(1, cancel)?;
             self.broken.clone().map_or(Ok(PathBuf::new()), Err)
         }
-        fn run(&self, _: &Library, _: &MeetingId, _: &Path, _: bool, _: &str, cancel: &Cancel) -> Result<(), String> {
+        fn run(&self, _: &Library, _: &MeetingId, _: &Path, whisper: Option<Whisper>, _: &str, cancel: &Cancel) -> Result<(), String> {
+            self.asked.lock().unwrap().push(whisper);
             self.wait(2, cancel)?;
             self.reviewed.fetch_add(1, Ordering::SeqCst);
             Ok(())

@@ -59,6 +59,20 @@ const WHISPER: Asset = Asset {
     ],
 };
 
+/// Large v3 turbo: more accurate than Small, about two and a half times as slow, and it needs
+/// about 2.5 GB of memory while it runs.
+const WHISPER_TURBO: Asset = Asset {
+    tag: "asr-models",
+    name: "sherpa-onnx-whisper-turbo",
+    size: 563_790_207,
+    sha256: "b11acbbcd660b44a8e0df33724feb5aaa709cf65668f2823d59f656312544f22",
+    members: &[
+        ("turbo-encoder.int8.onnx", "b02dcdf54f348741e93fe732b67d933c8dcb6735655f710640143081db38878b"),
+        ("turbo-decoder.int8.onnx", "20accd02388482eb3a46bd615631adfdc85e1eb2c7db9ea3f02a40ffe6b81547"),
+        ("turbo-tokens.txt", "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126"),
+    ],
+};
+
 const VAD: Asset = Asset { tag: "asr-models", name: "silero_vad.onnx", size: 643_854, sha256: "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6", members: &[] };
 
 const SEGMENTATION: Asset = Asset {
@@ -77,6 +91,44 @@ const EMBEDDING: Asset = Asset {
     members: &[],
 };
 
+/// The Whisper that refines a transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Whisper {
+    /// Quick, and good with clear speech.
+    Small,
+    /// Large v3 turbo: gets more names, terms and quiet first words right, and takes longer.
+    Turbo,
+}
+
+impl Whisper {
+    fn asset(self) -> Asset {
+        match self {
+            Whisper::Small => WHISPER,
+            Whisper::Turbo => WHISPER_TURBO,
+        }
+    }
+
+    /// The model's encoder, decoder and tokens, relative to the folder `prepare` returns.
+    pub(super) fn files(self) -> [String; 3] {
+        let asset = self.asset();
+        let file = |i: usize| format!("{}/{}", asset.name, asset.members[i].0);
+        [file(0), file(1), file(2)]
+    }
+}
+
+/// What a review needs: speaker identification (`None`), or a refinement with this Whisper.
+fn assets(whisper: Option<Whisper>) -> Vec<Asset> {
+    match whisper {
+        None => vec![RUNTIME, EMBEDDING, SEGMENTATION],
+        Some(model) => vec![RUNTIME, VAD, model.asset()],
+    }
+}
+
+/// How much a first run of this review downloads, in megabytes.
+pub(super) fn first_run_mb(whisper: Option<Whisper>) -> u64 {
+    (assets(whisper).iter().map(|a| a.size).sum::<u64>() + 500_000) / 1_000_000
+}
+
 /// Where the files come from.
 struct Source {
     /// The releases of a repository: a file is at `{base}/{tag}/{name}`.
@@ -93,17 +145,15 @@ impl Source {
     }
 }
 
-/// Installs what speaker identification (or, with `whisper`, refinement) needs and is not there
-/// yet, and returns the folder it is in. `progress` is called while something is downloaded, and
-/// not at all when nothing is missing. Blocks, for minutes on a first run.
-pub(super) fn prepare(whisper: bool, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String> {
+/// Installs what speaker identification (or, with `whisper`, a refinement with that model) needs
+/// and is not there yet, and returns the folder it is in. `progress` is called while something is
+/// downloaded, and not at all when nothing is missing. Blocks, for minutes on a first run.
+pub(super) fn prepare(whisper: Option<Whisper>, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String> {
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return Err("Local review requires Apple silicon.".into());
     }
     let root = PathBuf::from(std::env::var_os("HOME").ok_or("Cannot locate the home directory.")?).join("Library/Application Support/Tmee/review-models");
-    let models = if whisper { [VAD, WHISPER] } else { [EMBEDDING, SEGMENTATION] };
-    let assets: Vec<Asset> = std::iter::once(RUNTIME).chain(models).collect();
-    install(&root, &Source::github(), &assets, cancel, progress)?;
+    install(&root, &Source::github(), &assets(whisper), cancel, progress)?;
     Ok(root)
 }
 
@@ -541,10 +591,31 @@ mod tests {
     }
 
     #[test]
-    fn the_sizes_of_the_downloads_are_what_the_menu_promises() {
-        let mb = |assets: &[Asset]| assets.iter().map(|a| a.size).sum::<u64>().div_ceil(1_000_000);
-        assert_eq!(mb(&[RUNTIME, EMBEDDING, SEGMENTATION]), 64);
-        assert_eq!(mb(&[RUNTIME, VAD, WHISPER]), 671);
+    fn a_first_run_downloads_what_its_review_needs() {
+        let names = |whisper| assets(whisper).iter().map(|a| a.name).collect::<Vec<_>>();
+        assert_eq!(names(None), [RUNTIME.name, EMBEDDING.name, SEGMENTATION.name]);
+        assert_eq!(names(Some(Whisper::Small)), [RUNTIME.name, VAD.name, "sherpa-onnx-whisper-small"]);
+        assert_eq!(names(Some(Whisper::Turbo)), [RUNTIME.name, VAD.name, "sherpa-onnx-whisper-turbo"]);
+        assert_eq!([first_run_mb(None), first_run_mb(Some(Whisper::Small)), first_run_mb(Some(Whisper::Turbo))], [64, 670, 595]);
+    }
+
+    /// What is run was checked: a model's files are the ones its download is unpacked to.
+    #[test]
+    fn a_model_runs_from_the_files_that_were_verified() {
+        for model in [Whisper::Small, Whisper::Turbo] {
+            let asset = model.asset();
+            let verified: Vec<String> = asset.members.iter().map(|(file, _)| format!("{}/{file}", asset.name)).collect();
+            assert_eq!(model.files().to_vec(), verified);
+        }
+    }
+
+    #[test]
+    #[ignore = "downloads ~600 MB from GitHub; run with an isolated HOME"]
+    fn installs_whisper_turbo() {
+        let root = prepare(Some(Whisper::Turbo), &Cancel::default(), &mut |_| {}).unwrap();
+        for file in Whisper::Turbo.files() {
+            assert!(root.join(file).is_file());
+        }
     }
 
     #[test]
@@ -552,13 +623,13 @@ mod tests {
     fn installs_both_pipelines_and_reuses_runtime() {
         use std::os::unix::fs::MetadataExt;
         let quiet = |whisper| prepare(whisper, &Cancel::default(), &mut |_| {});
-        let root = quiet(false).unwrap();
+        let root = quiet(None).unwrap();
         let runtime = root.join(RUNTIME.name).join(RUNTIME.members[0].0);
         let inode = fs::metadata(&runtime).unwrap().ino();
         assert!(root.join(SEGMENTATION.name).join("model.onnx").is_file());
         assert!(root.join(EMBEDDING.name).is_file());
         assert!(!root.join(WHISPER.name).exists());
-        assert_eq!(quiet(true).unwrap(), root);
+        assert_eq!(quiet(Some(Whisper::Small)).unwrap(), root);
         assert_eq!(fs::metadata(runtime).unwrap().ino(), inode);
         assert!(root.join(VAD.name).is_file());
         assert_eq!(fs::read_dir(root.join(WHISPER.name)).unwrap().count(), 3);
