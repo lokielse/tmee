@@ -1,6 +1,9 @@
 //! Questions about one meeting and their answers, beside its transcript: what was asked, what is
 //! being answered, and where the next question is typed. The asking itself is `ask_jobs`'.
 //!
+//! The same panel, beside a folder's meetings, asks about all of them; there a citation opens the
+//! meeting it is in.
+//!
 //! Answers are drawn like summaries (`cited_text`): only their citations are links.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -11,11 +14,11 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tmee_ai::{AiError, ProviderConfig};
-use tmee_model::MeetingId;
-use tmee_store::{Answer, Library};
+use tmee_model::AnswerId;
+use tmee_store::{Answer, FolderAnswer, Library};
 
-use super::ask_jobs::{self, AskJobs, AskState, Asked};
-use super::cited_text::{PlayFrom, cited_text};
+use super::ask_jobs::{self, AskJobs, AskState, Asked, Subject};
+use super::cited_text::{Cited, OpenCited, PlayFrom, cited_text};
 use super::meeting_jobs::Services;
 use super::meeting_view::{ShowSide, Side, side_title};
 use super::started_at_label;
@@ -23,16 +26,67 @@ use super::summary_panel::{centered, no_transcript, open_settings};
 use crate::ai::destination;
 use crate::l10n::tr;
 
-/// Offered while nothing was asked yet.
+/// Offered while nothing was asked yet about a meeting,
 const SUGGESTIONS: [&str; 3] = [t!("What were the main points?"), t!("What do I have to do?"), t!("What was left open?")];
+/// and about the meetings of a folder.
+const FOLDER_SUGGESTIONS: [&str; 3] = [t!("What was decided in these meetings?"), t!("What do I have to do?"), t!("What is still open?")];
 /// Scrolled back this close to the end, the end is followed again.
 const FOLLOW: Pixels = px(32.0);
 
+/// A stored answer, as the panel shows it.
+struct Exchange {
+    id: AnswerId,
+    question: SharedString,
+    /// Markdown.
+    body: SharedString,
+    /// Who wrote it and when, and how much of a folder it read when that was not all.
+    made: SharedString,
+    /// By the number in their links.
+    citations: Vec<(u32, Cited)>,
+}
+
+impl Exchange {
+    fn made(provider: &str, model: &str, created_at: i64) -> Vec<String> {
+        [provider.to_owned(), model.to_owned(), started_at_label(created_at)].into_iter().filter(|p| !p.is_empty()).collect()
+    }
+}
+
+impl From<Answer> for Exchange {
+    fn from(a: Answer) -> Self {
+        Exchange {
+            made: Self::made(&a.provider, &a.model, a.created_at).join(" · ").into(),
+            citations: a.citations.iter().map(|c| (c.n, c.into())).collect(),
+            id: a.id,
+            question: a.question.into(),
+            body: a.body.into(),
+        }
+    }
+}
+
+impl From<FolderAnswer> for Exchange {
+    fn from(a: FolderAnswer) -> Self {
+        let mut made = Self::made(&a.provider, &a.model, a.created_at);
+        if a.meetings_read < a.meetings_total {
+            made.push(match a.meetings_read {
+                1 => trf!("read only the newest of {total} meetings", total = a.meetings_total),
+                read => trf!("read the {read} newest of {total} meetings", read = read, total = a.meetings_total),
+            });
+        }
+        Exchange {
+            made: made.join(" · ").into(),
+            citations: a.citations.iter().map(|c| (c.n, c.into())).collect(),
+            id: a.id,
+            question: a.question.into(),
+            body: a.body.into(),
+        }
+    }
+}
+
 pub(super) struct AskPanel {
-    id: MeetingId,
+    about: Subject,
     lib: Library,
     /// Oldest first.
-    answers: Vec<Answer>,
+    answers: Vec<Exchange>,
     /// Made when the panel is first drawn: it needs the window.
     input: Option<(Entity<InputState>, Subscription)>,
     scroll: ScrollHandle,
@@ -40,6 +94,7 @@ pub(super) struct AskPanel {
     /// read.
     following: bool,
     error: Option<String>,
+    /// The meeting has a transcript, or one of the folder's meetings has.
     has_transcript: bool,
     /// Still recording or being encoded.
     saving: bool,
@@ -47,20 +102,25 @@ pub(super) struct AskPanel {
 }
 
 impl EventEmitter<PlayFrom> for AskPanel {}
+impl EventEmitter<OpenCited> for AskPanel {}
 impl EventEmitter<ShowSide> for AskPanel {}
 
 impl AskPanel {
-    pub fn new(id: MeetingId, lib: Library, cx: &mut Context<Self>) -> Self {
+    pub fn new(about: Subject, lib: Library, cx: &mut Context<Self>) -> Self {
         let _jobs = cx.observe_global::<AskJobs>(|p, cx| {
-            if ask_jobs::asked(&p.id, cx).is_none() {
+            if ask_jobs::asked(&p.about, cx).is_none() {
                 p.load();
             }
             cx.notify();
         });
-        AskPanel { id, lib, answers: Vec::new(), input: None, scroll: ScrollHandle::new(), following: true, error: None, has_transcript: false, saving: false, _jobs }
+        AskPanel { about, lib, answers: Vec::new(), input: None, scroll: ScrollHandle::new(), following: true, error: None, has_transcript: false, saving: false, _jobs }
     }
 
-    /// The meeting was read again.
+    pub(super) fn about(&self) -> &Subject {
+        &self.about
+    }
+
+    /// The meeting, or the folder, was read again.
     pub fn refresh(&mut self, has_transcript: bool, saving: bool, cx: &mut Context<Self>) {
         self.has_transcript = has_transcript;
         self.saving = saving;
@@ -69,7 +129,11 @@ impl AskPanel {
     }
 
     fn load(&mut self) {
-        match self.lib.answers(&self.id) {
+        let answers = match &self.about {
+            Subject::Meeting(id) => self.lib.answers(id).map(|all| all.into_iter().map(Into::into).collect()),
+            Subject::Folder(id) => self.lib.folder_answers(id).map(|all| all.into_iter().map(Into::into).collect()),
+        };
+        match answers {
             Ok(answers) => {
                 self.answers = answers;
                 self.error = None;
@@ -90,7 +154,10 @@ impl AskPanel {
 
     /// Why there is nothing to ask about (yet).
     fn blocked(&self, cx: &App) -> Option<&'static str> {
-        no_transcript(&self.id, self.has_transcript, self.saving, cx)
+        match &self.about {
+            Subject::Meeting(id) => no_transcript(id, self.has_transcript, self.saving, cx),
+            Subject::Folder(_) => (!self.has_transcript).then(|| tr("No meeting in this folder has a transcript yet.")),
+        }
     }
 
     fn can_ask(&self, cx: &App) -> bool {
@@ -99,11 +166,11 @@ impl AskPanel {
 
     /// Asks, unless there is nothing to ask about or an answer is still being written.
     pub(super) fn ask(&mut self, question: &str, cx: &mut Context<Self>) -> bool {
-        let writing = ask_jobs::asked(&self.id, cx).is_some_and(|a| a.is_writing());
+        let writing = ask_jobs::asked(&self.about, cx).is_some_and(|a| a.is_writing());
         if question.trim().is_empty() || writing || !self.can_ask(cx) {
             return false;
         }
-        ask_jobs::start(&self.lib, &self.id, question.trim(), cx);
+        ask_jobs::start(&self.lib, &self.about, question.trim(), cx);
         self.following = true;
         true
     }
@@ -117,10 +184,14 @@ impl AskPanel {
         }
     }
 
-    /// Forgets what was asked about this meeting, also what is being answered.
+    /// Forgets what was asked here, also what is being answered.
     fn clear(&mut self, cx: &mut Context<Self>) {
-        ask_jobs::cancel(&self.id, cx);
-        self.error = self.lib.clear_answers(&self.id).err().map(|e| trf!("Couldn't clear the answers: {e}", e = e));
+        ask_jobs::cancel(&self.about, cx);
+        let cleared = match &self.about {
+            Subject::Meeting(id) => self.lib.clear_answers(id),
+            Subject::Folder(id) => self.lib.clear_folder_answers(id),
+        };
+        self.error = cleared.err().map(|e| trf!("Couldn't clear the answers: {e}", e = e));
         if self.error.is_none() {
             self.answers.clear();
         }
@@ -137,7 +208,11 @@ impl AskPanel {
         if let Some((input, _)) = &self.input {
             return input.clone();
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Ask about this meeting")));
+        let placeholder = match self.about {
+            Subject::Meeting(_) => tr("Ask about this meeting"),
+            Subject::Folder(_) => tr("Ask about this folder"),
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let entered = cx.subscribe_in(&input, window, |p, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 p.submit(window, cx);
@@ -153,7 +228,11 @@ impl AskPanel {
         let writing = asked.is_some_and(Asked::is_writing);
         let has_menu = !self.answers.is_empty() || asked.is_some();
         let (has_answers, this) = (!self.answers.is_empty(), cx.weak_entity());
-        let title = side_title(Side::Ask, window, cx.listener(|_, side: &Side, _, cx| cx.emit(ShowSide(*side))));
+        let title = match self.about {
+            Subject::Meeting(_) => side_title(Side::Ask, window, cx.listener(|_, side: &Side, _, cx| cx.emit(ShowSide(*side)))),
+            // Nothing else is beside a folder's meetings.
+            Subject::Folder(_) => div().text_sm().font_weight(FontWeight::SEMIBOLD).child(tr("Ask")).into_any_element(),
+        };
         h_flex()
             .flex_none()
             .h(px(40.0))
@@ -167,7 +246,7 @@ impl AskPanel {
                 d.child(
                     div()
                         .debug_selector(|| "stop-answer".into())
-                        .child(Button::new("stop-answer").outline().xsmall().label(tr("Stop")).on_click(cx.listener(|p, _, _, cx| ask_jobs::cancel(&p.id, cx)))),
+                        .child(Button::new("stop-answer").outline().xsmall().label(tr("Stop")).on_click(cx.listener(|p, _, _, cx| ask_jobs::cancel(&p.about, cx)))),
                 )
             })
             .when(!writing && has_menu, |d| {
@@ -195,7 +274,11 @@ impl AskPanel {
         };
         let blocked = self.blocked(cx);
         let hint: SharedString = blocked.map_or_else(|| destination(provider).into(), Into::into);
-        let suggestions = SUGGESTIONS.iter().enumerate().map(|(ix, question)| {
+        let (invitation, questions) = match self.about {
+            Subject::Meeting(_) => (tr("Ask anything about this meeting."), &SUGGESTIONS),
+            Subject::Folder(_) => (tr("Ask anything about the meetings in this folder."), &FOLDER_SUGGESTIONS),
+        };
+        let suggestions = questions.iter().enumerate().map(|(ix, question)| {
             let question = tr(question);
             div().debug_selector(move || format!("suggestion-{ix}")).child(
                 Button::new(("suggestion", ix)).outline().small().label(question).disabled(blocked.is_some()).on_click(cx.listener(|p, _, _, cx| {
@@ -203,29 +286,31 @@ impl AskPanel {
                 })),
             )
         });
-        page.child(tr("Ask anything about this meeting.")).child(v_flex().gap_1p5().items_center().children(suggestions)).child(div().text_xs().child(hint))
+        page.child(invitation).child(v_flex().gap_1p5().items_center().children(suggestions)).child(div().text_xs().child(hint))
     }
 
     fn render_question(&self, question: SharedString, cx: &App) -> Div {
         div().px_3().py_1p5().rounded_lg().bg(cx.theme().muted).text_sm().font_weight(FontWeight::MEDIUM).child(question)
     }
 
-    fn render_answer(&self, a: &Answer, cx: &mut Context<Self>) -> Div {
+    fn render_answer(&self, a: &Exchange, cx: &mut Context<Self>) -> Div {
         let (id, shown, clicked) = (a.id.clone(), cx.weak_entity(), cx.weak_entity());
         let text = cited_text(
             format!("answer-{}", a.id.0).into(),
-            a.body.clone().into(),
-            move |n, cx| shown.upgrade()?.read(cx).answers.iter().find(|a| a.id == id)?.citations.iter().find(|c| c.n == n).cloned(),
-            move |ms, cx| {
-                let _ = clicked.update(cx, |_, cx| cx.emit(PlayFrom(ms)));
+            a.body.clone(),
+            move |n, cx| shown.upgrade()?.read(cx).answers.iter().find(|a| a.id == id)?.citations.iter().find(|(number, _)| *number == n).map(|(_, c)| c.clone()),
+            move |cited, cx| {
+                let _ = clicked.update(cx, |_, cx| match &cited.meeting {
+                    Some((meeting, _)) => cx.emit(OpenCited { meeting: meeting.clone(), start_ms: cited.start_ms }),
+                    None => cx.emit(PlayFrom(cited.start_ms)),
+                });
             },
         );
-        let made = [a.provider.clone(), a.model.clone(), started_at_label(a.created_at)].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>();
         v_flex()
             .gap_2()
-            .child(self.render_question(a.question.clone().into(), cx))
+            .child(self.render_question(a.question.clone(), cx))
             .child(div().px_1().child(text))
-            .child(div().px_1().text_xs().text_color(cx.theme().muted_foreground).child(made.join(" · ")))
+            .child(div().px_1().text_xs().text_color(cx.theme().muted_foreground).child(a.made.clone()))
     }
 
     /// The question that has no stored answer (yet).
@@ -235,7 +320,11 @@ impl AskPanel {
         match &asked.state {
             AskState::Writing(text) if text.is_empty() => {
                 let name = Self::provider(cx).map_or(tr("The model").into(), |p| p.name.clone());
-                page.child(h_flex().px_1().gap_2().text_sm().text_color(muted).child(Spinner::new().xsmall()).child(trf!("{name} is reading the transcript…", name = name)))
+                let reading = match self.about {
+                    Subject::Meeting(_) => trf!("{name} is reading the transcript…", name = name),
+                    Subject::Folder(_) => trf!("{name} is reading the transcripts…", name = name),
+                };
+                page.child(h_flex().px_1().gap_2().text_sm().text_color(muted).child(Spinner::new().xsmall()).child(reading))
             }
             // Its citations are still line numbers: nothing to look up or to play.
             AskState::Writing(text) => page.child(div().px_1().child(cited_text("answer-draft".into(), text.clone(), |_, _| None, |_, _| {}).stream_fade(true))),
@@ -256,7 +345,7 @@ impl AskPanel {
                             .xsmall()
                             .label(tr("Try again"))
                             .disabled(!self.can_ask(cx))
-                            .on_click(cx.listener(|p, _, _, cx| ask_jobs::retry(&p.id, cx))),
+                            .on_click(cx.listener(|p, _, _, cx| ask_jobs::retry(&p.about, cx))),
                     ),
                 ),
         )
@@ -289,7 +378,7 @@ impl AskPanel {
 
 impl Render for AskPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let asked = ask_jobs::asked(&self.id, cx);
+        let asked = ask_jobs::asked(&self.about, cx);
         let input = self.input(window, cx);
         let page = v_flex().size_full().min_w_0().child(self.render_header(asked.as_ref(), window, cx));
         let error = self.error.clone().map(|e| div().flex_none().px_4().py_2().text_sm().text_color(cx.theme().danger).child(e));
@@ -315,13 +404,15 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use gpui_kit::{Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size};
+    use gpui_kit::component::Root;
+    use gpui_kit::{AppContext as _, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size};
     use tmee_ai::AiError;
     use tmee_ai::fake::FakeModel;
-    use tmee_model::{MeetingId, MeetingStatus};
-    use tmee_store::Library;
+    use tmee_model::{AnswerId, MeetingId, MeetingStatus};
+    use tmee_store::{FolderAnswer, Library};
 
-    use super::super::ask_jobs::{self, AskState};
+    use super::super::ask_jobs::{self, AskState, Subject};
+    use super::{AskPanel, Exchange};
     use super::super::meeting_jobs::Services;
     use super::super::meeting_view::test_support::{Players, add_lines, library, meeting, page, services};
     use super::super::meeting_view::{MeetingView, Side};
@@ -359,8 +450,12 @@ mod tests {
         lib.answers(id).unwrap().into_iter().map(|a| (a.question, a.body)).collect()
     }
 
+    fn asked(id: &MeetingId, cx: &mut VisualTestContext) -> Option<ask_jobs::Asked> {
+        cx.update(|_, cx| ask_jobs::asked(&Subject::Meeting(id.clone()), cx))
+    }
+
     fn idle(id: &MeetingId, cx: &mut VisualTestContext) -> bool {
-        cx.update(|_, cx| ask_jobs::asked(id, cx)).is_none()
+        asked(id, cx).is_none()
     }
 
     #[gpui_kit::test]
@@ -405,7 +500,7 @@ mod tests {
         let s = with_ai(vec![Ok(FakeModel::answering(&["half"]).failing(wrong_key.clone())), answers("whole")]);
         let (id, _view, cx) = open(cx, &lib, 3, s, &Arc::default());
         type_question("Why?", cx);
-        wait(cx, "the failure", |cx| cx.update(|_, cx| ask_jobs::asked(&id, cx)).is_some_and(|a| a.state == AskState::Failed(wrong_key.clone())));
+        wait(cx, "the failure", |cx| asked(&id, cx).is_some_and(|a| a.state == AskState::Failed(wrong_key.clone())));
         assert!(answered(&lib, &id).is_empty());
         click("retry-answer", cx);
         wait(cx, "the answer", |cx| idle(&id, cx));
@@ -420,12 +515,12 @@ mod tests {
         type_question("One?", cx);
         wait(cx, "the first answer", |cx| idle(&id, cx));
         type_question("Two?", cx);
-        wait(cx, "some text", |cx| cx.update(|_, cx| ask_jobs::asked(&id, cx)).is_some_and(|a| a.state == AskState::Writing("half".into())));
+        wait(cx, "some text", |cx| asked(&id, cx).is_some_and(|a| a.state == AskState::Writing("half".into())));
         // While it is written, Return asks nothing else.
         cx.simulate_input("Three?");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        assert_eq!(cx.update(|_, cx| ask_jobs::asked(&id, cx)).map(|a| a.question), Some("Two?".into()));
+        assert_eq!(asked(&id, cx).map(|a| a.question), Some("Two?".into()));
         click("stop-answer", cx);
         assert!(idle(&id, cx));
         assert_eq!(answered(&lib, &id), [("One?".into(), "first".into())]);
@@ -450,7 +545,7 @@ mod tests {
         wait(cx, "the text", |cx| {
             let (left, height) = below(cx);
             assert_eq!(left, px(0.0), "the end is shown while it is written, {height:?} down");
-            cx.update(|_, cx| ask_jobs::asked(&id, cx)).is_some_and(|a| a.state == AskState::Writing(whole.clone().into()))
+            asked(&id, cx).is_some_and(|a| a.state == AskState::Writing(whole.clone().into()))
         });
         let (left, height) = below(cx);
         assert!(height > px(500.0), "the answer is longer than the panel: {height:?}");
@@ -474,6 +569,68 @@ mod tests {
         cx.run_until_parked();
         assert!(answered(&lib, &id).is_empty());
         assert!(cx.debug_bounds("suggestion-0").is_some());
+    }
+
+    /// The questions about the Inbox, in a window of their own.
+    fn folder_panel<'a>(cx: &'a mut TestAppContext, lib: &Library, s: Services) -> (Entity<AskPanel>, &'a mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| cx.set_global(s));
+        let mut panel = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let p = cx.new(|cx| {
+                let mut p = AskPanel::new(Subject::Folder(lib.inbox()), lib.clone(), cx);
+                p.refresh(true, false, cx);
+                p
+            });
+            panel = Some(p.clone());
+            Root::new(p, window, cx)
+        });
+        cx.run_until_parked();
+        (panel.unwrap(), cx)
+    }
+
+    #[gpui_kit::test]
+    fn clearing_forgets_the_questions_about_a_folder_and_not_those_about_its_meetings(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        add_lines(&lib, &id, 3);
+        let (panel, cx) = folder_panel(cx, &lib, with_ai(vec![answers("first"), answers("second")]));
+        let about = Subject::Folder(lib.inbox());
+        cx.update(|_, cx| ask_jobs::start(&lib, &Subject::Meeting(id.clone()), "One?", cx));
+        wait(cx, "the answer about the meeting", |cx| idle(&id, cx));
+        type_question("Two?", cx);
+        wait(cx, "the answer about the folder", |cx| cx.update(|_, cx| ask_jobs::asked(&about, cx)).is_none());
+        assert_eq!(lib.folder_answers(&lib.inbox()).unwrap().len(), 1);
+        assert!(cx.debug_bounds("answers").is_some());
+
+        panel.update(cx, |p, cx| p.clear(cx));
+        cx.run_until_parked();
+        assert!(lib.folder_answers(&lib.inbox()).unwrap().is_empty());
+        assert_eq!(answered(&lib, &id).len(), 1, "the meeting keeps its own");
+        assert!(cx.debug_bounds("suggestion-0").is_some());
+    }
+
+    #[test]
+    fn an_answer_about_a_folder_says_when_it_read_only_some_of_the_meetings() {
+        let made = |read, total| {
+            let a = FolderAnswer {
+                id: AnswerId::new(),
+                folder: Default::default(),
+                created_at: 0,
+                question: "When?".into(),
+                provider: "Ollama".into(),
+                model: "m1".into(),
+                prompt_version: 1,
+                body: "On Monday.".into(),
+                citations: Vec::new(),
+                meetings_read: read,
+                meetings_total: total,
+            };
+            Exchange::from(a).made.to_string()
+        };
+        assert!(made(5, 5).starts_with("Ollama · m1 · ") && !made(5, 5).contains("newest"), "{}", made(5, 5));
+        assert!(made(3, 5).ends_with(" · read the 3 newest of 5 meetings"), "{}", made(3, 5));
+        assert!(made(1, 5).ends_with(" · read only the newest of 5 meetings"), "{}", made(1, 5));
     }
 
     #[gpui_kit::test]

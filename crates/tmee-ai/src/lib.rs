@@ -9,6 +9,7 @@ extern crate tmee_l10n;
 
 mod anthropic_api;
 mod ask;
+mod ask_folder;
 mod citations;
 pub mod cli;
 mod error;
@@ -29,6 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
 pub use ask::{ASK_PROMPT_VERSION, AskOptions, ask};
+pub use ask_folder::{ASK_FOLDER_PROMPT_VERSION, ask_folder};
 pub use citations::resolve;
 pub use error::AiError;
 pub use prompt::{PROMPT_VERSION, SummaryInput, summary_request};

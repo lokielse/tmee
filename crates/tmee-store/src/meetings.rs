@@ -241,6 +241,18 @@ impl Library {
         }
     }
 
+    /// The folder's meetings that are saved and have a transcript, newest first.
+    pub fn transcribed_meetings(&self, folder: &FolderId) -> Result<Vec<Meeting>> {
+        query_meetings(
+            &self.conn(),
+            &format!(
+                "SELECT {MEETING_COLS} FROM meetings WHERE folder_id = ?1 AND status NOT IN (?2, ?3)
+                 AND EXISTS (SELECT 1 FROM segments WHERE meeting_id = meetings.id) ORDER BY started_at DESC, id DESC"
+            ),
+            params![folder.0, MeetingStatus::Recording.as_str(), MeetingStatus::Finalizing.as_str()],
+        )
+    }
+
     pub fn meetings_with_status(&self, s: MeetingStatus) -> Result<Vec<Meeting>> {
         query_meetings(
             &self.conn(),

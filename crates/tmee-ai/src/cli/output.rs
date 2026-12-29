@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use super::AgentId;
 use super::runner::Output;
-use crate::local_time::local_time;
+use crate::local_time::{MONTHS, local_time};
 use tmee_l10n::tr;
 
 /// Why a run gave no answer.
@@ -228,6 +228,5 @@ pub(crate) fn reset_time(at: i64) -> String {
     if (t.tm_year, t.tm_yday) == (today.tm_year, today.tm_yday) {
         return time;
     }
-    const MONTHS: [&str; 12] = [t!("Jan"), t!("Feb"), t!("Mar"), t!("Apr"), t!("May"), t!("Jun"), t!("Jul"), t!("Aug"), t!("Sep"), t!("Oct"), t!("Nov"), t!("Dec")];
     trf!("on {month} {day} {time}", month = tr(MONTHS[t.tm_mon.clamp(0, 11) as usize]), day = t.tm_mday, time = time)
 }

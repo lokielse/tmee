@@ -1,20 +1,29 @@
-//! Answering questions about meetings in the background.
+//! Answering questions about a meeting, or about the meetings of a folder, in the background.
 //!
 //! Like summaries (`summary_jobs`), the jobs belong to the app, not to a page: an answer goes on
-//! being written when the page is left, and views observe `AskJobs`. One question per meeting at a
-//! time, each on a thread of its own; nobody asks so many at once that they would have to wait.
+//! being written when the page is left, and views observe `AskJobs`. One question per meeting or
+//! folder at a time, each on a thread of its own; nobody asks so many at once that they would
+//! have to wait.
 
 use std::collections::HashMap;
 
 use gpui_kit::*;
-use tmee_ai::{AiError, AskOptions, Cancel, ask};
-use tmee_model::MeetingId;
-use tmee_store::{Answer, Library};
+use tmee_ai::{AiError, AskOptions, Cancel, ask, ask_folder};
+use tmee_model::{FolderId, MeetingId};
+use tmee_store::Library;
 
 use super::meeting_jobs::Services;
 use super::model_stream::stream;
 
 use crate::l10n::tr;
+
+/// What a question is about.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Subject {
+    Meeting(MeetingId),
+    /// The meetings of a folder.
+    Folder(FolderId),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AskState {
@@ -37,7 +46,7 @@ impl Asked {
 }
 
 struct Job {
-    /// Tells it from an earlier, stopped job of the same meeting whose thread has not ended yet.
+    /// Tells it from an earlier, stopped job about the same subject whose thread has not ended yet.
     seq: u64,
     lib: Library,
     cancel: Cancel,
@@ -46,7 +55,7 @@ struct Job {
 
 #[derive(Default)]
 pub(super) struct AskJobs {
-    jobs: HashMap<MeetingId, Job>,
+    jobs: HashMap<Subject, Job>,
     last_seq: u64,
     /// The app is quitting: nothing starts any more.
     stopped: bool,
@@ -54,14 +63,15 @@ pub(super) struct AskJobs {
 
 impl Global for AskJobs {}
 
-pub(super) fn asked(id: &MeetingId, cx: &App) -> Option<Asked> {
-    Some(cx.try_global::<AskJobs>()?.jobs.get(id)?.asked.clone())
+pub(super) fn asked(about: &Subject, cx: &App) -> Option<Asked> {
+    Some(cx.try_global::<AskJobs>()?.jobs.get(about)?.asked.clone())
 }
 
-/// Asks the chosen provider about the meeting's transcript. Does nothing while an earlier question
-/// about this meeting is being answered; a failed one is forgotten.
-pub(super) fn start(lib: &Library, id: &MeetingId, question: &str, cx: &mut App) {
-    if asked(id, cx).is_some_and(|a| a.is_writing()) {
+/// Asks the chosen provider about the meeting's transcript, or about those of the folder's
+/// meetings. Does nothing while an earlier question about the same is being answered; a failed
+/// one is forgotten.
+pub(super) fn start(lib: &Library, about: &Subject, question: &str, cx: &mut App) {
+    if asked(about, cx).is_some_and(|a| a.is_writing()) {
         return;
     }
     let services = cx.try_global::<Services>().cloned();
@@ -74,44 +84,48 @@ pub(super) fn start(lib: &Library, id: &MeetingId, question: &str, cx: &mut App)
     let job = |state| Job { seq, lib: lib.clone(), cancel: cancel.clone(), asked: Asked { question: question.into(), state } };
     let provider = services.as_ref().and_then(|s| s.settings.ai.ask_provider().cloned());
     let (Some(services), Some(provider)) = (services, provider) else {
-        all.jobs.insert(id.clone(), job(AskState::Failed(AiError::NotConfigured(tr("Choose what answers questions in Settings.").into()))));
+        all.jobs.insert(about.clone(), job(AskState::Failed(AiError::NotConfigured(tr("Choose what answers questions in Settings.").into()))));
         return;
     };
-    all.jobs.insert(id.clone(), job(AskState::Writing(SharedString::default())));
+    all.jobs.insert(about.clone(), job(AskState::Writing(SharedString::default())));
     let options = AskOptions {
         language: services.settings.user_language.clone().unwrap_or_else(|| services.live.preferred_language()),
         user_name: services.settings.ai.user_name.clone(),
     };
     let work = {
-        let (lib, id, question) = (lib.clone(), id.clone(), question.to_owned());
+        let (lib, about, question) = (lib.clone(), about.clone(), question.to_owned());
         move |on_text: &mut dyn FnMut(&str)| {
             let model = services.ai.model(&provider)?;
-            ask(&lib, &id, &question, &*model, &options, &cancel, on_text)
+            // Stored: the views read the answer from the library.
+            match &about {
+                Subject::Meeting(id) => ask(&lib, id, &question, &*model, &options, &cancel, on_text).map(drop),
+                Subject::Folder(id) => ask_folder(&lib, id, &question, &*model, &options, &cancel, on_text).map(drop),
+            }
         }
     };
-    let (written, id) = (id.clone(), id.clone());
+    let (written, about) = (about.clone(), about.clone());
     stream(
         work,
         tr("Something went wrong while answering."),
         move |text, cx| set_text(&written, seq, text, cx),
-        move |result, cx| finish(&id, seq, result, cx),
+        move |result, cx| finish(&about, seq, result, cx),
         cx,
     );
 }
 
 /// Asks a failed question again.
-pub(super) fn retry(id: &MeetingId, cx: &mut App) {
-    let Some(job) = cx.default_global::<AskJobs>().jobs.get(id) else { return };
+pub(super) fn retry(about: &Subject, cx: &mut App) {
+    let Some(job) = cx.default_global::<AskJobs>().jobs.get(about) else { return };
     let (lib, question) = (job.lib.clone(), job.asked.question.clone());
-    start(&lib, id, &question, cx);
+    start(&lib, about, &question, cx);
 }
 
-/// Stops the meeting's question and forgets it. Stored answers stay.
-pub(super) fn cancel(id: &MeetingId, cx: &mut App) {
-    if asked(id, cx).is_none() {
+/// Stops the question about this and forgets it. Stored answers stay.
+pub(super) fn cancel(about: &Subject, cx: &mut App) {
+    if asked(about, cx).is_none() {
         return;
     }
-    if let Some(job) = cx.default_global::<AskJobs>().jobs.remove(id) {
+    if let Some(job) = cx.default_global::<AskJobs>().jobs.remove(about) {
         job.cancel.cancel();
     }
 }
@@ -125,28 +139,27 @@ pub fn stop_all(cx: &mut App) {
     }
 }
 
-fn set_text(id: &MeetingId, seq: u64, text: String, cx: &mut App) {
+fn set_text(about: &Subject, seq: u64, text: String, cx: &mut App) {
     // A stopped job's last words must not wake the views.
-    if cx.global::<AskJobs>().jobs.get(id).is_none_or(|j| j.seq != seq) {
+    if cx.global::<AskJobs>().jobs.get(about).is_none_or(|j| j.seq != seq) {
         return;
     }
-    if let Some(job) = cx.global_mut::<AskJobs>().jobs.get_mut(id) {
+    if let Some(job) = cx.global_mut::<AskJobs>().jobs.get_mut(about) {
         job.asked.state = AskState::Writing(text.into());
     }
 }
 
-fn finish(id: &MeetingId, seq: u64, result: Result<Answer, AiError>, cx: &mut App) {
-    if cx.global::<AskJobs>().jobs.get(id).is_none_or(|j| j.seq != seq) {
+fn finish(about: &Subject, seq: u64, result: Result<(), AiError>, cx: &mut App) {
+    if cx.global::<AskJobs>().jobs.get(about).is_none_or(|j| j.seq != seq) {
         return;
     }
     let all = cx.global_mut::<AskJobs>();
     match result {
-        // Stored: the views read it from the library.
-        Ok(_) | Err(AiError::Cancelled) => {
-            all.jobs.remove(id);
+        Ok(()) | Err(AiError::Cancelled) => {
+            all.jobs.remove(about);
         }
         Err(e) => {
-            if let Some(job) = all.jobs.get_mut(id) {
+            if let Some(job) = all.jobs.get_mut(about) {
                 job.asked.state = AskState::Failed(e);
             }
         }
@@ -160,29 +173,32 @@ mod tests {
     use gpui_kit::{TestAppContext, VisualTestContext};
     use tmee_ai::AiError;
     use tmee_ai::fake::FakeModel;
-    use tmee_model::{MeetingId, MeetingStatus};
+    use tmee_model::MeetingStatus;
     use tmee_store::Library;
 
     use super::super::meeting_jobs::Services;
     use super::super::meeting_view::test_support::{Engines, add_lines, library, meeting, page, services};
     use super::super::summary_jobs::test_support::{answers, wait, with_ai};
-    use super::{AskState, Asked, asked, cancel, retry, start, stop_all};
+    use super::{AskState, Asked, Subject, asked, cancel, retry, start, stop_all};
 
     /// A meeting of two lines, and a window to run in.
-    fn transcribed<'a>(cx: &'a mut TestAppContext, lib: &Library, s: Services) -> (MeetingId, &'a mut VisualTestContext) {
+    fn transcribed<'a>(cx: &'a mut TestAppContext, lib: &Library, s: Services) -> (Subject, &'a mut VisualTestContext) {
         let id = meeting(lib, MeetingStatus::Ready);
         add_lines(lib, &id, 2);
         cx.update(|cx| cx.set_global(s));
         let (_, cx) = page(cx, lib, &id, &Arc::default());
-        (id, cx)
+        (Subject::Meeting(id), cx)
     }
 
-    fn asked_of(id: &MeetingId, cx: &mut VisualTestContext) -> Option<Asked> {
-        cx.update(|_, cx| asked(id, cx))
+    fn asked_of(about: &Subject, cx: &mut VisualTestContext) -> Option<Asked> {
+        cx.update(|_, cx| asked(about, cx))
     }
 
-    fn bodies(lib: &Library, id: &MeetingId) -> Vec<(String, String)> {
-        lib.answers(id).unwrap().into_iter().map(|a| (a.question, a.body)).collect()
+    fn bodies(lib: &Library, about: &Subject) -> Vec<(String, String)> {
+        match about {
+            Subject::Meeting(id) => lib.answers(id).unwrap().into_iter().map(|a| (a.question, a.body)).collect(),
+            Subject::Folder(id) => lib.folder_answers(id).unwrap().into_iter().map(|a| (a.question, a.body)).collect(),
+        }
     }
 
     fn writing(question: &str, text: &str) -> Option<Asked> {
@@ -265,5 +281,26 @@ mod tests {
         cx.update(|_, cx| start(&lib, &id, "Why?", cx));
         let state = asked_of(&id, cx).map(|a| a.state);
         assert!(matches!(state, Some(AskState::Failed(AiError::NotConfigured(m))) if m.contains("Settings")));
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_is_asked_about_beside_its_meetings(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        // Both are in the Inbox; the second question is about the first meeting alone.
+        let s = with_ai(vec![answers("On Monday [2]."), Ok(FakeModel::answering(&["half"]).hanging())]);
+        let (one, cx) = transcribed(cx, &lib, s);
+        let folder = Subject::Folder(lib.inbox());
+        cx.update(|_, cx| start(&lib, &folder, "When?", cx));
+        assert_eq!(asked_of(&folder, cx), writing("When?", ""));
+        wait(cx, "the answer", |cx| asked_of(&folder, cx).is_none());
+        let stored = lib.folder_answers(&lib.inbox()).unwrap();
+        assert_eq!((stored[0].question.as_str(), stored[0].citations.len(), stored[0].meetings_read), ("When?", 1, 1));
+        assert!(stored[0].body.starts_with("On Monday [") && stored[0].body.ends_with(" · 0:02](tmee://cite/2)."), "{}", stored[0].body);
+        assert!(bodies(&lib, &one).is_empty());
+
+        cx.update(|_, cx| start(&lib, &one, "And here?", cx));
+        wait(cx, "some text", |cx| asked_of(&one, cx) == writing("And here?", "half"));
+        assert_eq!(asked_of(&folder, cx), None, "each has its own question");
+        cx.update(|_, cx| stop_all(cx));
     }
 }
