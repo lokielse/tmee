@@ -46,8 +46,16 @@ const RUNTIME: Asset = Asset {
         ("bin/sherpa-onnx-offline-speaker-diarization", "bb9a76de132f468bec52174f5d5fdbc94bbd818d25070720d5e5bda24d31c3d4"),
         ("bin/sherpa-onnx-vad-with-offline-asr", "962169e741d3ae854deb6f9c4578a54ae76debfe9fe78be657609a78dba5cfda"),
         ("lib/libonnxruntime.dylib", "3567d114f7299d559993e536d605a6f46d7bc9d2542004accc80ee9bf5457f0b"),
+        // What `Tmee voiceprints` loads. An installation from before it was needed lacks it, and
+        // is downloaded once more.
+        ("lib/libsherpa-onnx-c-api.dylib", "5c25bff7285fecacdbbb0a6b7be4e9eb3240b9e234adf9f00c34823992f88505"),
     ],
 };
+
+/// The library that makes an embedding of a voice, and the model it does that with, relative to
+/// the folder `prepare` returns. Both are there after `prepare(None, …)`.
+pub(super) const VOICE_LIBRARY: &str = "sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts/lib/libsherpa-onnx-c-api.dylib";
+pub(super) const VOICE_MODEL: &str = EMBEDDING.name;
 
 const WHISPER: Asset = Asset {
     tag: "asr-models",
@@ -609,6 +617,16 @@ mod tests {
             let verified: Vec<String> = asset.members.iter().map(|(file, _)| format!("{}/{file}", asset.name)).collect();
             assert_eq!(model.files().to_vec(), verified);
         }
+    }
+
+    #[test]
+    fn voices_are_listened_to_with_files_that_were_verified() {
+        let verified: Vec<String> = RUNTIME.members.iter().map(|(file, _)| format!("{}/{file}", RUNTIME.name)).collect();
+        assert!(verified.contains(&VOICE_LIBRARY.to_owned()), "{verified:?}");
+        assert_eq!(VOICE_MODEL, EMBEDDING.name);
+        // Both come with telling the speakers apart, which is when they are needed.
+        let names: Vec<_> = assets(None).iter().map(|a| a.name).collect();
+        assert!(names.contains(&RUNTIME.name) && names.contains(&EMBEDDING.name));
     }
 
     #[test]

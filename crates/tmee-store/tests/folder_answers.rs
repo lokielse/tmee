@@ -87,7 +87,7 @@ fn a_library_from_before_folder_answers_gains_them() {
     let (db, media) = (d.path().join("tmee.sqlite"), d.path().join("Library"));
     let f = Library::open(&db, &media).unwrap().create_folder("Atlas").unwrap();
     // As version 0.6.0 left it.
-    Connection::open(&db).unwrap().execute_batch("DROP TABLE folder_answers; PRAGMA user_version = 6;").unwrap();
+    Connection::open(&db).unwrap().execute_batch("DROP TABLE voiceprints; ALTER TABLE previous_transcripts DROP COLUMN voiceprints; DROP TABLE folder_answers; PRAGMA user_version = 6;").unwrap();
     let l = Library::open(&db, &media).unwrap();
     assert!(l.folder_answers(&f).unwrap().is_empty());
     let a = answer(&f, 1, "a");

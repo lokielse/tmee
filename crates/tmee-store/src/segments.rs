@@ -3,6 +3,7 @@ use serde::Serialize;
 use tmee_model::live::{Segment, SegmentId};
 use tmee_model::{MeetingId, TrackKind};
 
+use crate::voiceprints::{self, Voiceprint};
 use crate::{Error, Library, Result};
 
 const COLS: &str = "id, meeting_id, track, start_ms, end_ms, text, translation, cluster, speaker";
@@ -81,6 +82,7 @@ impl Library {
         for s in segs {
             insert(&tx, s)?;
         }
+        voiceprints::prune(&tx, id)?;
         tx.commit()?;
         Ok(())
     }
@@ -112,8 +114,20 @@ impl Library {
             })?)
     }
 
-    /// Compare-and-swap after slow local inference. Never overwrite intervening edits.
+    /// Compare-and-swap after slow local inference. Never overwrite intervening edits. The
+    /// speakers that stay keep what they sound like.
     pub fn save_review(&self, id: &MeetingId, before: &[Segment], after: &[Segment]) -> Result<()> {
+        self.swap(id, before, after, None)
+    }
+
+    /// As `save_review`, for a transcript whose speakers were told apart anew: `prints` is what
+    /// they sound like.
+    pub fn save_speakers(&self, id: &MeetingId, before: &[Segment], after: &[Segment], prints: &[Voiceprint]) -> Result<()> {
+        self.swap(id, before, after, Some(prints))
+    }
+
+    /// `prints`: the voiceprints that belong to `after`; `None` keeps the ones there are.
+    fn swap(&self, id: &MeetingId, before: &[Segment], after: &[Segment], prints: Option<&[Voiceprint]>) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         if after.is_empty() {
@@ -127,14 +141,18 @@ impl Library {
         }
         if !before.is_empty() {
             tx.execute(
-                "INSERT OR REPLACE INTO previous_transcripts VALUES (?1,?2)",
-                params![id.0, serde_json::to_string(before)?],
+                "INSERT OR REPLACE INTO previous_transcripts (meeting_id, body, voiceprints) VALUES (?1,?2,?3)",
+                params![id.0, serde_json::to_string(before)?, serde_json::to_string(&voiceprints::get(&tx, id)?)?],
             )?;
         }
         tx.execute("DELETE FROM segments WHERE meeting_id=?1", [&id.0])?;
         for line in after {
             insert(&tx, line)?;
         }
+        if let Some(prints) = prints {
+            voiceprints::set(&tx, id, prints)?;
+        }
+        voiceprints::prune(&tx, id)?;
         tx.commit()?;
         drop(conn);
         self.write_transcript_json(id)
@@ -142,14 +160,16 @@ impl Library {
 
     pub fn restore_previous(&self, id: &MeetingId) -> Result<()> {
         let current = self.segments(id)?;
-        let body: Option<String> = self
+        let previous: Option<(String, Option<String>)> = self
             .conn()
-            .query_row("SELECT body FROM previous_transcripts WHERE meeting_id=?1", [&id.0], |r| r.get(0))
+            .query_row("SELECT body, voiceprints FROM previous_transcripts WHERE meeting_id=?1", [&id.0], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        let Some(body) = body else {
+        let Some((body, prints)) = previous else {
             return Err(Error::Refused("There is no earlier transcript to restore."));
         };
         let previous: Vec<Segment> = serde_json::from_str(&body)?;
-        self.save_review(id, &current, &previous)
+        // Kept by an earlier version of Tmee: nothing is known about its voices.
+        let prints: Vec<Voiceprint> = prints.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
+        self.swap(id, &current, &previous, Some(&prints))
     }
 }

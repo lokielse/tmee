@@ -1,12 +1,13 @@
 //! Local, opt-in second pass on finalized recordings. All offsets are on the media timeline.
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use tmee_ai::Cancel;
 use tmee_model::live::{Segment, SegmentId, Speaker};
 use tmee_model::{AudioPreset, MeetingId, TrackKind};
-use tmee_store::Library;
+use tmee_store::{Library, Voiceprint};
 
-use super::review_models::{CANCELLED, Whisper, run as run_program};
+use super::review_models::{CANCELLED, VOICE_LIBRARY, VOICE_MODEL, Whisper, run as run_program};
 
 use crate::l10n::tr;
 
@@ -60,16 +61,22 @@ fn whisper_args(model: Whisper, language: &str) -> Vec<String> {
     ]
 }
 
-/// What the model says about one track: the speech as `whisper` hears it, else who speaks when.
-/// Cancelling ends the program that is running.
-fn infer(root: &Path, file: &Path, whisper: Option<Whisper>, language: &str, cancel: &Cancel) -> Result<String, String> {
-    // What a program complains about helps nobody; that it was cancelled is no failure.
-    let failed = |text: &str| if cancel.is_cancelled() { CANCELLED.to_owned() } else { text.to_owned() };
-    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let wav = tmp.path().join("audio.wav");
+/// What a failed program is said to have failed with: what it complains about helps nobody, and
+/// that it was cancelled is no failure.
+fn failed(text: &str, cancel: &Cancel) -> String {
+    if cancel.is_cancelled() { CANCELLED.to_owned() } else { text.to_owned() }
+}
+
+/// Writes the track's audio to `wav` as the models read it: 16 kHz, one channel, 16 bits.
+fn decode(file: &Path, wav: &Path, cancel: &Cancel) -> Result<(), String> {
     let mut convert = Command::new("/usr/bin/afconvert");
-    convert.arg(file).arg(&wav).args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"]);
-    run_program(&mut convert, cancel, || {}).map_err(|_| failed(tr("Could not decode this audio track.")))?;
+    convert.arg(file).arg(wav).args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"]);
+    run_program(&mut convert, cancel, || {}).map(drop).map_err(|_| failed(tr("Could not decode this audio track."), cancel))
+}
+
+/// What the model says about one track's audio: the speech as `whisper` hears it, else who speaks
+/// when. Cancelling ends the program that is running.
+fn infer(root: &Path, wav: &Path, whisper: Option<Whisper>, language: &str, cancel: &Cancel) -> Result<String, String> {
     let bin = root.join("sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts/bin");
     let mut cmd = if let Some(model) = whisper {
         let mut cmd = Command::new(bin.join("sherpa-onnx-vad-with-offline-asr"));
@@ -77,20 +84,88 @@ fn infer(root: &Path, file: &Path, whisper: Option<Whisper>, language: &str, can
         cmd
     } else {
         let mut cmd = Command::new(bin.join("sherpa-onnx-offline-speaker-diarization"));
-        cmd.args([
-            "--clustering.cluster-threshold=0.70",
-            "--segmentation.pyannote-model=sherpa-onnx-pyannote-segmentation-3-0/model.onnx",
-            "--embedding.model=wespeaker_en_voxceleb_resnet34_LM.onnx",
-        ]);
+        cmd.args(["--clustering.cluster-threshold=0.70", "--segmentation.pyannote-model=sherpa-onnx-pyannote-segmentation-3-0/model.onnx"]);
+        cmd.arg(format!("--embedding.model={VOICE_MODEL}"));
         cmd
     };
-    run_program(cmd.current_dir(root).arg(wav), cancel, || {}).map_err(|_| failed(tr("Local processing failed. Check the recording and language.")))
+    run_program(cmd.current_dir(root).arg(wav), cancel, || {}).map_err(|_| failed(tr("Local processing failed. Check the recording and language."), cancel))
+}
+
+/// How much of a speaker's speech a voiceprint is made of at most,
+const VOICE_MS: i64 = 60_000;
+/// how little of it is enough to tell a voice from,
+const VOICE_MIN_MS: i64 = 4_000;
+/// and how short a stretch of it is not worth listening to.
+const VOICE_PIECE_MS: i64 = 500;
+
+/// Where in a track `label` is heard best: the longest stretches in which nobody else speaks, up
+/// to `VOICE_MS` of them, in the order they were said. `None`: too little to tell a voice from.
+fn voice_ranges(turns: &[Row<'_>], label: &str) -> Option<Vec<(i64, i64)>> {
+    let mut pieces = Vec::new();
+    for &(start, end, _) in turns.iter().filter(|t| t.2 == label) {
+        // What is left of the turn once the others' turns are cut out of it.
+        let mut left = vec![(start, end)];
+        for &(a, b, _) in turns.iter().filter(|t| t.2 != label) {
+            left = left.into_iter().flat_map(|(s, e)| [(s, e.min(a)), (s.max(b), e)]).filter(|(s, e)| e > s).collect();
+        }
+        pieces.extend(left.into_iter().filter(|(s, e)| e - s >= VOICE_PIECE_MS));
+    }
+    pieces.sort_by_key(|&(s, e)| (s - e, s));
+    let mut total = 0;
+    pieces.retain_mut(|(s, e)| {
+        *e = (*e).min(*s + VOICE_MS - total);
+        total += (*e - *s).max(0);
+        e > s
+    });
+    pieces.sort();
+    (total >= VOICE_MIN_MS).then_some(pieces)
+}
+
+/// The embeddings that `Tmee voiceprints` printed, by speaker and of length 1. A line that is
+/// not one is left out.
+fn parse_voices(output: &str) -> HashMap<&str, Vec<f32>> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let label = words.next()?;
+            let embedding = words.map(|w| w.parse::<f32>().ok()).collect::<Option<Vec<_>>>()?;
+            // Of a number that is none (`inf`, `NaN`) the length is none either.
+            let length = embedding.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>().sqrt();
+            (length > 0.0 && length.is_finite()).then(|| (label, embedding.iter().map(|v| (f64::from(*v) / length) as f32).collect()))
+        })
+        .collect()
+}
+
+/// What each speaker of `turns` sounds like in the track's audio, as far as it can be told.
+/// `helper` is Tmee itself (`crate::voiceprints`).
+fn voices<'a>(helper: &Path, root: &Path, wav: &Path, turns: &[Row<'a>], labels: impl Iterator<Item = &'a str>, cancel: &Cancel) -> Result<HashMap<String, Vec<f32>>, String> {
+    let mut labels: Vec<&str> = labels.collect();
+    labels.sort_unstable();
+    let speakers: Vec<String> = labels
+        .into_iter()
+        .filter_map(|label| {
+            let ranges = voice_ranges(turns, label)?;
+            Some(format!("{label}={}", ranges.iter().map(|(s, e)| format!("{s}-{e}")).collect::<Vec<_>>().join(",")))
+        })
+        .collect();
+    if speakers.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut cmd = Command::new(helper);
+    cmd.arg("voiceprints").arg(root.join(VOICE_LIBRARY)).arg(root.join(VOICE_MODEL)).arg(wav).args(speakers);
+    let output = run_program(&mut cmd, cancel, || {})?;
+    Ok(parse_voices(&output).into_iter().map(|(label, e)| (label.to_owned(), e)).collect())
 }
 
 /// Names the speakers of the meeting's transcript, or with `whisper` writes the transcript again
 /// from its audio with that model. Nothing is changed before all of it is done, so cancelling
 /// leaves the transcript as it was.
-pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whisper>, locale: &str, cancel: &Cancel) -> Result<(), String> {
+///
+/// With `helper` (Tmee itself, see `crate::voiceprints`) the speakers that are told apart are
+/// also listened to, and what they sound like is kept with them. Without it, or when that fails,
+/// they are told apart all the same.
+pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whisper>, locale: &str, helper: Option<&Path>, cancel: &Cancel) -> Result<(), String> {
     let whisper = model.is_some();
     let meeting = lib.meeting(id).map_err(|e| e.to_string())?;
     let before = lib.segments(id).map_err(|e| e.to_string())?;
@@ -101,16 +176,19 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whis
         TrackKind::System
     };
     let mut changed = false;
-    let mut failed = None;
+    let mut failure = None;
+    let mut prints = Vec::new();
     for track in lib.tracks(id).map_err(|e| e.to_string())? {
         let kind = track.kind;
         if kind == TrackKind::Screen || (!whisper && kind != target) {
             continue;
         }
-        let output = match infer(root, &lib.meeting_dir(id).join(track.file_name), model, locale, cancel) {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let wav = tmp.path().join("audio.wav");
+        let output = match decode(&lib.meeting_dir(id).join(track.file_name), &wav, cancel).and_then(|()| infer(root, &wav, model, locale, cancel)) {
             Ok(out) => out,
             Err(e) if whisper && !cancel.is_cancelled() => {
-                failed = Some(e);
+                failure = Some(e);
                 continue;
             }
             Err(e) => return Err(e),
@@ -141,7 +219,7 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whis
             }
             changed = true;
         } else {
-            let mut clusters = std::collections::HashMap::new();
+            let mut clusters = HashMap::new();
             for line in after.iter_mut().filter(|s| s.track == kind) {
                 if let Some(label) = best(&rows, line.start_ms, line.end_ms) {
                     let next = clusters.len() as i64 + 1;
@@ -155,13 +233,25 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whis
                     line.speaker = None;
                 }
             }
+            if let Some(helper) = helper {
+                // In the audio file, which starts `start_offset_ms` into the meeting.
+                let turns: Vec<Row<'_>> = rows.iter().map(|&(start, end, label)| (start - track.start_offset_ms, end - track.start_offset_ms, label)).collect();
+                match voices(helper, root, &wav, &turns, clusters.keys().copied(), cancel) {
+                    Ok(heard) => prints.extend(clusters.iter().filter_map(|(label, &cluster)| {
+                        Some(Voiceprint { cluster, name: None, model: VOICE_MODEL.into(), embedding: heard.get(*label)?.clone() })
+                    })),
+                    Err(_) if cancel.is_cancelled() => return Err(CANCELLED.into()),
+                    // The speakers are told apart; only nobody will be recognised by this meeting.
+                    Err(e) => eprintln!("tmee: meeting {id}: no voiceprints: {e}"),
+                }
+            }
         }
     }
     if cancel.is_cancelled() {
         return Err(CANCELLED.into());
     }
     if !changed {
-        return Err(failed.unwrap_or_else(|| tr("No matching speech found. The transcript was kept.").into()));
+        return Err(failure.unwrap_or_else(|| tr("No matching speech found. The transcript was kept.").into()));
     }
     if whisper && meeting.language.is_none() {
         lib.set_meeting_languages(id, locale, meeting.translate_to.as_deref())
@@ -171,12 +261,153 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whis
     if whisper {
         // The microphone's file has what it heard of the speakers.
         after = tmee_core::live::echo::without_echoes(after);
+        return lib.save_review(id, &before, &after).map_err(|e| e.to_string());
     }
-    lib.save_review(id, &before, &after).map_err(|e| e.to_string())
+    lib.save_speakers(id, &before, &after, &prints).map_err(|e| e.to_string())
 }
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+
+    use tmee_store::{NewMeeting, TrackRecord};
+
     use super::*;
+
+    #[test]
+    fn a_voice_is_heard_where_nobody_else_speaks() {
+        let turns = [(0, 10_000, "a"), (4_000, 6_000, "b"), (12_000, 12_400, "a"), (20_000, 23_000, "a"), (30_000, 31_000, "b")];
+        // The middle of the first turn is the other speaker's as well, and 0.4 s say nothing.
+        assert_eq!(voice_ranges(&turns, "a"), Some(vec![(0, 4_000), (6_000, 10_000), (20_000, 23_000)]));
+        assert_eq!(voice_ranges(&turns, "b"), None, "one second is too little");
+        assert_eq!(voice_ranges(&turns, "c"), None);
+        assert_eq!(voice_ranges(&[(0, 3_999, "a")], "a"), None);
+        assert_eq!(voice_ranges(&[(0, 4_000, "a")], "a"), Some(vec![(0, 4_000)]));
+        // Half a second is the shortest stretch that is listened to.
+        assert_eq!(voice_ranges(&[(0, 3_500, "a"), (3_500, 5_000, "b"), (5_000, 5_500, "a")], "a"), Some(vec![(0, 3_500), (5_000, 5_500)]));
+        assert_eq!(voice_ranges(&[(0, 4_000, "a"), (4_000, 5_000, "b"), (5_000, 5_499, "a")], "a"), Some(vec![(0, 4_000)]));
+    }
+
+    #[test]
+    fn a_voice_is_made_of_the_longest_stretches_up_to_a_minute() {
+        let turns = [(0, 20_000, "a"), (30_000, 80_000, "a"), (100_000, 105_000, "a"), (200_000, 230_000, "a")];
+        // Fifty seconds, then ten of the thirty; the shorter ones are not needed.
+        assert_eq!(voice_ranges(&turns, "a"), Some(vec![(30_000, 80_000), (200_000, 210_000)]));
+    }
+
+    #[test]
+    fn what_the_helper_prints_is_read_by_speaker_at_length_one() {
+        let heard = parse_voices("speaker_00 3 4\nnoise\nspeaker_01 0 0\nspeaker_02 1 x\nspeaker_03 NaN 1\n\nspeaker_04 -2e0 0 0\nspeaker_05 inf 1\nspeaker_06 1e39 1\n");
+        let mut speakers: Vec<_> = heard.iter().map(|(label, e)| (*label, e.clone())).collect();
+        speakers.sort_by_key(|(label, _)| *label);
+        assert_eq!(speakers, [("speaker_00", vec![0.6, 0.8]), ("speaker_04", vec![-1.0, 0.0, 0.0])]);
+    }
+
+    /// A program that prints `output`, having written what it was started with to `<path>.args`.
+    fn program(path: &Path, output: &str, exit: i32) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}.args'\ncat <<'END'\n{output}\nEND\nexit {exit}\n", path.display());
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn started_with(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(format!("{}.args", path.display())).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+
+    /// A meeting with twenty seconds of silence on its system track, which starts a second in,
+    /// and three lines; `root` has a program that hears two speakers take turns in it.
+    fn recorded(dir: &Path) -> (Library, MeetingId, PathBuf) {
+        let lib = Library::open(&dir.join("db"), &dir.join("Library")).unwrap();
+        let id = lib.create_meeting(NewMeeting { folder: lib.inbox(), title: "Sync".into(), started_at: 0, audio_preset: AudioPreset::SystemAndMic, video: None }).unwrap().id;
+        let samples = 20 * 16_000u32;
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend([16_000u32.to_le_bytes(), 32_000u32.to_le_bytes()].concat());
+        wav.extend([2u16.to_le_bytes(), 16u16.to_le_bytes()].concat());
+        wav.extend(b"data");
+        wav.extend((samples * 2).to_le_bytes());
+        wav.resize(wav.len() + samples as usize * 2, 0);
+        let size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(lib.meeting_dir(&id).join("system.wav"), wav).unwrap();
+        lib.add_track(&id, TrackRecord { kind: TrackKind::System, file_name: "system.wav".into(), start_offset_ms: 1000, sample_rate: 16_000, channels: 1 }).unwrap();
+        lib.set_status(&id, tmee_model::MeetingStatus::Ready).unwrap();
+        for (start_ms, end_ms) in [(1_000, 5_000), (6_000, 11_000), (12_000, 17_000)] {
+            let line = Segment { speaker: None, id: SegmentId::new(), meeting: id.clone(), track: TrackKind::System, start_ms, end_ms, text: "words".into(), translation: None };
+            lib.add_segment(&line).unwrap();
+        }
+        let root = dir.join("models");
+        program(
+            &root.join("sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts/bin/sherpa-onnx-offline-speaker-diarization"),
+            "Started\n0.000 -- 4.500 speaker_01\n5.000 -- 10.000 speaker_00\n11.000 -- 16.000 speaker_01",
+            0,
+        );
+        (lib, id, root)
+    }
+
+    fn speakers(lib: &Library, id: &MeetingId) -> Vec<String> {
+        lib.segments(id).unwrap().into_iter().map(|s| s.speaker.map_or_else(String::new, |s| format!("{} {}", s.cluster, s.name))).collect()
+    }
+
+    #[test]
+    fn the_speakers_that_are_told_apart_are_listened_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (lib, id, root) = recorded(tmp.path());
+        let helper = tmp.path().join("Tmee");
+        program(&helper, "speaker_00 3 4\nspeaker_01 0 2", 0);
+        run(&lib, &id, &root, None, "en-US", Some(&helper), &Cancel::default()).unwrap();
+        assert_eq!(speakers(&lib, &id), ["1 Speaker 1", "2 Speaker 2", "1 Speaker 1"], "numbered as they first speak");
+        let prints = lib.voiceprints(&id).unwrap();
+        assert_eq!(prints.iter().map(|p| (p.cluster, p.name.clone(), p.model.as_str(), p.embedding.clone())).collect::<Vec<_>>(), [
+            (1, None, "wespeaker_en_voxceleb_resnet34_LM.onnx", vec![0.0, 1.0]),
+            (2, None, "wespeaker_en_voxceleb_resnet34_LM.onnx", vec![0.6, 0.8]),
+        ]);
+
+        // Tmee was started to listen to the file that the speakers were told apart in, where
+        // each of them speaks alone, at the times in that file.
+        let args = started_with(&helper);
+        assert_eq!(args[0], "voiceprints");
+        assert_eq!(args[1..3], [root.join(VOICE_LIBRARY).display().to_string(), root.join(VOICE_MODEL).display().to_string()]);
+        assert!(args[3].ends_with("/audio.wav"), "{args:?}");
+        assert_eq!(args[4..], ["speaker_00=5000-10000", "speaker_01=0-4500,11000-16000"]);
+        let diarization = started_with(&root.join("sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts/bin/sherpa-onnx-offline-speaker-diarization"));
+        assert_eq!(diarization.last(), Some(&args[3]));
+        assert!(diarization.contains(&"--embedding.model=wespeaker_en_voxceleb_resnet34_LM.onnx".to_owned()), "{diarization:?}");
+    }
+
+    #[test]
+    fn speakers_are_told_apart_also_when_they_cannot_be_listened_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (lib, id, root) = recorded(tmp.path());
+        // Nothing to listen with.
+        run(&lib, &id, &root, None, "en-US", None, &Cancel::default()).unwrap();
+        assert_eq!(speakers(&lib, &id), ["1 Speaker 1", "2 Speaker 2", "1 Speaker 1"]);
+        assert!(lib.voiceprints(&id).unwrap().is_empty());
+
+        // Listening fails, and then hears only one of them.
+        let helper = tmp.path().join("Tmee");
+        program(&helper, "speaker_00 3 4", 1);
+        run(&lib, &id, &root, None, "en-US", Some(&helper), &Cancel::default()).unwrap();
+        assert!(lib.voiceprints(&id).unwrap().is_empty());
+        program(&helper, "speaker_00 3 4", 0);
+        run(&lib, &id, &root, None, "en-US", Some(&helper), &Cancel::default()).unwrap();
+        assert_eq!(lib.voiceprints(&id).unwrap().iter().map(|p| p.cluster).collect::<Vec<_>>(), [2]);
+        assert_eq!(speakers(&lib, &id), ["1 Speaker 1", "2 Speaker 2", "1 Speaker 1"]);
+
+        // Stopped while it listens: the transcript stays as it was.
+        lib.rename_speaker(&id, 2, "Priya").unwrap();
+        let cancel = Cancel::default();
+        std::fs::write(&helper, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let stop = cancel.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            stop.cancel();
+        });
+        assert_eq!(run(&lib, &id, &root, None, "en-US", Some(&helper), &cancel), Err(CANCELLED.to_owned()));
+        stopper.join().unwrap();
+        assert_eq!(speakers(&lib, &id), ["1 Speaker 1", "2 Priya", "1 Speaker 1"]);
+        assert_eq!(lib.voiceprints(&id).unwrap().iter().map(|p| p.name.clone()).collect::<Vec<_>>(), [Some("Priya".to_owned())]);
+    }
     #[test]
     fn overlap_uses_track_offset_and_keeps_the_same_cluster_after_a_gap() {
         let turns = parse(
@@ -215,6 +446,82 @@ mod tests {
     }
 }
 
+/// Two system voices take turns in two meetings; whoever was named in the first is recognised in
+/// the second. Run the test program itself, so that only it gets the other home:
+///
+/// ```text
+/// cargo build -p tmee-app && cargo test -p tmee-app --lib --no-run
+/// HOME=<an empty folder> TMEE_APP=target/debug/tmee-app <the test program> --ignored voices_are_recognised
+/// ```
+#[test]
+#[ignore = "downloads ~64 MB from GitHub (run with an isolated HOME), speaks with /usr/bin/say, and needs the built app in TMEE_APP"]
+fn voices_are_recognised_in_a_later_meeting() {
+    use tmee_store::{NewMeeting, TrackRecord};
+    let helper = std::path::PathBuf::from(std::env::var_os("TMEE_APP").expect("TMEE_APP: where the built tmee-app is"));
+    let cancel = Cancel::default();
+    let root = super::review_models::prepare(None, &cancel, &mut |_| {}).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = Library::open(&tmp.path().join("db"), &tmp.path().join("Library")).unwrap();
+    // 16 kHz, one channel, 16 bits: what `voice` says, without the file's head.
+    let say = |voice: &str, text: &str| -> Vec<u8> {
+        let (aiff, wav) = (tmp.path().join("say.aiff"), tmp.path().join("say.wav"));
+        assert!(Command::new("/usr/bin/say").args(["-v", voice, "-o"]).arg(&aiff).arg(text).status().unwrap().success(), "no voice {voice}");
+        decode(&aiff, &wav, &cancel).unwrap();
+        let file = std::fs::read(&wav).unwrap();
+        let data = file.windows(4).position(|w| w == b"data").unwrap() + 8;
+        file[data..].to_vec()
+    };
+    let meeting = |started_at: i64, turns: &[(&str, &str)]| -> MeetingId {
+        let id = lib.create_meeting(NewMeeting { folder: lib.inbox(), title: "Sync".into(), started_at, audio_preset: AudioPreset::SystemAndMic, video: None }).unwrap().id;
+        let mut pcm = Vec::new();
+        for (voice, text) in turns {
+            let start_ms = pcm.len() as i64 / 32;
+            pcm.extend(say(voice, text));
+            let line = Segment { speaker: None, id: SegmentId::new(), meeting: id.clone(), track: TrackKind::System, start_ms, end_ms: pcm.len() as i64 / 32, text: (*text).into(), translation: None };
+            lib.add_segment(&line).unwrap();
+            // Half a second before the next one starts.
+            pcm.resize(pcm.len() + 16_000, 0);
+        }
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend([16_000u32.to_le_bytes(), 32_000u32.to_le_bytes()].concat());
+        wav.extend([2u16.to_le_bytes(), 16u16.to_le_bytes()].concat());
+        wav.extend(b"data");
+        wav.extend((pcm.len() as u32).to_le_bytes());
+        wav.extend(pcm);
+        let size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(lib.meeting_dir(&id).join("system.wav"), wav).unwrap();
+        lib.add_track(&id, TrackRecord { kind: TrackKind::System, file_name: "system.wav".into(), start_offset_ms: 0, sample_rate: 16_000, channels: 1 }).unwrap();
+        lib.set_status(&id, tmee_model::MeetingStatus::Ready).unwrap();
+        run(&lib, &id, &root, None, "en-US", Some(&helper), &cancel).unwrap();
+        id
+    };
+    let clusters = |id: &MeetingId| -> Vec<i64> { lib.segments(id).unwrap().into_iter().map(|s| s.speaker.expect("a speaker").cluster).collect() };
+
+    let first = meeting(1000, &[
+        ("Daniel", "Morning everyone, let us go through the release. Two items are still open, the migration script and the change log."),
+        ("Samantha", "I looked at the numbers from last week and the conversion rate went up slightly. We should keep the experiment running."),
+        ("Daniel", "Because of that I do not think Friday works any more. Let us move the release to Monday and tell the others today."),
+    ]);
+    let heard = clusters(&first);
+    assert!(heard[0] == heard[2] && heard[0] != heard[1], "{heard:?}");
+    assert_eq!(lib.voiceprints(&first).unwrap().len(), 2);
+    assert!(tmee_core::voices::suggested_names(&lib, &first).unwrap().is_empty(), "nobody has a name yet");
+    lib.rename_speaker(&first, heard[0], "Daniel").unwrap();
+    lib.rename_speaker(&first, heard[1], "Samantha").unwrap();
+
+    let second = meeting(2000, &[
+        ("Samantha", "Can somebody share the screen please? I would like to walk through the design for the new onboarding flow first."),
+        ("Daniel", "Sure, give me a second. The staging server was restarted this morning, so the first page may take a while to load."),
+        ("Samantha", "Thank you. While we wait, the budget for the next quarter was approved yesterday, with two small changes."),
+    ]);
+    let heard = clusters(&second);
+    assert!(heard[0] == heard[2] && heard[0] != heard[1], "{heard:?}");
+    let suggested = tmee_core::voices::suggested_names(&lib, &second).unwrap();
+    assert_eq!(suggested.get(&heard[0]).map(String::as_str), Some("Samantha"), "{suggested:?}");
+    assert_eq!(suggested.get(&heard[1]).map(String::as_str), Some("Daniel"), "{suggested:?}");
+}
+
 #[test]
 #[ignore = "requires downloaded review models and a two-voice ABAB WAV fixture"]
 fn local_review_round_trip() {
@@ -245,21 +552,21 @@ fn local_review_round_trip() {
     )
     .unwrap();
     lib.set_status(&id, tmee_model::MeetingStatus::Ready).unwrap();
-    run(&lib, &id, &root, Some(Whisper::Small), "en-US", &Cancel::default()).unwrap();
+    run(&lib, &id, &root, Some(Whisper::Small), "en-US", None, &Cancel::default()).unwrap();
     assert_eq!(lib.segments(&id).unwrap().len(), 4);
     assert_eq!(lib.meeting(&id).unwrap().language.as_deref(), Some("en-US"));
     assert!(lib.search("Monday").unwrap()[0].start_ms >= 1200);
-    run(&lib, &id, &root, None, "en-US", &Cancel::default()).unwrap();
+    run(&lib, &id, &root, None, "en-US", None, &Cancel::default()).unwrap();
     lib.rename_speaker(&id, 1, "Alice").unwrap();
     let lines = lib.segments(&id).unwrap();
     assert_eq!(
         lines.iter().map(|s| s.speaker.as_ref().unwrap().name.as_str()).collect::<Vec<_>>(),
         ["Alice", "Speaker 2", "Alice", "Speaker 2"]
     );
-    run(&lib, &id, &root, Some(Whisper::Small), "en-US", &Cancel::default()).unwrap();
+    run(&lib, &id, &root, Some(Whisper::Small), "en-US", None, &Cancel::default()).unwrap();
     lib.restore_previous(&id).unwrap();
     assert_eq!(lib.segments(&id).unwrap(), lines);
     lib.rename_speaker(&id, 2, "Alice").unwrap();
-    run(&lib, &id, &root, Some(Whisper::Small), "en-US", &Cancel::default()).unwrap();
+    run(&lib, &id, &root, Some(Whisper::Small), "en-US", None, &Cancel::default()).unwrap();
     assert_eq!(lib.segments(&id).unwrap()[1].speaker.as_ref().unwrap().cluster, 2);
 }

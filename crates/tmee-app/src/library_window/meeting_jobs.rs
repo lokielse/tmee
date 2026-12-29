@@ -334,7 +334,9 @@ impl Reviewer for LocalReview {
         super::review_models::prepare(whisper, cancel, progress)
     }
     fn run(&self, lib: &Library, id: &MeetingId, root: &Path, whisper: Option<Whisper>, locale: &str, cancel: &Cancel) -> Result<(), String> {
-        super::review::run(lib, id, root, whisper, locale, cancel)
+        // Tmee itself listens to the speakers it told apart (`crate::voiceprints`).
+        let helper = std::env::current_exe().ok();
+        super::review::run(lib, id, root, whisper, locale, helper.as_deref(), cancel)
     }
 }
 

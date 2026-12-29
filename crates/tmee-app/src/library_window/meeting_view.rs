@@ -249,11 +249,36 @@ fn download_label(p: Progress) -> String {
     trf!("Downloading models… {done} of {total} MB", done = p.done / 1_000_000, total = (p.total + 500_000) / 1_000_000)
 }
 
+/// What the Review menu offers for one of the meeting's speakers.
+#[derive(Debug, PartialEq)]
+struct VoiceChoice {
+    label: String,
+    cluster: i64,
+    /// The name to give the speaker, or with `ask` the one they have, to start from.
+    name: String,
+    /// Asks for a name first.
+    ask: bool,
+}
+
+/// First what takes one click, the names of those who sound like somebody (`suggested`), then a
+/// new name for each speaker (`names`: what they are called now).
+fn voice_choices(names: &std::collections::BTreeMap<i64, String>, suggested: &std::collections::BTreeMap<i64, String>) -> Vec<VoiceChoice> {
+    let offered = suggested.iter().filter_map(|(&cluster, name)| {
+        let label = trf!("Rename {speaker} to {name} (similar voice)", speaker = tr_text(names.get(&cluster)?), name = name);
+        Some(VoiceChoice { label, cluster, name: name.clone(), ask: false })
+    });
+    let asked = names.iter().map(|(&cluster, name)| VoiceChoice { label: trf!("Rename {name}…", name = tr_text(name)), cluster, name: name.clone(), ask: true });
+    offered.chain(asked).collect()
+}
+
 /// The back button was clicked.
 pub(super) struct Back;
 
 pub(super) struct MeetingView {
     names: std::collections::BTreeMap<i64,String>,
+    /// For speakers without a name of their own: the name of whoever they sound like, in another
+    /// meeting. Offered, never given.
+    suggested: std::collections::BTreeMap<i64, String>,
     has_previous: bool,
     id: MeetingId,
     lib: Library,
@@ -328,6 +353,7 @@ impl MeetingView {
         ];
         let mut v = MeetingView {
             names: Default::default(),
+            suggested: Default::default(),
             has_previous: false,
             id,
             lib,
@@ -424,6 +450,7 @@ impl MeetingView {
         let meeting = self.lib.meeting(&self.id)?;
         let segments = self.lib.segments(&self.id)?;
         self.names = segments.iter().filter_map(|s| s.speaker.as_ref().map(|sp| (sp.cluster, sp.name.clone()))).collect();
+        self.suggested = tmee_core::voices::suggested_names(&self.lib, &self.id)?;
         self.has_previous = self.lib.has_previous(&self.id)?;
         let model = TranscriptModel::from_segments(&segments, meeting.audio_preset);
         let tracks = self.lib.tracks(&self.id)?;
@@ -720,7 +747,7 @@ impl MeetingView {
                 super::summary_jobs::state(&self.id, cx),
                 Some(super::summary_jobs::SummaryState::Writing(_) | super::summary_jobs::SummaryState::Waiting)
             );
-        let names = self.names.clone();
+        let (names, suggested) = (self.names.clone(), self.suggested.clone());
         let restore = self.has_previous;
         Button::new("review")
             .outline()
@@ -753,21 +780,34 @@ impl MeetingView {
                 if !names.is_empty() {
                     menu = menu.separator();
                 }
-                for (&cluster, name) in &names {
+                for VoiceChoice { label, cluster, name, ask } in voice_choices(&names, &suggested) {
                     let this = this.clone();
-                    let name = name.clone();
-                    menu = menu.item(PopupMenuItem::new(trf!("Rename {name}…", name = tr_text(&name))).on_click(move |_, window, cx| {
-                        let _ = this.update(cx, |v, cx| v.rename_voice(cluster, &name, window, cx));
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |v, cx| v.choose_voice(cluster, &name, ask, window, cx));
                     }));
                 }
                 menu
             })
     }
 
+    /// What a click on one of `voice_choices` does: gives the name, or with `ask` asks for one.
+    fn choose_voice(&mut self, cluster: i64, name: &str, ask: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if ask { self.rename_voice(cluster, name, window, cx) } else { self.name_voice(cluster, name, cx) }
+    }
+
+    /// Gives the speaker a name in this meeting.
+    fn name_voice(&mut self, cluster: i64, name: &str, cx: &mut Context<Self>) {
+        let result = self.lib.rename_speaker(&self.id, cluster, name).map_err(|e| e.to_string());
+        self.reload(self.folder.clone(), cx);
+        show_error(result, cx);
+    }
+
     fn rename_voice(&self, cluster: i64, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::component::input::{Input, InputState};
         let field = cx.new(|cx| InputState::new(window, cx).default_value(name.to_owned()));
-        let recent = self.lib.recent_speakers().unwrap_or_default();
+        let sounds_like = self.suggested.get(&cluster).cloned();
+        // The name that is offered above is not offered again below.
+        let recent: Vec<String> = self.lib.recent_speakers().unwrap_or_default().into_iter().filter(|name| Some(name) != sounds_like.as_ref()).collect();
         let this = cx.weak_entity();
         let first = Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -776,6 +816,13 @@ impl MeetingView {
                 field.update(cx, |s, cx| s.select_all(window, cx));
             }
             let mut body = v_flex().gap_2().child(Input::new(&field));
+            if let Some(name) = &sounds_like {
+                let (field, name) = (field.clone(), name.clone());
+                let button = Button::new("sounds-like").xsmall().outline().label(name.clone()).on_click(move |_, window, cx| {
+                    field.update(cx, |s, cx| s.set_value(name.clone(), window, cx));
+                });
+                body = body.child(div().text_xs().child(tr("Sounds like"))).child(h_flex().child(div().debug_selector(|| "sounds-like".into()).child(button)));
+            }
             if !recent.is_empty() {
                 let buttons = recent.iter().enumerate().map(|(i, name)| {
                     let (field, name) = (field.clone(), name.clone());
@@ -789,7 +836,7 @@ impl MeetingView {
                 });
                 body = body
                     .child(div().text_xs().child(tr("Recent names")))
-                    .child(h_flex().flex_wrap().gap_1().children(buttons));
+                    .child(h_flex().debug_selector(|| "recent-names".into()).flex_wrap().gap_1().children(buttons));
             }
             let (this, field) = (this.clone(), field.clone());
             dialog.title(tr("Rename speaker in this meeting")).w(px(390.0)).child(body).footer(
@@ -800,12 +847,8 @@ impl MeetingView {
                             .debug_selector(|| "save-speaker".into())
                             .child(Button::new("save").primary().label(tr("Save")).on_click(move |_, w, cx| {
                                 let name = field.read(cx).value().to_string();
-                                let _ = this.update(cx, |v, cx| {
-                                    let result = v.lib.rename_speaker(&v.id, cluster, &name).map_err(|e| e.to_string());
-                                    w.close_dialog(cx);
-                                    v.reload(v.folder.clone(), cx);
-                                    show_error(result, cx);
-                                });
+                                w.close_dialog(cx);
+                                let _ = this.update(cx, |v, cx| v.name_voice(cluster, &name, cx));
                             })),
                     ),
             )
@@ -1322,7 +1365,7 @@ mod tests {
     use super::super::meeting_jobs::{About, Note, Services, Work, languages, note, running, set_finishing, set_reviewer, start_review, stop_all};
     use super::super::review_models::{Progress, Whisper};
     use super::super::summary_jobs::test_support::wait;
-    use super::{MeetingView, PlayerState, downloading, language_name, meta_line, review_choices, skip, started_at_label};
+    use super::{MeetingView, PlayerState, downloading, language_name, meta_line, review_choices, skip, started_at_label, voice_choices};
 
     fn a_meeting(language: Option<&str>, translate_to: Option<&str>) -> Meeting {
         Meeting {
@@ -1803,6 +1846,87 @@ mod tests {
         cx.simulate_click(save.center(), Default::default());
         cx.run_until_parked();
         cx.update(|_, cx| assert!(page.read(cx).model.lines().iter().all(|l| l.speaker == "Alice")));
+    }
+
+    /// A meeting whose speakers were told apart: one line of each, who sound like `voices`.
+    fn told_apart(lib: &Library, voices: &[[f32; 2]]) -> MeetingId {
+        let id = meeting(lib, MeetingStatus::Ready);
+        add_lines(lib, &id, voices.len() as i64);
+        let before = lib.segments(&id).unwrap();
+        let mut after = before.clone();
+        let mut prints = Vec::new();
+        for (i, (line, voice)) in after.iter_mut().zip(voices).enumerate() {
+            let cluster = i as i64 + 1;
+            line.speaker = Some(tmee_model::live::Speaker { cluster, name: format!("Speaker {cluster}") });
+            prints.push(tmee_store::Voiceprint { cluster, name: None, model: "voices-1".into(), embedding: voice.to_vec() });
+        }
+        lib.save_speakers(&id, &before, &after, &prints).unwrap();
+        id
+    }
+
+    #[gpui_kit::test]
+    fn a_speaker_who_sounds_like_somebody_is_offered_that_name(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let earlier = told_apart(&lib, &[[1.0, 0.0], [0.0, 1.0]]);
+        lib.rename_speaker(&earlier, 1, "Priya").unwrap();
+        // The first speaker of this meeting sounds like nobody who has a name, the second like Priya.
+        let id = told_apart(&lib, &[[0.1, 0.9], [0.9, 0.2]]);
+        let (page, cx) = page(cx, &lib, &id, &Arc::default());
+        let choices = cx.update(|_, cx| {
+            let v = page.read(cx);
+            voice_choices(&v.names, &v.suggested)
+        });
+        let labels: Vec<_> = choices.iter().map(|c| (c.label.as_str(), c.cluster, c.name.as_str(), c.ask)).collect();
+        assert_eq!(labels, [("Rename Speaker 2 to Priya (similar voice)", 2, "Priya", false), ("Rename Speaker 1…", 1, "Speaker 1", true), ("Rename Speaker 2…", 2, "Speaker 2", true)]);
+
+        // The dialog offers the name as well; it is given when it is saved, not before.
+        cx.update(|w, cx| page.update(cx, |v, cx| v.rename_voice(2, "Speaker 2", w, cx)));
+        cx.run_until_parked();
+        let offered = cx.debug_bounds("sounds-like").expect("the name of the voice");
+        assert!(cx.debug_bounds("recent-names").is_none(), "Priya is the only recent name, and is offered above");
+        cx.simulate_click(offered.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(lib.segments(&id).unwrap()[1].speaker.as_ref().unwrap().name, "Speaker 2");
+        let save = cx.debug_bounds("save-speaker").expect("rename dialog");
+        cx.simulate_click(save.center(), Default::default());
+        cx.run_until_parked();
+        let names: Vec<_> = lib.segments(&id).unwrap().into_iter().map(|s| s.speaker.unwrap().name).collect();
+        assert_eq!(names, ["Speaker 1", "Priya"]);
+        cx.update(|_, cx| assert!(page.read(cx).suggested.is_empty(), "nobody else is offered the name"));
+
+        // Nobody who has no name sounds like anybody: only new names are asked for.
+        cx.update(|w, cx| page.update(cx, |v, cx| v.rename_voice(1, "Speaker 1", w, cx)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sounds-like").is_none() && cx.debug_bounds("save-speaker").is_some());
+        assert!(cx.debug_bounds("recent-names").is_some(), "Priya as a name that was used");
+    }
+
+    #[gpui_kit::test]
+    fn the_name_of_a_similar_voice_is_given_with_one_click(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let earlier = told_apart(&lib, &[[1.0, 0.0]]);
+        lib.rename_speaker(&earlier, 1, "Priya").unwrap();
+        let id = told_apart(&lib, &[[0.9, 0.2]]);
+        let (page, cx) = page(cx, &lib, &id, &Arc::default());
+        // As a click on "Rename Speaker 1 to Priya (similar voice)": nothing is asked.
+        let choice = cx.update(|_, cx| voice_choices(&page.read(cx).names, &page.read(cx).suggested).remove(0));
+        assert!(!choice.ask);
+        cx.update(|w, cx| page.update(cx, |v, cx| v.choose_voice(choice.cluster, &choice.name, choice.ask, w, cx)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("save-speaker").is_none());
+        cx.update(|_, cx| {
+            let v = page.read(cx);
+            assert!(v.model.lines().iter().all(|l| l.speaker == "Priya"));
+            assert_eq!(voice_choices(&v.names, &v.suggested).iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Rename Priya…"]);
+        });
+        // The earlier meeting has a second voice of that name to be recognised by.
+        assert_eq!(lib.known_voices(&earlier).unwrap().iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["Priya"]);
+        // "Rename Priya…" asks for the name first.
+        let choice = cx.update(|_, cx| voice_choices(&page.read(cx).names, &page.read(cx).suggested).remove(0));
+        assert!(choice.ask);
+        cx.update(|w, cx| page.update(cx, |v, cx| v.choose_voice(choice.cluster, &choice.name, choice.ask, w, cx)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("save-speaker").is_some());
     }
 
     fn ask_again(cx: &mut VisualTestContext) -> bool {

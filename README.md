@@ -111,8 +111,11 @@ Open **Review** on a saved meeting to process it on your Mac.
 
 - **Identify speakers** groups voices in the system audio, or in the room for a mic-only recording.
   Each line is assigned to the voice with the most overlap. Use **Rename** in the same menu to
-  label all of that speaker’s lines. Recent names are shortcuts, never automatic identity matches.
-  Running identification again resets the names. To run it before automatic summaries on future
+  label all of that speaker’s lines. Tmee remembers what a speaker you named sounds like: when a
+  voice in a later meeting is similar, the menu offers **Rename Speaker 2 to Priya (similar
+  voice)**, and the rename dialog offers the name under **Sounds like**. A name is only offered,
+  never given by itself; recent names are shortcuts as well. Running identification again resets
+  the names. To run it before automatic summaries on future
   recordings with a transcript, enable **Identify speakers after recording** in the menu bar.
 - **Refine with Whisper Turbo** transcribes saved audio again with multilingual Whisper large-v3-turbo
   and refreshes translations if enabled. It gets more names, terms and quiet first words right than
@@ -126,7 +129,9 @@ and the selected models from GitHub, up to 64 MB for speaker identification (pya
 595 MB for refinement with Whisper Turbo or 670 MB with Whisper Small (each with Silero VAD). Turbo
 needs about 2.5 GB of memory while it runs. Tmee verifies SHA-256 checksums and caches the
 files in `~/Library/Application Support/Tmee/review-models`. Processing works offline after setup.
-These downloads are optional. Recordings stay on your Mac.
+These downloads are optional. Recordings stay on your Mac, and so does what speakers sound like:
+identification keeps a voiceprint (a list of numbers, not audio) of each speaker in your library,
+to recognise a named speaker in later meetings. It is deleted with the meeting.
 
 The meeting's page shows how far a download is. **Cancel** stops it, and the next run continues
 where it stopped instead of starting over. Identification and refinement can be cancelled while they

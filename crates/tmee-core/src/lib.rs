@@ -8,5 +8,6 @@ pub mod live;
 pub mod reminder;
 pub mod session;
 pub mod transcribe;
+pub mod voices;
 
 pub use session::{Error, Result};
