@@ -92,6 +92,27 @@ pub trait LiveFactory: Send + Sync {
     fn preferred_language(&self) -> String;
 }
 
+/// The folder a recording goes to when `saved` is the chosen one: that folder if it still exists,
+/// else the Inbox.
+pub fn target_folder(lib: &Library, saved: Option<&FolderId>) -> FolderId {
+    match saved {
+        Some(f) if lib.list_folders().map(|all| all.iter().any(|x| x.id == *f)).unwrap_or(false) => f.clone(),
+        _ => lib.inbox(),
+    }
+}
+
+/// The name of the folder a recording goes to and the language of its meetings, when that folder
+/// has its own: it is the language of the recording then, whatever is chosen for the others.
+pub fn folder_language(lib: &Library, saved: Option<&FolderId>) -> Option<(String, String)> {
+    let folder = target_folder(lib, saved);
+    let language = lib.folder_language(&folder).unwrap_or_else(|e| {
+        eprintln!("tmee: cannot read the language of folder {folder}: {e}");
+        None
+    })?;
+    let name = lib.list_folders().ok()?.into_iter().find(|f| f.id == folder)?.name;
+    Some((name, language))
+}
+
 /// The language a transcript in `meeting_language` is translated to: `target` if given, else the
 /// user's language (the saved one, else the OS's). `None` when translation is off or both
 /// languages are the same.
@@ -331,10 +352,17 @@ impl AppState {
 
     /// The folder the next recording goes to: the saved one if it still exists, else the Inbox.
     pub fn target_folder(&self) -> FolderId {
-        match &self.settings.folder {
-            Some(f) if self.lib.list_folders().map(|all| all.iter().any(|x| x.id == *f)).unwrap_or(false) => f.clone(),
-            _ => self.lib.inbox(),
-        }
+        target_folder(&self.lib, self.settings.folder.as_ref())
+    }
+
+    /// The name of the folder the next recording goes to and its language, when it has its own.
+    pub fn folder_language(&self) -> Option<(String, String)> {
+        folder_language(&self.lib, self.settings.folder.as_ref())
+    }
+
+    /// The language of the next recording: its folder's, else the one chosen for recordings.
+    pub fn meeting_language(&self) -> String {
+        self.folder_language().map_or_else(|| self.settings.meeting_language.clone(), |(_, language)| language)
     }
 
     /// Starts recording with the current settings.
@@ -371,7 +399,7 @@ impl AppState {
         };
         let folder = self.target_folder();
         let cfg = SessionConfig { folder: folder.clone(), title: meeting_title(), preset: s.preset, video: video_kind };
-        let (preset, meeting_language, live_on) = (s.preset, s.meeting_language.clone(), s.live_transcript);
+        let (preset, meeting_language, live_on) = (s.preset, self.meeting_language(), s.live_transcript);
         let translate_to = translation_target(s, None, &*self.live, &meeting_language);
         let session = RecordingSession::start_with_deps(&self.lib, cfg, Sources { audio, video }, (self.session_deps)())?;
         let events = session.events();

@@ -25,7 +25,7 @@ use tmee_capture::macos::notify::notify;
 use tmee_store::Library;
 
 use super::export;
-use super::folder_settings;
+use super::folder_settings::{self, Speech};
 use super::live_view::{LiveHandle, LiveView, status_glyph, status_text};
 use super::meeting_jobs::{self, Services};
 use super::meeting_view::{Back, MeetingView, OpenPlayer, open_player};
@@ -263,6 +263,11 @@ pub(crate) fn shown_route(cx: &App) -> Option<Route> {
 /// whenever the settings change; until then a page cannot transcribe.
 pub fn set_services(services: Services, cx: &mut App) {
     cx.set_global(services);
+}
+
+/// What the folder settings choose a folder's language from, and where they tell the app about it.
+pub fn set_speech(speech: Speech, cx: &mut App) {
+    cx.set_global(speech);
 }
 
 /// The stopped meetings still being encoded or whose live transcript is still being written

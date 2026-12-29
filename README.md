@@ -81,6 +81,9 @@ Languages apply to the next recording:
 - **Live Transcript** turns transcribing while recording off; you can still transcribe a meeting
   later from its page.
 
+A folder can have its own meeting language, set in its Folder Settings: recordings saved to that
+folder are in it, and the Meeting Language menu shows it instead of a choice.
+
 The same choices are in Settings (⌘,) → General, with the reminder to record and where the
 recordings are kept. Click the shortcut there and press other keys to change ⌃⌥⌘R.
 
@@ -178,7 +181,8 @@ API keys are kept in the macOS Keychain. If you build Tmee yourself, macOS may a
 again after each build, because the app's signature changes.
 
 Folder Settings (in a folder's menu) describe a project once for all its meetings: what it is about,
-names and terms, and which summary template to use. Write your own templates in Settings.
+names and terms, the language that is spoken, and which summary template to use. Write your own
+templates in Settings.
 
 ## Export
 

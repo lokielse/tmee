@@ -3,7 +3,7 @@ use tmee_model::FolderId;
 
 use crate::{Error, Result};
 
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
 
 const V1: &str = "
 CREATE TABLE folders (
@@ -145,6 +145,13 @@ pub fn init(conn: &mut Connection) -> Result<FolderId> {
         let tx = conn.transaction()?;
         tx.execute_batch(V5)?;
         tx.pragma_update(None, "user_version", 5)?;
+        tx.commit()?;
+    }
+    if version < 6 {
+        let tx = conn.transaction()?;
+        // What is spoken in a folder's meetings (BCP 47); NULL: what is chosen for recordings.
+        tx.execute_batch("ALTER TABLE folders ADD COLUMN meeting_language TEXT;")?;
+        tx.pragma_update(None, "user_version", 6)?;
         tx.commit()?;
     }
     let existing: Option<String> =

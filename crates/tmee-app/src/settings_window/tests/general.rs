@@ -166,6 +166,33 @@ fn languages_are_chosen_from_those_macos_offers(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_folder_with_its_own_language_is_named_and_translated_from(cx: &mut TestAppContext) {
+    let (t, view, cx) = window_at(cx, FakeAi::default(), Tab::General);
+    let lib = t.deps.state.read_with(cx, |s, _| s.library().clone());
+    let folder = lib.create_folder("Kunden").unwrap();
+    lib.set_folder_language(&folder, Some("de-DE")).unwrap();
+    t.deps.lists.lock().unwrap().translation = Some(("de-DE".into(), vec![language("zh-Hans", "Chinese, Simplified", LangStatus::Installed)]));
+    // Recordings go to the Inbox, which has no language: they are in English, and the list for
+    // German is not theirs.
+    assert!(cx.debug_bounds("folder-language-note").is_none());
+    assert_eq!(view.read_with(cx, |v, cx| v.translation_languages(cx)).note, Some("Loading…"));
+
+    t.deps.state.update(cx, |s, cx| {
+        s.set_folder(Some(folder)).unwrap();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("folder-language-note").is_some());
+    let to = view.read_with(cx, |v, cx| v.translation_languages(cx));
+    assert_eq!((to.note, to.items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>()), (None, vec!["Chinese, Simplified"]));
+    assert_eq!(saved(&t, cx).meeting_language, "en-US", "what the other recordings are in stays");
+    assert_eq!(
+        super::super::general::folder_language_hint("Kunden", "de-DE"),
+        "Recordings saved to “Kunden” are in German (Germany): the folder has its own language."
+    );
+}
+
+#[gpui_kit::test]
 fn what_a_recording_started_with_waits_for_its_end(cx: &mut TestAppContext) {
     let (t, view, cx) = window_at(cx, FakeAi::default(), Tab::General);
     cx.update(|_, cx| set_now(Now { recording: true, shortcut_unavailable: false }, cx));

@@ -74,7 +74,7 @@ fn a_library_from_before_answers_gains_them() {
     let (db, media) = (d.path().join("tmee.sqlite"), d.path().join("Library"));
     let m = meeting(&Library::open(&db, &media).unwrap());
     // As version 0.3.0 left it.
-    Connection::open(&db).unwrap().execute_batch("DROP TABLE answers; PRAGMA user_version = 4;").unwrap();
+    Connection::open(&db).unwrap().execute_batch("DROP TABLE answers; ALTER TABLE folders DROP COLUMN meeting_language; PRAGMA user_version = 4;").unwrap();
     let l = Library::open(&db, &media).unwrap();
     assert!(l.answers(&m).unwrap().is_empty());
     let a = answer(&m, 1, "a");
