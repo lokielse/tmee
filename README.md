@@ -109,13 +109,17 @@ ones chosen above.
 
 A recording is named after the time it starts at, and after the meeting app that is using the
 microphone then (Teams, Zoom, Webex or FaceTime): "Zoom meeting 2026-12-20 14:03". Right-click a
-meeting in the library to rename it.
+meeting in the library to rename it, and drag it onto a folder in the sidebar to move it there
+(or choose **Move to** in the same menu).
 
 ## Review a recording
 
 Use **Search** in the sidebar to find words or phrases in the original transcript or translation
 across all folders. Select a result to play from that sentence. Search shows the first 100 matches,
 starting with the newest meetings.
+
+Under the playback slider, a thin band shows who talks when, in the colors the transcript gives
+the speakers: drag the slider to a color to hear that person.
 
 For screen recordings, **Show video** opens a resizable window. Play, pause, change speed or jump
 to a transcript line in the meeting window to control audio and video together.

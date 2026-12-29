@@ -23,6 +23,11 @@ fn c_path(path: &Path) -> Result<CString, String> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| format!("invalid path {}", path.display()))
 }
 
+/// A window title for Swift. A C string ends at a NUL, so a title with one in it is cut there.
+fn c_title(title: &str) -> CString {
+    CString::new(title.split('\0').next().unwrap_or_default()).unwrap_or_default()
+}
+
 impl Player {
     /// Mixes `tracks` (file, offset in ms on the media timeline) into one timeline, each file
     /// starting at `max(offset, 0)`. Fails for no tracks, a missing or unreadable file, or when the
@@ -46,11 +51,13 @@ impl Player {
         self.has_video
     }
 
-    /// Shows or raises the companion window without changing playback.
-    pub fn show_video(&self) {
+    /// Shows or raises the companion window, called `title`, without changing playback.
+    pub fn show_video(&self, title: &str) {
+        let title = c_title(title);
         if self.has_video {
-            // SAFETY: as in `play`.
-            unsafe { ffi::tmee_player_show_video(self.handle) }
+            // SAFETY: as in `play`; `title` is a NUL-terminated string that outlives the call,
+            // and Swift copies it before it returns.
+            unsafe { ffi::tmee_player_show_video(self.handle, title.as_ptr()) }
         }
     }
 
@@ -125,5 +132,17 @@ impl Drop for Player {
     fn drop(&mut self) {
         // SAFETY: `handle` came from tmee_player_open_media and is closed exactly once.
         unsafe { ffi::tmee_player_close(self.handle) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::c_title;
+
+    #[test]
+    fn a_window_title_goes_to_swift_as_it_is_up_to_a_nul() {
+        assert_eq!(c_title("Atlas weekly — 屏幕录制").to_str(), Ok("Atlas weekly — 屏幕录制"));
+        assert_eq!(c_title("Sync\0 — Screen recording").to_str(), Ok("Sync"));
+        assert_eq!(c_title("").to_bytes(), b"");
     }
 }

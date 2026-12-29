@@ -879,6 +879,13 @@ impl LibraryView {
                 .child(div().flex_1().min_w_0().truncate().child(s.folder.name.clone()))
                 .when(!s.meetings.is_empty(), |d| d.child(div().text_xs().text_color(t.muted_foreground).child(s.meetings.len().to_string())))
                 .on_click(cx.listener(move |v, _, _, cx| v.select(id.clone(), cx)));
+            // A meeting dragged here moves here, unless it is here already.
+            let (to, accepts, lit) = (s.folder.id.clone(), s.folder.id.clone(), t.list_active);
+            let row = row
+                .debug_selector(move || format!("folder-{ix}"))
+                .can_drop(move |dragged, _, _| dragged.downcast_ref::<DraggedMeeting>().is_some_and(|m| m.from != accepts))
+                .drag_over::<DraggedMeeting>(move |style, _, _, _| style.bg(lit))
+                .on_drop(cx.listener(move |v, m: &DraggedMeeting, _, cx| v.move_meeting(m.id.clone(), to.clone(), cx)));
             let (id, name, this) = (s.folder.id.clone(), s.folder.name.clone(), this.clone());
             row.context_menu(move |menu, _, _| folder_menu(menu, &this, &id, &name, is_inbox)).into_any_element()
         });
@@ -977,8 +984,12 @@ impl LibraryView {
         let meta = if m.has_video { trf!("{date} · Video", date = m.started_at_label) } else { m.started_at_label.clone() };
         let (menu_ctx, button_ctx) = (ctx.clone(), ctx);
         let route = route_for_row(m, self.live_meeting(cx).as_ref());
+        let dragged = DraggedMeeting { id: m.id.clone(), title: m.title.clone().into(), from: self.folder.clone() };
         h_flex()
             .id(("meeting", ix))
+            .debug_selector(move || format!("meeting-{ix}"))
+            // To a folder in the sidebar; the chip is what follows the pointer.
+            .on_drag(dragged, |m, grabbed_at, _, cx| cx.new(|_| DragChip { title: m.title.clone(), grabbed_at }))
             .gap_3()
             .px_3()
             .py_2()
@@ -1161,6 +1172,43 @@ impl LibraryView {
     }
 }
 
+/// A meeting on its way to another folder.
+struct DraggedMeeting {
+    id: MeetingId,
+    title: SharedString,
+    /// The folder it is in.
+    from: FolderId,
+}
+
+/// What follows the pointer while a meeting is dragged: its title.
+struct DragChip {
+    title: SharedString,
+    /// Where in its row the meeting was grabbed. What is dragged is drawn from the row's corner,
+    /// which is far from the pointer in a wide row: this much room brings the chip back to it.
+    grabbed_at: Point<Pixels>,
+}
+
+impl Render for DragChip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        div().pl(self.grabbed_at.x + px(12.0)).pt(self.grabbed_at.y + px(8.0)).child(
+            div()
+                .max_w(px(260.0))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(t.popover)
+                .border_1()
+                .border_color(t.border)
+                .shadow_md()
+                .text_sm()
+                .text_color(t.popover_foreground)
+                .truncate()
+                .child(self.title.clone()),
+        )
+    }
+}
+
 /// What a meeting's menu acts on.
 struct MeetingMenu {
     view: WeakEntity<LibraryView>,
@@ -1271,7 +1319,7 @@ mod tests {
     use std::sync::Arc;
 
     use gpui_kit::component::{Root, WindowExt as _};
-    use gpui_kit::{AppContext as _, Context, Empty, Entity, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, Window, point, px, size};
+    use gpui_kit::{AppContext as _, Context, Empty, Entity, IntoElement, Modifiers, MouseButton, Render, TestAppContext, VisualTestContext, Window, point, px, size};
     use tmee_model::{AudioPreset, MeetingStatus};
     use tmee_store::Library;
 
@@ -1599,6 +1647,49 @@ mod tests {
         let about = Subject::Folder(empty.clone());
         wait(cx, "the answer", |cx| cx.update(|_, cx| ask_jobs::asked(&about, cx)).is_none());
         assert_eq!(lib.folder_answers(&empty).unwrap().len(), 1);
+    }
+
+    /// Presses on `from`, moves to `to` and lets go there.
+    fn drag(from: &'static str, to: &'static str, cx: &mut VisualTestContext) {
+        let center = |id: &'static str, cx: &mut VisualTestContext| cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} is not shown")).center();
+        let (a, b) = (center(from, cx), center(to, cx));
+        cx.simulate_mouse_down(a, MouseButton::Left, Modifiers::default());
+        for step in 1..=4 {
+            let part = step as f32 / 4.0;
+            cx.simulate_mouse_move(point(a.x + (b.x - a.x) * part, a.y + (b.y - a.y) * part), MouseButton::Left, Modifiers::default());
+        }
+        cx.simulate_mouse_up(b, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn a_meeting_dragged_onto_a_folder_moves_there(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        let atlas = lib.create_folder("Atlas").unwrap();
+        let (view, cx) = window(cx, &lib, &Arc::default());
+        let folders = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.model.sections().iter().map(|s| (s.folder.id.clone(), s.meetings.len())).collect::<Vec<_>>());
+        assert_eq!(folders(cx), [(lib.inbox(), 1), (atlas.clone(), 0)]);
+
+        drag("meeting-0", "folder-1", cx);
+        assert_eq!(lib.meeting(&id).unwrap().folder, atlas);
+        // The list is the inbox's still, which it has left.
+        assert_eq!(folders(cx), [(lib.inbox(), 0), (atlas.clone(), 1)]);
+        assert!(cx.debug_bounds("meeting-0").is_none());
+        assert_eq!(view.read_with(cx, |v, _| (v.route.clone(), v.error.clone())), (Route::Folder(lib.inbox()), None));
+
+        // Back again, from the folder it is in now.
+        go(&view, Route::Folder(atlas.clone()), cx);
+        drag("meeting-0", "folder-0", cx);
+        assert_eq!(lib.meeting(&id).unwrap().folder, lib.inbox());
+
+        // Let go anywhere else, it stays, and a click opens it as before.
+        go(&view, Route::Folder(lib.inbox()), cx);
+        drag("meeting-0", "search", cx);
+        assert_eq!(lib.meeting(&id).unwrap().folder, lib.inbox());
+        assert_eq!(view.read_with(cx, |v, _| v.route.clone()), Route::Folder(lib.inbox()));
+        click("meeting-0", cx);
+        assert_eq!(view.read_with(cx, |v, _| v.route.clone()), Route::Meeting(id.clone()));
     }
 
     #[gpui_kit::test]

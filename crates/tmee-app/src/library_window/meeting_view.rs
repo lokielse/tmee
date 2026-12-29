@@ -24,6 +24,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Si
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tmee_capture::macos::player::Player;
+use tmee_model::live::Segment;
 use tmee_model::{AudioPreset, MeetingId, MeetingStatus, TrackKind};
 use tmee_store::{Library, Meeting};
 
@@ -38,7 +39,7 @@ use super::ask_jobs::Subject;
 use super::ask_panel::AskPanel;
 use super::cited_text::PlayFrom;
 use super::summary_panel::SummaryPanel;
-use super::transcript_list::ListSync;
+use super::transcript_list::{ListSync, speaker_color};
 use super::view::{SIDEBAR_WIDTH, show_error};
 use super::{duration_label, started_at_label};
 use crate::app_state::format_elapsed;
@@ -125,12 +126,68 @@ pub(super) fn language_name(id: &str) -> String {
     language_label(&short)
 }
 
+// ---- who talks when ----
+
+/// One speaker's talk without a longer pause, in milliseconds on the media timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Stretch {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// As the transcript labels its lines, which is what gives the color.
+    pub speaker: SharedString,
+}
+
+/// A pause of the same speaker up to this long is drawn as talk: the band under the playback
+/// slider shows who has the word, not every breath.
+const SAME_TALK_MS: i64 = 2_000;
+
+/// Who talks when, in the order it is drawn: by start, so that whoever talks into somebody
+/// else's talk lies on top of it.
+pub(super) fn stretches(segments: &[Segment], preset: AudioPreset) -> Vec<Stretch> {
+    let mut lines: Vec<&Segment> = segments.iter().filter(|s| s.end_ms > s.start_ms).collect();
+    lines.sort_by_key(|s| s.start_ms); // stable
+    let mut talk: Vec<Stretch> = Vec::new();
+    for s in lines {
+        let speaker = s.speaker_label(preset);
+        match talk.last_mut() {
+            Some(last) if *last.speaker == *speaker && s.start_ms - last.end_ms <= SAME_TALK_MS => last.end_ms = last.end_ms.max(s.end_ms),
+            _ => talk.push(Stretch { start_ms: s.start_ms, end_ms: s.end_ms, speaker: SharedString::new(speaker) }),
+        }
+    }
+    talk
+}
+
+/// Where a stretch lies on a timeline of `duration_ms`, as parts of its length; `None` when
+/// nothing of it does, which is always so while the length is not known (0).
+pub(super) fn span(stretch: &Stretch, duration_ms: i64) -> Option<(f32, f32)> {
+    let (from, to) = (stretch.start_ms.max(0), stretch.end_ms.min(duration_ms));
+    (to > from).then(|| (from as f32 / duration_ms as f32, to as f32 / duration_ms as f32))
+}
+
+/// The band itself, as wide as the slider's bar: each stretch in its speaker's color.
+fn talk_band(talk: Rc<[Stretch]>, duration_ms: i64) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            for stretch in talk.iter() {
+                let Some((from, to)) = span(stretch, duration_ms) else { continue };
+                let left = bounds.left() + bounds.size.width * from;
+                // Seen even when it is a few seconds of a long meeting, and never beyond the end.
+                let width = (bounds.size.width * (to - from)).max(px(1.0)).min(bounds.right() - left);
+                window.paint_quad(fill(Bounds::new(point(left, bounds.top()), size(width, bounds.size.height)), speaker_color(&stretch.speaker)));
+            }
+        },
+    )
+    .size_full()
+}
+
 // ---- playback ----
 
 /// The part of `Player` the page uses; tests fake it.
 pub(super) trait Playback: Send {
     fn has_video(&self) -> bool;
-    fn show_video(&self);
+    /// `title`: of the window the video is shown in.
+    fn show_video(&self, title: &str);
     fn play(&self);
     fn pause(&self);
     fn seek(&self, ms: i64);
@@ -144,8 +201,8 @@ impl Playback for Player {
     fn has_video(&self) -> bool {
         Player::has_video(self)
     }
-    fn show_video(&self) {
-        Player::show_video(self)
+    fn show_video(&self, title: &str) {
+        Player::show_video(self, title)
     }
     fn play(&self) {
         Player::play(self)
@@ -321,6 +378,8 @@ pub(super) struct MeetingView {
     rate: f32,
     /// The line at the playback position.
     current: Option<usize>,
+    /// Who talks when, for the band under the slider.
+    talk: Rc<[Stretch]>,
 
     pub(super) summary: Entity<SummaryPanel>,
     pub(super) ask: Entity<AskPanel>,
@@ -384,6 +443,7 @@ impl MeetingView {
             playing: false,
             rate: 1.0,
             current: None,
+            talk: Rc::new([]),
             summary,
             ask,
             _panel_subs: panel_subs,
@@ -463,6 +523,7 @@ impl MeetingView {
         let preset = meeting.audio_preset;
         self.meeting = Some(meeting);
         self.set_model(model);
+        self.talk = stretches(&segments, preset).into();
         let encoding = self.encoding();
         self.summary.update(cx, |p, cx| p.refresh(&segments, preset, encoding, cx));
         self.ask.update(cx, |p, cx| p.refresh(!segments.is_empty(), encoding, cx));
@@ -992,6 +1053,12 @@ impl MeetingView {
         .py(px(6.0))
     }
 
+    /// What the window of the screen recording is called: the meeting, and what it shows of it.
+    fn video_title(&self) -> String {
+        let meeting = self.meeting.as_ref().map_or("Tmee", |m| m.title.as_str());
+        format!("{meeting} — {}", tr("Screen recording"))
+    }
+
     fn render_player(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
         let bar = h_flex().flex_none().h(px(52.0)).w_full().gap(px(10.0)).px(px(16.0)).border_t_1().border_color(t.border).bg(t.sidebar);
@@ -1052,16 +1119,23 @@ impl MeetingView {
         )
         .child(time(self.scrubbing.unwrap_or(self.position_ms)))
         .child(
-            div().flex_1().min_w_0().debug_selector(|| "playback-slider".into()).child(
-                Slider::new(&self.slider).bg(t.primary).text_color(gpui_kit::white()).disabled(!ready).accessibility_label(tr("Playback position")),
-            ),
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .debug_selector(|| "playback-slider".into())
+                .child(Slider::new(&self.slider).bg(t.primary).text_color(gpui_kit::white()).disabled(!ready).accessibility_label(tr("Playback position")))
+                // Below the bar and its thumb, in the room the slider leaves there.
+                .when(ready && !self.talk.is_empty(), |d| {
+                    d.child(div().absolute().left_0().right_0().bottom_0().h(px(3.0)).debug_selector(|| "talk-band".into()).child(talk_band(self.talk.clone(), self.duration_ms)))
+                }),
         )
         .child(time(self.duration_ms))
         .when(matches!(&self.player, PlayerState::Ready(p) if p.has_video()), |bar| {
             bar.child(div().flex_none().debug_selector(|| "show-video".into()).child(
                 Button::new("show-video").outline().xsmall().label(tr("Show video")).on_click(cx.listener(|v, _, _, _| {
                     if let PlayerState::Ready(p) = &v.player {
-                        p.show_video();
+                        p.show_video(&v.video_title());
                     }
                 })),
             ))
@@ -1162,6 +1236,8 @@ pub(crate) mod test_support {
     pub struct Players {
         pub opened: Mutex<Vec<Vec<(PathBuf, i64)>>>,
         pub shown: Mutex<Option<(PathBuf, i64)>>,
+        /// The title the video was last shown with.
+        pub shown_as: Mutex<String>,
         pub alive: AtomicUsize,
         pub playing: AtomicUsize,
         pub position: AtomicI64,
@@ -1208,8 +1284,9 @@ pub(crate) mod test_support {
         fn has_video(&self) -> bool {
             self.1.is_some()
         }
-        fn show_video(&self) {
+        fn show_video(&self, title: &str) {
             *self.0.shown.lock().unwrap() = self.1.clone();
+            *self.0.shown_as.lock().unwrap() = title.to_owned();
         }
         fn play(&self) {
             self.0.playing.store(1, Ordering::SeqCst);
@@ -1362,6 +1439,7 @@ mod tests {
     use gpui_kit::{AppContext as _, Entity, ListOffset, TestAppContext, VisualTestContext, px};
     use tmee_ai::AiError;
     use tmee_ai::fake::FakeModel;
+    use tmee_model::live::{Segment, SegmentId};
     use tmee_model::{AudioPreset, FolderId, MeetingId, MeetingStatus, TrackKind};
     use tmee_store::{FolderContext, Library, Meeting};
 
@@ -1371,7 +1449,7 @@ mod tests {
     use super::super::meeting_jobs::{About, Note, Services, Work, languages, note, running, set_finishing, set_reviewer, start_review, stop_all};
     use super::super::review_models::{Progress, Whisper};
     use super::super::summary_jobs::test_support::wait;
-    use super::{MeetingView, PlayerState, downloading, language_name, meta_line, recent_names, review_choices, skip, started_at_label, voice_choices};
+    use super::{MeetingView, PlayerState, Stretch, downloading, language_name, meta_line, recent_names, review_choices, skip, span, started_at_label, stretches, voice_choices};
 
     fn a_meeting(language: Option<&str>, translate_to: Option<&str>) -> Meeting {
         Meeting {
@@ -1762,6 +1840,90 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(players.opened(), 2);
         assert_eq!(*players.shown.lock().unwrap(), Some((lib.meeting_dir(&id).join("screen.mp4"), 375)));
+        // Its window is called after the meeting, also after that was renamed.
+        assert_eq!(*players.shown_as.lock().unwrap(), "Sync — Screen recording");
+        lib.rename_meeting(&id, "Atlas weekly").unwrap();
+        reload(&view, cx);
+        cx.simulate_click(button.center(), Default::default());
+        assert_eq!(*players.shown_as.lock().unwrap(), "Atlas weekly — Screen recording");
+    }
+
+    fn said(track: TrackKind, speaker: Option<(i64, &str)>, start_ms: i64, end_ms: i64) -> Segment {
+        let speaker = speaker.map(|(cluster, name)| tmee_model::live::Speaker { cluster, name: name.into() });
+        Segment { speaker, id: SegmentId::new(), meeting: MeetingId::new(), track, start_ms, end_ms, text: "…".into(), translation: None }
+    }
+
+    fn talk(segments: &[Segment]) -> Vec<(i64, i64, String)> {
+        stretches(segments, AudioPreset::SystemAndMic).into_iter().map(|s| (s.start_ms, s.end_ms, s.speaker.to_string())).collect()
+    }
+
+    #[test]
+    fn talk_of_one_speaker_is_one_stretch_until_somebody_else_talks_or_a_pause_is_long() {
+        use TrackKind::{Mic, System};
+        assert_eq!(talk(&[]), []);
+        let priya = Some((1, "Priya"));
+        let lines = [
+            said(System, priya, 0, 4_000),
+            // A breath: the same talk. The pause that is exactly as long as a breath may be, too.
+            said(System, priya, 4_500, 9_000),
+            said(System, priya, 11_000, 12_000),
+            // One millisecond more is a pause.
+            said(System, priya, 14_001, 15_000),
+            // Somebody else, at once.
+            said(System, Some((2, "Tom")), 15_000, 16_000),
+            // Without a name a line is its track's.
+            said(Mic, None, 16_500, 18_000),
+            said(System, None, 18_000, 19_000),
+        ];
+        assert_eq!(
+            talk(&lines),
+            [(0, 12_000, "Priya".into()), (14_001, 15_000, "Priya".into()), (15_000, 16_000, "Tom".into()), (16_500, 18_000, "Me".into()), (18_000, 19_000, "Others".into())]
+        );
+    }
+
+    #[test]
+    fn talk_into_somebody_elses_talk_lies_on_top_of_it() {
+        use TrackKind::{Mic, System};
+        // Stored in another order than they were said, with a line that has no length and one
+        // that lies inside the stretch before it.
+        let lines = [said(System, None, 10_000, 20_000), said(Mic, None, 4_000, 5_000), said(System, None, 0, 10_000), said(Mic, None, 6_000, 6_000), said(System, None, 2_000, 3_000)];
+        assert_eq!(talk(&lines), [(0, 10_000, "Others".into()), (4_000, 5_000, "Me".into()), (10_000, 20_000, "Others".into())]);
+        // The room's one microphone is the room.
+        let room = stretches(&lines[1..2], AudioPreset::MicOnly);
+        assert_eq!(room[0].speaker, "Room");
+    }
+
+    #[test]
+    fn a_stretch_is_drawn_where_it_lies_on_the_recording() {
+        let stretch = |start_ms, end_ms| Stretch { start_ms, end_ms, speaker: "Me".into() };
+        assert_eq!(span(&stretch(25_000, 50_000), 100_000), Some((0.25, 0.5)));
+        // What the transcript has beyond the recording is not drawn beyond the slider.
+        assert_eq!(span(&stretch(-5_000, 150_000), 100_000), Some((0.0, 1.0)));
+        assert_eq!(span(&stretch(100_000, 120_000), 100_000), None);
+        assert_eq!(span(&stretch(-3_000, 0), 100_000), None);
+        // Nothing is known of the length before the player is open.
+        assert_eq!(span(&stretch(0, 1_000), 0), None);
+    }
+
+    #[gpui_kit::test]
+    fn the_band_of_who_talks_lies_under_the_slider_once_there_is_talk_to_show(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        let players = Arc::<Players>::default();
+        let (view, cx) = page(cx, &lib, &id, &players);
+        assert!(cx.debug_bounds("talk-band").is_none(), "nothing was said");
+        add_lines(&lib, &id, 3);
+        reload(&view, cx);
+        let (band, slider) = (cx.debug_bounds("talk-band").expect("a band"), cx.debug_bounds("playback-slider").unwrap());
+        // As wide as the slider, so that a stretch lies where the thumb is when it is heard.
+        assert_eq!((band.left(), band.right(), band.bottom()), (slider.left(), slider.right(), slider.bottom()));
+        assert_eq!(band.size.height, px(3.0));
+        view.read_with(cx, |v, _| assert_eq!(v.talk.len(), 1, "three sentences of the others, a second apart"));
+
+        // Not while there is nothing to play it with: the slider waits, and so does the band.
+        lib.set_status(&id, MeetingStatus::Finalizing).unwrap();
+        reload(&view, cx);
+        assert!(cx.debug_bounds("playback-slider").is_some() && cx.debug_bounds("talk-band").is_none());
     }
 
     #[gpui_kit::test]
