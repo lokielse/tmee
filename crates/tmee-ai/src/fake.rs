@@ -1,6 +1,7 @@
 //! A scripted model for tests.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{AiError, Cancel, Completion, Request, TextModel};
 
@@ -11,12 +12,14 @@ pub struct FakeModel {
     pace: std::time::Duration,
     /// Every request it got.
     pub requests: Mutex<Vec<Request>>,
+    /// A request ended because it was cancelled.
+    pub cancelled: AtomicBool,
 }
 
 impl FakeModel {
     /// Answers with these pieces.
     pub fn answering(pieces: &[&str]) -> Self {
-        FakeModel { pieces: pieces.iter().map(|p| p.to_string()).collect(), error: None, hang: false, pace: Default::default(), requests: Mutex::default() }
+        FakeModel { pieces: pieces.iter().map(|p| p.to_string()).collect(), error: None, hang: false, pace: Default::default(), requests: Mutex::default(), cancelled: AtomicBool::new(false) }
     }
 
     /// Waits this long before each piece, like a model that writes as it thinks.
@@ -45,10 +48,14 @@ impl TextModel for FakeModel {
 
     fn generate(&self, req: &Request, cancel: &Cancel, on_text: &mut dyn FnMut(&str)) -> Result<Completion, AiError> {
         self.requests.lock().unwrap().push(req.clone());
+        let stopped = || {
+            self.cancelled.store(true, Ordering::SeqCst);
+            Err(AiError::Cancelled)
+        };
         for p in &self.pieces {
             std::thread::sleep(self.pace);
             if cancel.is_cancelled() {
-                return Err(AiError::Cancelled);
+                return stopped();
             }
             on_text(p);
         }
@@ -56,7 +63,7 @@ impl TextModel for FakeModel {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         if cancel.is_cancelled() {
-            return Err(AiError::Cancelled);
+            return stopped();
         }
         match &self.error {
             Some(e) => Err(e.clone()),

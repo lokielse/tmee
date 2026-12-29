@@ -46,6 +46,9 @@ pub struct AiSettings {
     pub summary_provider: Option<String>,
     /// The id of the provider that answers questions. `None`: the one that writes summaries.
     pub ask_provider: Option<String>,
+    /// The id of the provider that helps while a meeting is going on. `None`: the one that
+    /// answers questions.
+    pub assist_provider: Option<String>,
     /// The id of the provider that translates what is said. `None`: macOS does, on this Mac.
     pub translation_provider: Option<String>,
     /// How others call the user; used to find their tasks.
@@ -68,6 +71,13 @@ impl AiSettings {
     pub fn ask_provider(&self) -> Option<&ProviderConfig> {
         let chosen = self.ask_provider.as_ref().and_then(|id| self.providers.iter().find(|p| p.id == *id));
         chosen.or_else(|| self.summary_provider())
+    }
+
+    /// What helps while a meeting is going on: the provider chosen for that, else the one of
+    /// questions.
+    pub fn assist_provider(&self) -> Option<&ProviderConfig> {
+        let chosen = self.assist_provider.as_ref().and_then(|id| self.providers.iter().find(|p| p.id == *id));
+        chosen.or_else(|| self.ask_provider())
     }
 
     /// The provider that translates instead of macOS. Never an agent: starting its program for
@@ -200,6 +210,26 @@ mod tests {
         // Settings written before questions existed.
         let old: AiSettings = serde_json::from_str(r#"{"summary_provider":"a"}"#).unwrap();
         assert_eq!(old.ask_provider, None);
+    }
+
+    #[test]
+    fn help_during_a_meeting_goes_where_questions_go_unless_another_provider_is_chosen() {
+        let provider = |id: &str| ProviderConfig { id: id.into(), ..tmee_ai::presets().remove(0) };
+        let mut ai = AiSettings { providers: vec![provider("a"), provider("b"), provider("c")], ..AiSettings::default() };
+        assert_eq!(ai.assist_provider(), None, "nothing is chosen at all");
+        ai.summary_provider = Some("a".into());
+        assert_eq!(ai.assist_provider().map(|p| p.id.as_str()), Some("a"));
+        ai.ask_provider = Some("b".into());
+        assert_eq!(ai.assist_provider().map(|p| p.id.as_str()), Some("b"));
+        ai.assist_provider = Some("c".into());
+        assert_eq!(ai.assist_provider().map(|p| p.id.as_str()), Some("c"));
+        assert_eq!((ai.ask_provider().map(|p| p.id.as_str()), ai.summary_provider().map(|p| p.id.as_str())), (Some("b"), Some("a")));
+        // One that is gone: as if none was chosen.
+        ai.assist_provider = Some("gone".into());
+        assert_eq!(ai.assist_provider().map(|p| p.id.as_str()), Some("b"));
+        // Settings written before there was help during meetings.
+        let old: AiSettings = serde_json::from_str(r#"{"summary_provider":"a","ask_provider":"b"}"#).unwrap();
+        assert_eq!(old.assist_provider, None);
     }
 
     #[test]

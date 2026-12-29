@@ -221,6 +221,10 @@ pub fn set_live(handle: Option<LiveHandle>, cx: &mut App) {
         }
         l.status
     });
+    if handle.is_none() {
+        // Help with a meeting is for while it is going on.
+        super::assist_jobs::forget(cx);
+    }
     if let Some(v) = open_view() {
         v.update(cx, |v, cx| v.set_live(handle, status, cx));
     }
@@ -518,7 +522,7 @@ impl LibraryView {
         let mut v = LibraryView {
             route: Route::Folder(lib.inbox()),
             folder: lib.inbox(),
-            live: handle.map(|h| cx.new(|cx| LiveView::new(h, status, cx))),
+            live: handle.map(|h| cx.new(|cx| LiveView::new(h, status, lib.clone(), cx))),
             page: None,
             asking: false,
             folder_ask: None,
@@ -664,7 +668,7 @@ impl LibraryView {
                     v.update(cx, |v, cx| v.set_handle(h, cx));
                 }
             }
-            Some(h) => self.live = Some(cx.new(|cx| LiveView::new(h, status, cx))),
+            Some(h) => self.live = Some(cx.new(|cx| LiveView::new(h, status, self.lib.clone(), cx))),
             None => {
                 self.live = None;
                 // Showing the live view: go on to what was recorded.

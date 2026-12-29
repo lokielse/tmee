@@ -1,15 +1,21 @@
 //! The main window's live view (mode 2): the current recording's header (status, elapsed time,
-//! Captions / Pause or Resume / Stop) above its whole transcript, which follows the newest line
-//! unless the user scrolled up ("Jump to latest" brings it back).
+//! Assistant / Captions / Pause or Resume / Stop) above its whole transcript, which follows the
+//! newest line unless the user scrolled up ("Jump to latest" brings it back). The assistant
+//! (`assist_panel`) is beside the transcript while it is shown; in a narrow window it takes the
+//! transcript's place.
 
 use crossbeam_channel::Sender;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tmee_model::MeetingId;
+use tmee_store::Library;
 
+use super::assist_panel::AssistPanel;
+use super::meeting_view::is_narrow;
 use super::transcript_list::{LineStyle, ListSync, line_body, speaker_text_color};
 use crate::app_state::{RecorderStatus, format_elapsed};
 use crate::l10n::{tr, tr_text};
@@ -62,24 +68,55 @@ pub fn status_glyph(status: RecorderStatus, t: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// The assistant is shown beside live transcripts: as the user left it, for as long as Tmee runs.
+#[derive(Default)]
+struct AssistShown(bool);
+
+impl Global for AssistShown {}
+
 pub struct LiveView {
     handle: LiveHandle,
     status: RecorderStatus,
     list: ListSync,
+    lib: Library,
+    /// The assistant, while it is shown.
+    assist: Option<Entity<AssistPanel>>,
     _model_sub: Subscription,
 }
 
 impl LiveView {
-    pub fn new(handle: LiveHandle, status: RecorderStatus, cx: &mut Context<Self>) -> Self {
+    pub fn new(handle: LiveHandle, status: RecorderStatus, lib: Library, cx: &mut Context<Self>) -> Self {
         let mut list = ListSync::new(ListState::new(0, ListAlignment::Top, px(400.0)));
         list.reset(handle.model.read(cx));
         list.list.set_follow_mode(FollowMode::Tail);
+        let shown = cx.try_global::<AssistShown>().is_some_and(|shown| shown.0);
         LiveView {
             _model_sub: cx.observe(&handle.model, |v, _, cx| v.model_changed(cx)),
+            assist: shown.then(|| Self::assistant(&handle, &lib, cx)),
             handle,
             status,
             list,
+            lib,
         }
+    }
+
+    fn assistant(handle: &LiveHandle, lib: &Library, cx: &mut Context<Self>) -> Entity<AssistPanel> {
+        cx.new(|cx| AssistPanel::new(handle.meeting.clone(), lib.clone(), &handle.model, cx))
+    }
+
+    /// Shows the assistant beside the transcript, or hides it. What its helpers wrote stays.
+    pub(super) fn toggle_assistant(&mut self, cx: &mut Context<Self>) {
+        self.assist = match self.assist {
+            Some(_) => None,
+            None => Some(Self::assistant(&self.handle, &self.lib, cx)),
+        };
+        cx.set_global(AssistShown(self.assist.is_some()));
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn assistant_panel(&self) -> Option<&Entity<AssistPanel>> {
+        self.assist.as_ref()
     }
 
     pub fn handle(&self) -> &LiveHandle {
@@ -96,6 +133,10 @@ impl LiveView {
             self._model_sub = cx.observe(&handle.model, |v, _, cx| v.model_changed(cx));
             self.list.reset(handle.model.read(cx));
             self.list.list.set_follow_mode(FollowMode::Tail);
+            // It watches the transcript for its first sentence.
+            if self.assist.is_some() {
+                self.assist = Some(Self::assistant(&handle, &self.lib, cx));
+            }
         }
         self.handle = handle;
         cx.notify();
@@ -143,6 +184,7 @@ impl LiveView {
         let (label, elapsed) = status_text(self.status);
         let paused = matches!(self.status, RecorderStatus::Paused { .. });
         let captions_open = crate::captions::is_open(cx);
+        let assisting = self.assist.is_some();
         h_flex()
             .flex_none()
             .gap(px(10.0))
@@ -154,6 +196,18 @@ impl LiveView {
             .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(label))
             .child(div().text_sm().text_color(t.muted_foreground).child(elapsed))
             .child(div().flex_1())
+            .child(
+                div().debug_selector(|| "live-assistant".into()).child(
+                    Button::new("live-assistant")
+                        .outline()
+                        .small()
+                        .label(tr("Assistant"))
+                        .selected(assisting)
+                        .toggled(assisting)
+                        .tooltip(tr("Show or hide help with what is being said"))
+                        .on_click(cx.listener(|v, _, _, cx| v.toggle_assistant(cx))),
+                ),
+            )
             .child(
                 Button::new("live-captions")
                     .outline()
@@ -350,11 +404,22 @@ impl Render for LiveView {
                 .relative()
                 .flex_1()
                 .min_h_0()
+                .debug_selector(|| "live-transcript".into())
                 .child(self.render_list())
                 .when(scrolled_away, |d| d.child(self.render_pill(cx)))
                 .into_any_element()
         };
-        v_flex().size_full().min_w_0().child(self.render_header(cx)).children(notes).child(body)
+        let page = v_flex().size_full().min_w_0().child(self.render_header(cx)).children(notes);
+        let Some(assist) = self.assist.clone() else { return page.child(body).into_any_element() };
+        if is_narrow(window) {
+            return page.child(div().flex_1().min_h_0().w_full().child(assist)).into_any_element();
+        }
+        // The header stays above both: its buttons are the recording's.
+        let transcript = v_flex().size_full().min_w_0().child(body);
+        let beside = h_resizable("live-page")
+            .child(resizable_panel().child(transcript))
+            .child(resizable_panel().size(px(340.0)).size_range(px(280.0)..px(520.0)).fixed().child(assist));
+        page.child(div().flex_1().min_h_0().child(beside)).into_any_element()
     }
 }
 

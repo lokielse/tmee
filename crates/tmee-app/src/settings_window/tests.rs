@@ -244,6 +244,57 @@ fn removing_the_provider_of_answers_leaves_them_to_the_one_of_summaries(cx: &mut
 }
 
 #[gpui_kit::test]
+fn removing_the_provider_of_the_assistant_leaves_it_to_the_one_of_questions(cx: &mut TestAppContext) {
+    let (t, view, cx) = window(cx, FakeAi::default());
+    save(&add_agent(&view, AgentId::Claude, cx), cx);
+    let e = add(&view, "ollama", cx);
+    fill(&e, In::Model, "llama", cx);
+    save(&e, cx);
+    view.update(cx, |v, cx| v.change(|ai| ai.assist_provider = Some("ollama".into()), cx));
+    let ai = settings(&t, cx);
+    assert_eq!((ai.assist_provider().map(|p| p.id.as_str()), ai.ask_provider().map(|p| p.id.as_str())), (Some("ollama"), Some("claude")));
+    view.update(cx, |v, cx| v.remove_provider("ollama".into(), cx));
+    cx.run_until_parked();
+    let ai = settings(&t, cx);
+    assert_eq!((ai.assist_provider.as_deref(), ai.assist_provider().map(|p| p.id.as_str())), (None, Some("claude")));
+}
+
+/// Opens the menu of a picker and takes the item that many steps down.
+fn pick(picker: &'static str, steps: usize, cx: &mut VisualTestContext) {
+    let at = cx.debug_bounds(picker).unwrap_or_else(|| panic!("{picker} is not shown")).center();
+    cx.simulate_click(at, Default::default());
+    cx.run_until_parked();
+    for _ in 0..steps {
+        cx.simulate_keystrokes("down");
+    }
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn the_pickers_of_questions_and_of_the_assistant_each_choose_for_their_own_task(cx: &mut TestAppContext) {
+    let (t, view, cx) = window(cx, FakeAi::default());
+    save(&add_agent(&view, AgentId::Claude, cx), cx);
+    let e = add(&view, "ollama", cx);
+    fill(&e, In::Model, "llama", cx);
+    save(&e, cx);
+    let chosen = |t: &T, cx: &mut VisualTestContext| {
+        let ai = settings(t, cx);
+        (ai.ask_provider, ai.assist_provider)
+    };
+    assert_eq!(chosen(&t, cx), (None, None));
+    // Each menu: the task it follows, then the providers.
+    pick("assist-provider", 3, cx);
+    assert_eq!(chosen(&t, cx), (None, Some("ollama".into())));
+    pick("ask-provider", 2, cx);
+    assert_eq!(chosen(&t, cx), (Some("claude".into()), Some("ollama".into())));
+    pick("assist-provider", 1, cx);
+    assert_eq!(chosen(&t, cx), (Some("claude".into()), None));
+    pick("ask-provider", 1, cx);
+    assert_eq!(chosen(&t, cx), (None, None));
+}
+
+#[gpui_kit::test]
 fn only_providers_with_an_api_are_offered_to_translate(cx: &mut TestAppContext) {
     let (t, view, cx) = window(cx, FakeAi::default());
     assert_eq!(super::translation_note(&settings(&t, cx)), "Translates on this Mac, with the languages downloaded in System Settings.");
