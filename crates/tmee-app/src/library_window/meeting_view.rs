@@ -33,7 +33,7 @@ use super::meeting_jobs::{
     About, Downloads, Finishing, Jobs, Note, Services, Work, can_cancel, clear_translation_note, downloading, is_finishing, note, running, start_transcription, start_translation,
     wants_translation,
 };
-use super::review_models::Progress;
+use super::review_models::{Progress, Whisper, first_run_mb};
 use super::ask_panel::AskPanel;
 use super::cited_text::PlayFrom;
 use super::summary_panel::SummaryPanel;
@@ -197,12 +197,47 @@ enum PlayerState {
 fn work_label(work: Work) -> &'static str {
     match work {
         Work::Separating => "Identifying speakers…",
-        Work::Refining => "Refining with Whisper…",
+        Work::Refining(Whisper::Small) => "Refining with Whisper Small…",
+        Work::Refining(Whisper::Turbo) => "Refining with Whisper Turbo…",
         Work::Restoring => "Restoring…",
         Work::Preparing => "Preparing the speech model…",
         Work::Transcribing => "Transcribing…",
         Work::Translating => "Translating…",
     }
+}
+
+/// Something "Review" offers, and what is asked before it starts.
+struct ReviewChoice {
+    work: Work,
+    title: &'static str,
+    description: SharedString,
+}
+
+/// What "Review" offers, in the order of its menu. A download is as big as its files are.
+fn review_choices() -> Vec<ReviewChoice> {
+    let refine = |model, title, how| ReviewChoice {
+        work: Work::Refining(model),
+        title,
+        description: format!(
+            "Replace recognized speech and refresh translations. {how} The first run downloads up to {} MB from GitHub. Audio stays on your Mac. You can restore the previous transcript.",
+            first_run_mb(Some(model))
+        )
+        .into(),
+    };
+    vec![
+        ReviewChoice {
+            work: Work::Separating,
+            title: "Identify speakers",
+            description: format!("Group voices on this Mac and reset existing speaker names. The first run downloads up to {} MB from GitHub. Audio stays on your Mac.", first_run_mb(None)).into(),
+        },
+        refine(Whisper::Turbo, "Refine with Whisper Turbo", "The more accurate model: two to three times slower than Small, and it needs 2.5 GB of memory."),
+        refine(Whisper::Small, "Refine with Whisper Small", "The quick model, for clear speech."),
+        ReviewChoice {
+            work: Work::Restoring,
+            title: "Restore previous transcript",
+            description: "Swap this transcript with the previous version, including speaker names and translations.".into(),
+        },
+    ]
 }
 
 /// "Downloading models… 120 of 670 MB"
@@ -690,21 +725,17 @@ impl MeetingView {
             .dropdown_caret(true)
             .disabled(blocked)
             .dropdown_menu(move |mut menu, _, _| {
-                for (work, title, description) in [
-                    (Work::Separating, "Identify speakers", "Group voices on this Mac and reset existing speaker names. The first run downloads up to 64 MB from GitHub. Audio stays on your Mac."),
-                    (Work::Refining, "Refine with Whisper", "Replace recognized speech and refresh translations. The first run downloads up to 670 MB from GitHub. Audio stays on your Mac. You can restore the previous transcript."),
-                    (Work::Restoring, "Restore previous transcript", "Swap this transcript with the previous version, including speaker names and translations."),
-                ] {
+                for ReviewChoice { work, title, description } in review_choices() {
                     if work == Work::Restoring && !restore {
                         continue;
                     }
                     let this = this.clone();
                     let item = PopupMenuItem::new(title).disabled(work == Work::Separating && !has_lines);
                     menu = menu.item(item.on_click(move |_, window, cx| {
-                        let this = this.clone();
+                        let (this, description) = (this.clone(), description.clone());
                         window.open_alert_dialog(cx, move |alert, _, _| {
                             let this = this.clone();
-                            alert.confirm().title(title).description(description).ok_text("Continue").on_ok(move |_, _, cx| {
+                            alert.confirm().title(title).description(description.clone()).ok_text("Continue").on_ok(move |_, _, cx| {
                                 let _ = this.update(cx, |v, cx| {
                                     if v.can_transcribe(cx) {
                                         super::meeting_jobs::start_review(&v.lib, &v.id, work, false, cx);
@@ -1285,9 +1316,9 @@ mod tests {
     use crate::ai::test_support::{FakeAi, ai};
     use super::super::meeting_jobs::test_support::FakeReview;
     use super::super::meeting_jobs::{About, Note, Services, Work, languages, note, running, set_finishing, set_reviewer, start_review, stop_all};
-    use super::super::review_models::Progress;
+    use super::super::review_models::{Progress, Whisper};
     use super::super::summary_jobs::test_support::wait;
-    use super::{MeetingView, PlayerState, downloading, language_name, meta_line, skip, started_at_label};
+    use super::{MeetingView, PlayerState, downloading, language_name, meta_line, review_choices, skip, started_at_label};
 
     fn a_meeting(language: Option<&str>, translate_to: Option<&str>) -> Meeting {
         Meeting {
@@ -1926,18 +1957,54 @@ mod tests {
         assert_eq!(working(&view, cx), None);
         assert!(cx.debug_bounds("cancel-job").is_none(), "nothing runs");
 
-        cx.update(|_, cx| start_review(&lib, &id, Work::Refining, false, cx));
+        cx.update(|_, cx| start_review(&lib, &id, Work::Refining(Whisper::Small), false, cx));
         wait(cx, "the download says how far it is", |cx| working(&view, cx).as_deref() == Some("Downloading models… 120 of 670 MB"));
         assert!(cx.debug_bounds("cancel-job").is_some());
 
         review.allowed.store(1, Ordering::SeqCst);
-        wait(cx, "the review itself starts", |cx| working(&view, cx).as_deref() == Some("Refining with Whisper…"));
+        wait(cx, "the review itself starts", |cx| working(&view, cx).as_deref() == Some("Refining with Whisper Small…"));
         assert!(cx.debug_bounds("cancel-job").is_some(), "the review can be stopped as well");
 
         review.allowed.store(2, Ordering::SeqCst);
         wait(cx, "the review ends", |cx| working(&view, cx).is_none());
         assert_eq!((review.reviewed.load(Ordering::SeqCst), cx.update(|_, cx| note(&id, cx))), (1, None));
         assert!(cx.debug_bounds("cancel-job").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn a_review_uses_the_model_that_was_chosen(cx: &mut TestAppContext) {
+        let (_d, lib, id, review, view, cx) = reviewed(cx, FakeReview { allowed: 1.into(), ..Default::default() });
+        for (work, label, model) in [
+            (Work::Refining(Whisper::Turbo), "Refining with Whisper Turbo…", Some(Whisper::Turbo)),
+            (Work::Refining(Whisper::Small), "Refining with Whisper Small…", Some(Whisper::Small)),
+            (Work::Separating, "Identifying speakers…", None),
+        ] {
+            review.allowed.store(1, Ordering::SeqCst);
+            cx.update(|_, cx| start_review(&lib, &id, work, false, cx));
+            wait(cx, label, |cx| working(&view, cx).as_deref() == Some(label));
+            review.allowed.store(2, Ordering::SeqCst);
+            wait(cx, "the review ends", |cx| working(&view, cx).is_none());
+            // Downloaded for, then reviewed with.
+            assert_eq!(std::mem::take(&mut *review.asked.lock().unwrap()), [model, model]);
+        }
+    }
+
+    /// The menu promises what the downloads are.
+    #[test]
+    fn the_review_menu_offers_both_models_and_says_what_they_download() {
+        let offered: Vec<_> = review_choices().into_iter().map(|c| (c.work, c.title)).collect();
+        assert_eq!(
+            offered,
+            [
+                (Work::Separating, "Identify speakers"),
+                (Work::Refining(Whisper::Turbo), "Refine with Whisper Turbo"),
+                (Work::Refining(Whisper::Small), "Refine with Whisper Small"),
+                (Work::Restoring, "Restore previous transcript"),
+            ]
+        );
+        for (choice, download) in review_choices().iter().zip(["up to 64 MB", "up to 595 MB", "up to 670 MB"]) {
+            assert!(choice.description.contains(download), "{}: {}", choice.title, choice.description);
+        }
     }
 
     /// The meeting is not read again for it, so the page has to be told to draw.
@@ -1983,7 +2050,7 @@ mod tests {
     fn a_review_that_cannot_get_its_models_says_why(cx: &mut TestAppContext) {
         let why = "Could not install silero_vad.onnx: curl: (6) Could not resolve host: github.com";
         let (_d, lib, id, review, view, cx) = reviewed(cx, FakeReview { broken: Some(why.into()), allowed: 2.into(), ..Default::default() });
-        cx.update(|_, cx| start_review(&lib, &id, Work::Refining, false, cx));
+        cx.update(|_, cx| start_review(&lib, &id, Work::Refining(Whisper::Small), false, cx));
         wait(cx, "the job ends", |cx| working(&view, cx).is_none());
         assert_eq!(cx.update(|_, cx| note(&id, cx)), Some(Note { text: why.into(), about: About::Transcription }));
         assert_eq!(review.reviewed.load(Ordering::SeqCst), 0);
@@ -1992,8 +2059,8 @@ mod tests {
     #[gpui_kit::test]
     fn quitting_stops_a_review(cx: &mut TestAppContext) {
         let (_d, lib, id, review, view, cx) = reviewed(cx, FakeReview { allowed: 1.into(), ..Default::default() });
-        cx.update(|_, cx| start_review(&lib, &id, Work::Refining, false, cx));
-        wait(cx, "the review itself starts", |cx| working(&view, cx).as_deref() == Some("Refining with Whisper…"));
+        cx.update(|_, cx| start_review(&lib, &id, Work::Refining(Whisper::Small), false, cx));
+        wait(cx, "the review itself starts", |cx| working(&view, cx).as_deref() == Some("Refining with Whisper Small…"));
         cx.update(|_, cx| stop_all(cx));
         wait(cx, "the job ends", |cx| working(&view, cx).is_none());
         assert_eq!(review.reviewed.load(Ordering::SeqCst), 0);

@@ -49,7 +49,7 @@ impl EventEmitter<ShowSide> for SummaryPanel {}
 
 /// Why a model has nothing to read (yet).
 pub(super) fn no_transcript(id: &MeetingId, has_transcript: bool, saving: bool, cx: &App) -> Option<&'static str> {
-    let transcribing = matches!(running(id, cx), Some(Work::Preparing | Work::Transcribing | Work::Refining | Work::Separating | Work::Restoring));
+    let transcribing = matches!(running(id, cx), Some(Work::Preparing | Work::Transcribing | Work::Refining(_) | Work::Separating | Work::Restoring));
     if transcribing || saving || is_finishing(id, cx) {
         Some("Waiting for the transcript…")
     } else if !has_transcript {

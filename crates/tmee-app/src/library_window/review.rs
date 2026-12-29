@@ -6,7 +6,7 @@ use tmee_model::live::{Segment, SegmentId, Speaker};
 use tmee_model::{AudioPreset, MeetingId, TrackKind};
 use tmee_store::Library;
 
-use super::review_models::{CANCELLED, run as run_program};
+use super::review_models::{CANCELLED, Whisper, run as run_program};
 
 type Row<'a> = (i64, i64, &'a str);
 
@@ -43,8 +43,24 @@ fn best<T: Copy>(rows: &[(i64, i64, T)], start: i64, end: i64) -> Option<T> {
         .map(|p| p.1)
 }
 
-/// What the model says about one track. Cancelling ends the program that is running.
-fn infer(root: &Path, file: &Path, whisper: bool, language: &str, cancel: &Cancel) -> Result<String, String> {
+/// What the speech recognizer is started with for this model and the meeting's language.
+fn whisper_args(model: Whisper, language: &str) -> Vec<String> {
+    let [encoder, decoder, tokens] = model.files();
+    let code = language.split(['-', '_']).next().unwrap_or("en").to_ascii_lowercase();
+    vec![
+        "--silero-vad-model=silero_vad.onnx".into(),
+        format!("--whisper-encoder={encoder}"),
+        format!("--whisper-decoder={decoder}"),
+        format!("--tokens={tokens}"),
+        "--num-threads=4".into(),
+        // Whisper knows Cantonese as Chinese.
+        format!("--whisper-language={}", if code == "yue" { "zh" } else { &code }),
+    ]
+}
+
+/// What the model says about one track: the speech as `whisper` hears it, else who speaks when.
+/// Cancelling ends the program that is running.
+fn infer(root: &Path, file: &Path, whisper: Option<Whisper>, language: &str, cancel: &Cancel) -> Result<String, String> {
     // What a program complains about helps nobody; that it was cancelled is no failure.
     let failed = |text: &str| if cancel.is_cancelled() { CANCELLED.to_owned() } else { text.to_owned() };
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -53,17 +69,9 @@ fn infer(root: &Path, file: &Path, whisper: bool, language: &str, cancel: &Cance
     convert.arg(file).arg(&wav).args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"]);
     run_program(&mut convert, cancel, || {}).map_err(|_| failed("Could not decode this audio track."))?;
     let bin = root.join("sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts/bin");
-    let mut cmd = if whisper {
+    let mut cmd = if let Some(model) = whisper {
         let mut cmd = Command::new(bin.join("sherpa-onnx-vad-with-offline-asr"));
-        let code = language.split(['-', '_']).next().unwrap_or("en").to_ascii_lowercase();
-        cmd.args([
-            "--silero-vad-model=silero_vad.onnx",
-            "--whisper-encoder=sherpa-onnx-whisper-small/small-encoder.int8.onnx",
-            "--whisper-decoder=sherpa-onnx-whisper-small/small-decoder.int8.onnx",
-            "--tokens=sherpa-onnx-whisper-small/small-tokens.txt",
-            "--num-threads=4",
-        ])
-        .arg(format!("--whisper-language={}", if code == "yue" { "zh" } else { &code }));
+        cmd.args(whisper_args(model, language));
         cmd
     } else {
         let mut cmd = Command::new(bin.join("sherpa-onnx-offline-speaker-diarization"));
@@ -78,9 +86,10 @@ fn infer(root: &Path, file: &Path, whisper: bool, language: &str, cancel: &Cance
 }
 
 /// Names the speakers of the meeting's transcript, or with `whisper` writes the transcript again
-/// from its audio. Nothing is changed before all of it is done, so cancelling leaves the transcript
-/// as it was.
-pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, whisper: bool, locale: &str, cancel: &Cancel) -> Result<(), String> {
+/// from its audio with that model. Nothing is changed before all of it is done, so cancelling
+/// leaves the transcript as it was.
+pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whisper>, locale: &str, cancel: &Cancel) -> Result<(), String> {
+    let whisper = model.is_some();
     let meeting = lib.meeting(id).map_err(|e| e.to_string())?;
     let before = lib.segments(id).map_err(|e| e.to_string())?;
     let mut after = before.clone();
@@ -96,7 +105,7 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, whisper: bool, loc
         if kind == TrackKind::Screen || (!whisper && kind != target) {
             continue;
         }
-        let output = match infer(root, &lib.meeting_dir(id).join(track.file_name), whisper, locale, cancel) {
+        let output = match infer(root, &lib.meeting_dir(id).join(track.file_name), model, locale, cancel) {
             Ok(out) => out,
             Err(e) if whisper && !cancel.is_cancelled() => {
                 failed = Some(e);
@@ -179,6 +188,24 @@ mod tests {
         assert_eq!(best(&turns, 3150, 3600), Some("speaker_09"));
     }
     #[test]
+    fn whisper_runs_the_chosen_model_in_the_language_of_the_meeting() {
+        let small = whisper_args(Whisper::Small, "en-US");
+        assert!(small.contains(&"--whisper-encoder=sherpa-onnx-whisper-small/small-encoder.int8.onnx".to_owned()), "{small:?}");
+        assert!(small.contains(&"--whisper-language=en".to_owned()), "{small:?}");
+        let turbo = whisper_args(Whisper::Turbo, "zh_CN");
+        for expected in [
+            "--whisper-encoder=sherpa-onnx-whisper-turbo/turbo-encoder.int8.onnx",
+            "--whisper-decoder=sherpa-onnx-whisper-turbo/turbo-decoder.int8.onnx",
+            "--tokens=sherpa-onnx-whisper-turbo/turbo-tokens.txt",
+            "--whisper-language=zh",
+        ] {
+            assert!(turbo.contains(&expected.to_owned()), "{expected} is missing in {turbo:?}");
+        }
+        // Whisper knows Cantonese as Chinese.
+        assert!(whisper_args(Whisper::Turbo, "yue-CN").contains(&"--whisper-language=zh".to_owned()));
+    }
+
+    #[test]
     fn whisper_keeps_punctuation_and_rejects_bad_timestamps() {
         let rows = parse("0.500 -- 1.234: Plan: ship -- Friday", 200, true).unwrap();
         assert_eq!(rows, vec![(700, 1434, "Plan: ship -- Friday")]);
@@ -216,21 +243,21 @@ fn local_review_round_trip() {
     )
     .unwrap();
     lib.set_status(&id, tmee_model::MeetingStatus::Ready).unwrap();
-    run(&lib, &id, &root, true, "en-US", &Cancel::default()).unwrap();
+    run(&lib, &id, &root, Some(Whisper::Small), "en-US", &Cancel::default()).unwrap();
     assert_eq!(lib.segments(&id).unwrap().len(), 4);
     assert_eq!(lib.meeting(&id).unwrap().language.as_deref(), Some("en-US"));
     assert!(lib.search("Monday").unwrap()[0].start_ms >= 1200);
-    run(&lib, &id, &root, false, "en-US", &Cancel::default()).unwrap();
+    run(&lib, &id, &root, None, "en-US", &Cancel::default()).unwrap();
     lib.rename_speaker(&id, 1, "Alice").unwrap();
     let lines = lib.segments(&id).unwrap();
     assert_eq!(
         lines.iter().map(|s| s.speaker.as_ref().unwrap().name.as_str()).collect::<Vec<_>>(),
         ["Alice", "Speaker 2", "Alice", "Speaker 2"]
     );
-    run(&lib, &id, &root, true, "en-US", &Cancel::default()).unwrap();
+    run(&lib, &id, &root, Some(Whisper::Small), "en-US", &Cancel::default()).unwrap();
     lib.restore_previous(&id).unwrap();
     assert_eq!(lib.segments(&id).unwrap(), lines);
     lib.rename_speaker(&id, 2, "Alice").unwrap();
-    run(&lib, &id, &root, true, "en-US", &Cancel::default()).unwrap();
+    run(&lib, &id, &root, Some(Whisper::Small), "en-US", &Cancel::default()).unwrap();
     assert_eq!(lib.segments(&id).unwrap()[1].speaker.as_ref().unwrap().cluster, 2);
 }

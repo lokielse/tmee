@@ -107,14 +107,17 @@ Open **Review** on a saved meeting to process it on your Mac.
   label all of that speaker’s lines. Recent names are shortcuts, never automatic identity matches.
   Running identification again resets the names. To run it before automatic summaries on future
   recordings with a transcript, enable **Identify speakers after recording** in the menu bar.
-- **Refine with Whisper** transcribes saved audio with multilingual Whisper Small and refreshes
-  translations if enabled. Check names and technical terms before relying on the new transcript.
+- **Refine with Whisper Turbo** transcribes saved audio again with multilingual Whisper large-v3-turbo
+  and refreshes translations if enabled. It gets more names, terms and quiet first words right than
+  the live transcript. **Refine with Whisper Small** is two to three times faster and good with clear
+  speech. Check names and technical terms before relying on the new transcript.
 - **Restore previous transcript** swaps the current transcript with the last version saved before
   identification or refinement. Regenerate an existing summary to reflect edits.
 
 The first use downloads [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4)
-and the selected models from GitHub, up to 64 MB for speaker identification (pyannote and WeSpeaker)
-or 670 MB for refinement (Silero VAD and Whisper). Tmee verifies SHA-256 checksums and caches the
+and the selected models from GitHub, up to 64 MB for speaker identification (pyannote and WeSpeaker),
+595 MB for refinement with Whisper Turbo or 670 MB with Whisper Small (each with Silero VAD). Turbo
+needs about 2.5 GB of memory while it runs. Tmee verifies SHA-256 checksums and caches the
 files in `~/Library/Application Support/Tmee/review-models`. Processing works offline after setup.
 These downloads are optional. Recordings stay on your Mac.
 
