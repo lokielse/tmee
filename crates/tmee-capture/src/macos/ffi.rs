@@ -74,6 +74,9 @@ unsafe extern "C" {
 
     pub fn tmee_player_open_media(paths: *const *const c_char, offsets_ms: *const i64, n: u32, video: *const c_char, video_offset_ms: i64, err: *mut i32) -> TmeeHandle;
     pub fn tmee_player_show_video(h: TmeeHandle, title: *const c_char);
+    pub fn tmee_player_copy_frame(h: TmeeHandle) -> *mut c_void;
+    pub fn tmee_frame_info(frame: *mut c_void, width: *mut u32, height: *mut u32, format: *mut u32);
+    pub fn tmee_frame_release(frame: *mut c_void);
     pub fn tmee_player_play(h: TmeeHandle);
     pub fn tmee_player_pause(h: TmeeHandle);
     pub fn tmee_player_seek(h: TmeeHandle, ms: i64);

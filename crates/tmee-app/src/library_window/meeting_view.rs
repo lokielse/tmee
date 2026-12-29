@@ -23,7 +23,9 @@ use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tmee_capture::macos::player::Player;
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth};
+use tmee_capture::macos::player::{Player, VideoFrame};
 use tmee_model::live::Segment;
 use tmee_model::{AudioPreset, MeetingId, MeetingStatus, TrackKind};
 use tmee_store::{Library, Meeting};
@@ -48,6 +50,33 @@ use crate::menu_model::language_label;
 use crate::transcript::{TranscriptModel, TranslationHint};
 
 const POLL: Duration = Duration::from_millis(100);
+/// How often the next picture of the video is asked for while it plays. While it does not, `POLL`
+/// is enough: a seek brings one picture.
+const FRAME: Duration = Duration::from_millis(33);
+/// The video takes at most this part of the window's height, so that the transcript below it
+/// stays readable.
+const VIDEO_SHARE: f32 = 0.45;
+const POP_OUT_ICON: &str = "icons/external-link.svg";
+
+/// The user hid the video of screen recordings. Remembered for the next meeting, while Tmee runs.
+struct VideoHidden(bool);
+
+impl Global for VideoHidden {}
+
+/// A picture of a screen recording, as GPUI draws it.
+pub(super) type Picture = CFRetained<CVPixelBuffer>;
+
+/// Hands a picture of the player over to GPUI.
+fn picture(frame: VideoFrame) -> Picture {
+    // SAFETY: a `VideoFrame` is one retain of a CVPixelBuffer, which `into_raw` passes on.
+    unsafe { CFRetained::from_raw(frame.into_raw().cast()) }
+}
+
+/// Width by height; that of most screens for a picture without a height.
+fn ratio(picture: &Picture) -> f32 {
+    let (width, height) = (CVPixelBufferGetWidth(picture), CVPixelBufferGetHeight(picture));
+    if width == 0 || height == 0 { 16.0 / 9.0 } else { width as f32 / height as f32 }
+}
 /// After the user scrolled, playback leaves the list alone this long.
 const SCROLL_REST: Duration = Duration::from_secs(3);
 /// Below this width the summary and the questions are behind tabs.
@@ -186,6 +215,9 @@ fn talk_band(talk: Rc<[Stretch]>, duration_ms: i64) -> impl IntoElement {
 /// The part of `Player` the page uses; tests fake it.
 pub(super) trait Playback: Send {
     fn has_video(&self) -> bool;
+    /// The picture of the video at the playback position, if there is one that was not returned
+    /// before (`Player::frame`).
+    fn frame(&self) -> Option<Picture>;
     /// `title`: of the window the video is shown in.
     fn show_video(&self, title: &str);
     fn play(&self);
@@ -200,6 +232,9 @@ pub(super) trait Playback: Send {
 impl Playback for Player {
     fn has_video(&self) -> bool {
         Player::has_video(self)
+    }
+    fn frame(&self) -> Option<Picture> {
+        Player::frame(self).map(picture)
     }
     fn show_video(&self, title: &str) {
         Player::show_video(self, title)
@@ -380,6 +415,13 @@ pub(super) struct MeetingView {
     current: Option<usize>,
     /// Who talks when, for the band under the slider.
     talk: Rc<[Stretch]>,
+    /// The last picture of the screen recording.
+    picture: Option<Picture>,
+    /// Asks for the next picture while the video is shown.
+    frames: Option<Task<()>>,
+    /// The video was drawn the last time the page was: pictures nobody sees are left with the
+    /// player, which then has the newest one when the video is drawn again.
+    video_drawn: bool,
 
     pub(super) summary: Entity<SummaryPanel>,
     pub(super) ask: Entity<AskPanel>,
@@ -444,6 +486,9 @@ impl MeetingView {
             rate: 1.0,
             current: None,
             talk: Rc::new([]),
+            picture: None,
+            frames: None,
+            video_drawn: false,
             summary,
             ask,
             _panel_subs: panel_subs,
@@ -623,6 +668,8 @@ impl MeetingView {
     fn close_player(&mut self) {
         self.opening = None;
         self.poll = None;
+        self.frames = None;
+        self.picture = None;
         self.player = PlayerState::Waiting;
         self.scrubbing = None;
         self.playing = false;
@@ -672,6 +719,7 @@ impl MeetingView {
                 (self.slider, self._slider_sub) = Self::new_slider(self.position_ms, self.duration_ms, cx);
                 self.player = PlayerState::Ready(p);
                 self.current = self.model.line_at(self.position_ms);
+                self.watch(cx);
                 if play {
                     self.play(cx);
                 }
@@ -679,6 +727,55 @@ impl MeetingView {
             Err(e) => self.player = PlayerState::Failed(e),
         }
         cx.notify();
+    }
+
+    /// There is a screen recording to show, and the user did not hide it.
+    fn shows_video(&self, cx: &App) -> bool {
+        matches!(&self.player, PlayerState::Ready(p) if p.has_video()) && !cx.try_global::<VideoHidden>().is_some_and(|hidden| hidden.0)
+    }
+
+    /// Asks for the pictures of the video for as long as it is shown, and stops when it is not.
+    fn watch(&mut self, cx: &mut Context<Self>) {
+        if !self.shows_video(cx) {
+            self.frames = None;
+            return;
+        }
+        self.frames = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(playing) = this.read_with(cx, |v, _| v.playing) else { break };
+                cx.background_executor().timer(if playing { FRAME } else { POLL }).await;
+                if this.update(cx, |v, cx| v.take_picture(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Without a new picture the last one stays.
+    fn take_picture(&mut self, cx: &mut Context<Self>) {
+        let PlayerState::Ready(p) = &self.player else { return };
+        if !self.video_drawn {
+            return;
+        }
+        if let Some(picture) = p.frame() {
+            self.picture = Some(picture);
+            cx.notify();
+        }
+    }
+
+    /// Hides the video, or shows it again.
+    fn toggle_video(&mut self, cx: &mut Context<Self>) {
+        let hidden = cx.try_global::<VideoHidden>().is_some_and(|hidden| hidden.0);
+        cx.set_global(VideoHidden(!hidden));
+        self.watch(cx);
+        cx.notify();
+    }
+
+    /// The video in a window of its own, which can be as large as a screen.
+    fn pop_out_video(&self) {
+        if let PlayerState::Ready(p) = &self.player {
+            p.show_video(&self.video_title());
+        }
     }
 
     fn new_slider(position_ms: i64, duration_ms: i64, cx: &mut Context<Self>) -> (Entity<SliderState>, Subscription) {
@@ -1059,6 +1156,50 @@ impl MeetingView {
         format!("{meeting} — {}", tr("Screen recording"))
     }
 
+    /// The screen recording above the transcript: as wide as the page, as high as its pictures
+    /// make it, and not higher than its share of the window. A click plays or pauses.
+    fn render_video(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.shows_video(cx) {
+            return None;
+        }
+        let room = window.viewport_size().height * VIDEO_SHARE;
+        let pop_out = Button::new("pop-out-video")
+            .ghost()
+            .xsmall()
+            .icon(Icon::empty().path(POP_OUT_ICON).text_color(gpui_kit::white()))
+            .tooltip(tr("Open in a separate window"))
+            .on_click(cx.listener(|v, _, _, cx| {
+                // Not a click on the video below it.
+                cx.stop_propagation();
+                v.pop_out_video();
+            }));
+        // As wide as the page where that is not too high; else as high as it may be, in the middle
+        // of a black row.
+        let screen = div()
+            .w_full()
+            .max_h(room)
+            .aspect_ratio(self.picture.as_ref().map_or(16.0 / 9.0, ratio))
+            .debug_selector(|| "video-picture".into())
+            .when_some(self.picture.clone(), |d, picture| d.child(surface(picture).size_full()));
+        Some(
+            div()
+                .id("video")
+                .debug_selector(|| "video".into())
+                .relative()
+                .flex_none()
+                .w_full()
+                .flex()
+                .justify_center()
+                .bg(gpui_kit::black())
+                .child(screen)
+                .child(div().absolute().top_1p5().right_1p5().rounded_md().bg(gpui_kit::black().opacity(0.45)).debug_selector(|| "pop-out-video".into()).child(pop_out))
+                .on_click(cx.listener(|v, _, window, cx| {
+                    v.toggle(window, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
     fn render_player(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
         let bar = h_flex().flex_none().h(px(52.0)).w_full().gap(px(10.0)).px(px(16.0)).border_t_1().border_color(t.border).bg(t.sidebar);
@@ -1132,13 +1273,13 @@ impl MeetingView {
         )
         .child(time(self.duration_ms))
         .when(matches!(&self.player, PlayerState::Ready(p) if p.has_video()), |bar| {
-            bar.child(div().flex_none().debug_selector(|| "show-video".into()).child(
-                Button::new("show-video").outline().xsmall().label(tr("Show video")).on_click(cx.listener(|v, _, _, _| {
-                    if let PlayerState::Ready(p) = &v.player {
-                        p.show_video(&v.video_title());
-                    }
-                })),
-            ))
+            let label = if self.shows_video(cx) { tr("Hide video") } else { tr("Show video") };
+            bar.child(
+                div()
+                    .flex_none()
+                    .debug_selector(|| "show-video".into())
+                    .child(Button::new("show-video").outline().xsmall().label(label).on_click(cx.listener(|v, _, _, cx| v.toggle_video(cx)))),
+            )
         })
         .child(
             Button::new("rate").outline().xsmall().label(label).tooltip(tr("Playback speed")).disabled(!ready).dropdown_menu(move |mut menu, _, _| {
@@ -1198,12 +1339,15 @@ impl Render for MeetingView {
             Side::Summary => self.summary.clone().into(),
             Side::Ask => self.ask.clone().into(),
         };
+        // Above the transcript, and gone with it when a narrow page shows something else.
+        let video = if is_narrow(window) && self.side_tab { None } else { self.render_video(window, cx) };
+        self.video_drawn = video.is_some();
         if is_narrow(window) {
             let page = page.child(self.render_tabs(cx));
-            let page = if self.side_tab { page.child(div().flex_1().min_h_0().w_full().child(side)) } else { page.child(self.render_transcript(cx)) };
+            let page = if self.side_tab { page.child(div().flex_1().min_h_0().w_full().child(side)) } else { page.children(video).child(self.render_transcript(cx)) };
             return page.child(self.render_player(cx)).into_any_element();
         }
-        let page = page.child(self.render_transcript(cx)).child(self.render_player(cx));
+        let page = page.children(video).child(self.render_transcript(cx)).child(self.render_player(cx));
         h_resizable("meeting-page")
             .child(resizable_panel().child(page))
             .child(resizable_panel().size(px(340.0)).size_range(px(280.0)..px(520.0)).fixed().child(side))
@@ -1225,8 +1369,14 @@ pub(crate) mod test_support {
     use tmee_model::{AudioPreset, MeetingId, MeetingStatus, TrackKind};
     use tmee_store::{Library, NewMeeting, TrackRecord};
 
+    use std::ptr::NonNull;
+
+    use objc2_core_foundation::CFRetained;
+    use objc2_core_video::CVPixelBufferCreate;
+    use tmee_capture::macos::player::FRAME_FORMAT;
+
     use super::super::meeting_jobs::Services;
-    use super::{MeetingView, OpenPlayer, Playback};
+    use super::{MeetingView, OpenPlayer, Picture, Playback};
     use crate::ai::test_support::ai;
     use crate::app_state::LiveFactory;
     use crate::settings::Settings;
@@ -1238,6 +1388,11 @@ pub(crate) mod test_support {
         pub shown: Mutex<Option<(PathBuf, i64)>>,
         /// The title the video was last shown with.
         pub shown_as: Mutex<String>,
+        /// How many new pictures a player with video still has, and how large they are.
+        pub pictures: AtomicUsize,
+        pub picture_size: Mutex<(usize, usize)>,
+        /// How often a player with video was asked for a picture.
+        pub asked_for_pictures: AtomicUsize,
         pub alive: AtomicUsize,
         pub playing: AtomicUsize,
         pub position: AtomicI64,
@@ -1246,6 +1401,16 @@ pub(crate) mod test_support {
     }
 
     pub const DURATION_MS: i64 = 100_000;
+
+    /// An empty picture of this size, of the kind the player hands out.
+    pub fn a_picture(width: usize, height: usize) -> Picture {
+        let mut buffer = std::ptr::null_mut();
+        // SAFETY: `buffer` is a valid place for the result, which is one retain of a new buffer.
+        let status = unsafe { CVPixelBufferCreate(None, width, height, FRAME_FORMAT, None, NonNull::from(&mut buffer)) };
+        assert_eq!(status, 0, "CVPixelBufferCreate");
+        // SAFETY: created just now, and that one retain goes to the result.
+        unsafe { CFRetained::from_raw(NonNull::new(buffer).expect("a buffer")) }
+    }
 
     impl Players {
         pub(in crate::library_window) fn opener(self: &Arc<Self>) -> OpenPlayer {
@@ -1283,6 +1448,15 @@ pub(crate) mod test_support {
     impl Playback for FakePlayer {
         fn has_video(&self) -> bool {
             self.1.is_some()
+        }
+        fn frame(&self) -> Option<Picture> {
+            self.1.as_ref()?;
+            self.0.asked_for_pictures.fetch_add(1, Ordering::SeqCst);
+            let (width, height) = match *self.0.picture_size.lock().unwrap() {
+                (0, _) | (_, 0) => (320, 180),
+                size => size,
+            };
+            self.0.pictures.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).ok().map(|_| a_picture(width, height))
         }
         fn show_video(&self, title: &str) {
             *self.0.shown.lock().unwrap() = self.1.clone();
@@ -1436,7 +1610,7 @@ mod tests {
     use std::time::Duration;
 
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::{AppContext as _, Entity, ListOffset, TestAppContext, VisualTestContext, px};
+    use gpui_kit::{AppContext as _, Entity, ListOffset, TestAppContext, VisualTestContext, px, size};
     use tmee_ai::AiError;
     use tmee_ai::fake::FakeModel;
     use tmee_model::live::{Segment, SegmentId};
@@ -1482,9 +1656,9 @@ mod tests {
     }
 
     #[test]
-    fn the_icons_of_the_skip_buttons_come_with_the_app() {
+    fn the_icons_of_the_skip_buttons_and_of_the_video_come_with_the_app() {
         use gpui_kit::AssetSource as _;
-        for path in super::SKIP_ICONS {
+        for path in super::SKIP_ICONS.into_iter().chain([super::POP_OUT_ICON]) {
             // What `main` gives the app to draw icons from.
             assert!(gpui_kit::assets::Assets.load(path).is_ok_and(|icon| icon.is_some()), "{path} is missing");
         }
@@ -1825,27 +1999,185 @@ mod tests {
         assert_eq!((players.opened(), players.alive()), (1, 1));
     }
 
-    #[gpui_kit::test]
-    fn show_video_uses_the_open_player(cx: &mut TestAppContext) {
-        let (_d, lib) = library();
-        let id = meeting(&lib, MeetingStatus::Recovered);
-        let players = Arc::<Players>::default();
-        let (view, cx) = page(cx, &lib, &id, &players);
-        assert!(cx.debug_bounds("show-video").is_none());
+    /// A saved meeting with a screen recording, on a page that is 1000 wide and 700 high.
+    fn with_video<'a>(cx: &'a mut TestAppContext, lib: &Library, players: &Arc<Players>) -> (MeetingId, Entity<MeetingView>, &'a mut VisualTestContext) {
+        let id = meeting(lib, MeetingStatus::Ready);
+        add_lines(lib, &id, 3);
         let screen = tmee_store::TrackRecord { kind: TrackKind::Screen, file_name: "screen.mp4".into(), start_offset_ms: 375, sample_rate: 0, channels: 0 };
         lib.add_track(&id, screen).unwrap();
-        reload(&view, cx);
-        let button = cx.debug_bounds("show-video").expect("video available");
-        cx.simulate_click(button.center(), Default::default());
+        let (view, cx) = page(cx, lib, &id, players);
+        cx.simulate_resize(size(px(1000.0), px(700.0)));
         cx.run_until_parked();
-        assert_eq!(players.opened(), 2);
+        (id, view, cx)
+    }
+
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not shown"));
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn a_screen_recording_is_shown_above_the_transcript(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let players = Arc::<Players>::default();
+        let (id, view, cx) = with_video(cx, &lib, &players);
+        // Opened with the screen recording at its offset.
+        assert_eq!(players.opened(), 1);
+        let (video, transcript) = (cx.debug_bounds("video").expect("the video"), cx.debug_bounds("transcript").unwrap());
+        assert_eq!((video.left(), video.right(), video.bottom()), (transcript.left(), transcript.right(), transcript.top()));
+        // No picture yet: the room of a screen, no higher than its share of the window, in the
+        // middle of the row.
+        view.read_with(cx, |v, _| assert!(v.picture.is_none()));
+        let screen = cx.debug_bounds("video-picture").unwrap();
+        assert_eq!((video.size.height, screen.size.height), (px(700.0 * 0.45), px(700.0 * 0.45)), "as wide as the page it would be higher");
+        assert!((screen.size.width - screen.size.height * 16.0 / 9.0).abs() < px(1.0), "{screen:?}");
+        assert!((screen.center().x - video.center().x).abs() < px(1.0), "{screen:?} in {video:?}");
+
+        // A higher window leaves the height to the pictures: 4 by 3 here. It is wide enough for
+        // the summary beside the transcript, and the video is above the transcript there too.
+        *players.picture_size.lock().unwrap() = (400, 300);
+        players.pictures.store(1, Ordering::SeqCst);
+        cx.simulate_resize(size(px(1500.0), px(2400.0)));
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(v.picture.is_some()));
+        assert!(cx.debug_bounds("page-tabs").is_none(), "a wide page");
+        let (video, screen, transcript) = (cx.debug_bounds("video").unwrap(), cx.debug_bounds("video-picture").unwrap(), cx.debug_bounds("transcript").unwrap());
+        assert_eq!(video, screen, "as wide as the page");
+        assert!((video.size.height - video.size.width * 0.75).abs() < px(1.0), "{video:?}");
+        assert_eq!((video.left(), video.right(), video.bottom()), (transcript.left(), transcript.right(), transcript.top()));
+        assert!(video.right() < px(1500.0), "the summary is beside both");
+        // The picture stays when there is no new one.
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(v.picture.is_some()));
+
+        // Its player is gone (the files are written again): so is what it showed.
+        lib.set_status(&id, MeetingStatus::Finalizing).unwrap();
+        reload(&view, cx);
+        assert!(cx.debug_bounds("video").is_none());
+        view.read_with(cx, |v, _| assert!(v.picture.is_none() && v.frames.is_none()));
+
+        // A meeting without one has no video and is not asked for pictures.
+        let asked = players.asked_for_pictures.load(Ordering::SeqCst);
+        let plain = meeting(&lib, MeetingStatus::Ready);
+        let (view, cx) = page(cx, &lib, &plain, &players);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("video").is_none() && cx.debug_bounds("show-video").is_none());
+        view.read_with(cx, |v, _| assert!(v.frames.is_none() && v.picture.is_none()));
+        let _ = (id, asked);
+    }
+
+    #[gpui_kit::test]
+    fn the_video_can_be_hidden_and_stays_hidden_for_the_next_meeting(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let players = Arc::<Players>::default();
+        let (_, view, cx) = with_video(cx, &lib, &players);
+        let asked = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_millis(1000));
+            cx.run_until_parked();
+            players.asked_for_pictures.swap(0, Ordering::SeqCst)
+        };
+        assert!(asked(cx) >= 9, "asked for pictures while it is shown");
+
+        click("show-video", cx);
+        assert!(cx.debug_bounds("video").is_none());
+        assert_eq!(asked(cx), 0, "nobody looks at them");
+        view.read_with(cx, |v, _| assert!(v.frames.is_none(), "and nothing waits for them"));
+        // Hidden, the recording still plays: its sound is what most of it is.
+        view.update_in(cx, |v, window, cx| v.toggle(window, cx));
+        assert!(players.is_playing());
+        view.update_in(cx, |v, window, cx| v.toggle(window, cx));
+
+        // Another meeting with a screen recording: hidden as well, until it is shown again.
+        let (_, other, cx) = with_video(cx, &lib, &players);
+        assert!(cx.debug_bounds("video").is_none() && cx.debug_bounds("show-video").is_some());
+        assert_eq!(asked(cx), 0);
+        click("show-video", cx);
+        assert!(cx.debug_bounds("video").is_some());
+        assert!(asked(cx) >= 9);
+        let _ = (view, other);
+    }
+
+    #[gpui_kit::test]
+    fn pictures_are_asked_for_as_often_as_the_video_moves(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let players = Arc::<Players>::default();
+        let (_, view, cx) = with_video(cx, &lib, &players);
+        let in_a_second = |cx: &mut VisualTestContext| {
+            players.asked_for_pictures.store(0, Ordering::SeqCst);
+            cx.executor().advance_clock(Duration::from_millis(1000));
+            cx.run_until_parked();
+            players.asked_for_pictures.load(Ordering::SeqCst)
+        };
+        // Paused: a seek brings one picture, which need not be there at once.
+        let paused = in_a_second(cx);
+        assert!((9..=11).contains(&paused), "{paused}");
+        // Playing: about thirty a second.
+        click("video", cx);
+        assert!(players.is_playing(), "a click on the video plays");
+        let playing = in_a_second(cx);
+        assert!((28..=32).contains(&playing), "{playing}");
+        click("video", cx);
+        assert!(!players.is_playing(), "and another one pauses");
+
+        // Left, the page asks for nothing and waits for nothing.
+        view.update(cx, |v, _| v.stop());
+        assert_eq!(in_a_second(cx), 0);
+        view.read_with(cx, |v, _| assert!(v.frames.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn the_video_opens_in_a_window_of_its_own_called_after_the_meeting(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let players = Arc::<Players>::default();
+        let (id, view, cx) = with_video(cx, &lib, &players);
+        assert_eq!(*players.shown.lock().unwrap(), None);
+        click("pop-out-video", cx);
         assert_eq!(*players.shown.lock().unwrap(), Some((lib.meeting_dir(&id).join("screen.mp4"), 375)));
-        // Its window is called after the meeting, also after that was renamed.
         assert_eq!(*players.shown_as.lock().unwrap(), "Sync — Screen recording");
+        assert!(!players.is_playing(), "that was no click on the video under the button");
+        // The window is called after the meeting, also after that was renamed.
         lib.rename_meeting(&id, "Atlas weekly").unwrap();
         reload(&view, cx);
-        cx.simulate_click(button.center(), Default::default());
+        click("pop-out-video", cx);
         assert_eq!(*players.shown_as.lock().unwrap(), "Atlas weekly — Screen recording");
+    }
+
+    #[gpui_kit::test]
+    fn a_narrow_page_shows_the_video_with_the_transcript_only(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let players = Arc::<Players>::default();
+        let (_, view, cx) = with_video(cx, &lib, &players);
+        cx.simulate_resize(size(px(700.0), px(700.0)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("video").is_some() && cx.debug_bounds("transcript").is_some());
+        let asked = |cx: &mut VisualTestContext| {
+            players.asked_for_pictures.store(0, Ordering::SeqCst);
+            cx.executor().advance_clock(Duration::from_millis(1000));
+            cx.run_until_parked();
+            players.asked_for_pictures.load(Ordering::SeqCst)
+        };
+        assert!(asked(cx) >= 9);
+        // The summary's tab: neither of the two, and the pictures stay with the player.
+        players.pictures.store(1, Ordering::SeqCst);
+        view.update(cx, |v, cx| {
+            v.side_tab = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("video").is_none() && cx.debug_bounds("transcript").is_none());
+        assert_eq!((asked(cx), players.pictures.load(Ordering::SeqCst)), (0, 1));
+        // Back at the transcript, the one that waited is drawn.
+        view.update(cx, |v, cx| {
+            v.side_tab = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(asked(cx) >= 9 && players.pictures.load(Ordering::SeqCst) == 0);
+        view.read_with(cx, |v, _| assert!(v.picture.is_some()));
     }
 
     fn said(track: TrackKind, speaker: Option<(i64, &str)>, start_ms: i64, end_ms: i64) -> Segment {

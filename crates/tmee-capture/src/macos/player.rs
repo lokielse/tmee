@@ -3,9 +3,10 @@
 //! the app's does). `open` blocks until the files are loaded and ready: never call it on the main
 //! thread. Every other method returns at once and is safe on the main thread.
 
-use std::ffi::CString;
+use std::ffi::{CString, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 
 use super::ffi;
 
@@ -18,6 +19,51 @@ pub struct Player {
 
 // SAFETY: the handle is an opaque id usable from any thread; TmeeKit guards the player behind it.
 unsafe impl Send for Player {}
+
+/// A picture of the screen recording as CoreVideo keeps it: a retained `CVPixelBufferRef` with two
+/// planes (4:2:0, full range) that Metal can draw. Released when dropped.
+#[derive(Debug)]
+pub struct VideoFrame(NonNull<c_void>);
+
+/// `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange` ('420f'): what `VideoFrame`s are.
+pub const FRAME_FORMAT: u32 = u32::from_be_bytes(*b"420f");
+
+// SAFETY: a CVPixelBuffer may be retained, released and read from any thread.
+unsafe impl Send for VideoFrame {}
+
+impl VideoFrame {
+    fn info(&self) -> (u32, u32, u32) {
+        let (mut width, mut height, mut format) = (0, 0, 0);
+        // SAFETY: the buffer is retained by `self`, and the three out-pointers are valid.
+        unsafe { ffi::tmee_frame_info(self.0.as_ptr(), &mut width, &mut height, &mut format) };
+        (width, height, format)
+    }
+
+    /// Width and height in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        let (width, height, _) = self.info();
+        (width, height)
+    }
+
+    /// The CoreVideo pixel format: `FRAME_FORMAT`.
+    pub fn pixel_format(&self) -> u32 {
+        self.info().2
+    }
+
+    /// The retained `CVPixelBufferRef`. Whoever takes it releases it (`CFRelease`).
+    pub fn into_raw(self) -> NonNull<c_void> {
+        let buffer = self.0;
+        std::mem::forget(self);
+        buffer
+    }
+}
+
+impl Drop for VideoFrame {
+    fn drop(&mut self) {
+        // SAFETY: the buffer was retained for `self` and is released exactly once.
+        unsafe { ffi::tmee_frame_release(self.0.as_ptr()) }
+    }
+}
 
 fn c_path(path: &Path) -> Result<CString, String> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| format!("invalid path {}", path.display()))
@@ -59,6 +105,14 @@ impl Player {
             // and Swift copies it before it returns.
             unsafe { ffi::tmee_player_show_video(self.handle, title.as_ptr()) }
         }
+    }
+
+    /// The picture of the video at the playback position, for a view that draws it itself.
+    /// `None` without video, before its first picture, where the video has none, and when the
+    /// picture for this position was returned before: the caller keeps what it has.
+    pub fn frame(&self) -> Option<VideoFrame> {
+        // SAFETY: as in `play`; a non-null result is a retained buffer that `VideoFrame` owns.
+        NonNull::new(unsafe { ffi::tmee_player_copy_frame(self.handle) }).map(VideoFrame)
     }
 
     fn open_media(tracks: &[(PathBuf, i64)], video: Option<(&Path, i64)>) -> Result<Player, String> {
