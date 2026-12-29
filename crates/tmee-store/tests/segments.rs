@@ -164,7 +164,7 @@ fn restore_preserves_renames_and_translation_without_affecting_other_meetings() 
     l.rename_speaker(&a, 1, "Jane").unwrap();
     let before = l.segments(&a).unwrap();
     assert_eq!(before[0].speaker.as_ref().unwrap().name, "Jane");
-    assert_eq!(l.recent_speakers().unwrap(), ["Jane"]);
+    assert_eq!(l.recent_speakers(&["Speaker {number}"]).unwrap(), ["Jane"]);
     assert_eq!(l.segments(&b).unwrap()[0].speaker.as_ref().unwrap().name, "Speaker 1");
     l.save_review(&a, &before, &[seg(&a, TrackKind::System, 30, "new")]).unwrap();
     assert!(l.has_previous(&a).unwrap());
@@ -172,6 +172,41 @@ fn restore_preserves_renames_and_translation_without_affecting_other_meetings() 
     l.restore_previous(&a).unwrap();
     assert_eq!(l.segments(&a).unwrap(), before);
     assert!(l.search("new").unwrap().is_empty());
+}
+
+#[test]
+fn recent_names_are_the_ones_speakers_were_given_newest_first() {
+    let (_d, l) = lib();
+    // A meeting that started at `started_at`, with a line of each speaker.
+    let spoken = |l: &Library, started_at: i64, speakers: &[(i64, &str)]| {
+        let m = l.create_meeting(NewMeeting { folder: l.inbox(), title: "m".into(), started_at, audio_preset: AudioPreset::SystemAndMic, video: None }).unwrap().id;
+        for (i, &(cluster, name)) in speakers.iter().enumerate() {
+            let mut line = seg(&m, TrackKind::System, i as i64 * 1000, "hi");
+            line.speaker = Some(tmee_model::live::Speaker { cluster, name: name.into() });
+            l.add_segment(&line).unwrap();
+        }
+    };
+    let defaults = ["Speaker {number}", "说话人 {number}"];
+    assert!(l.recent_speakers(&defaults).unwrap().is_empty());
+    // Told apart while Tmee spoke English, and while it spoke Chinese; two of them were named.
+    spoken(&l, 100, &[(1, "Speaker 1"), (2, "Jane"), (3, "Speaker 3")]);
+    spoken(&l, 300, &[(1, "说话人 1"), (2, "Priya"), (3, "说话人 3"), (12, "说话人 12")]);
+    spoken(&l, 200, &[(1, "Jane"), (2, "Omar")]);
+    assert_eq!(l.recent_speakers(&defaults).unwrap(), ["Priya", "Jane", "Omar"], "the newest meeting's first, each once");
+    assert_eq!(l.recent_speakers(&["Speaker {number}"]).unwrap(), ["Priya", "说话人 1", "说话人 12", "说话人 3", "Jane", "Omar"]);
+    // A name like a default one is a name when it is not that speaker's number.
+    spoken(&l, 400, &[(1, "Speaker 2"), (2, "说话人 1")]);
+    assert_eq!(l.recent_speakers(&defaults).unwrap(), ["Speaker 2", "说话人 1", "Priya", "Jane", "Omar"]);
+    // Eight at most.
+    spoken(&l, 500, &[(1, "A"), (2, "B"), (3, "C"), (4, "D"), (5, "E"), (6, "F"), (7, "G")]);
+    assert_eq!(l.recent_speakers(&defaults).unwrap(), ["A", "B", "C", "D", "E", "F", "G", "Speaker 2"]);
+
+    // A name that was given stays one when a later meeting has a speaker of that number whom
+    // nobody named.
+    let (_d, l) = lib();
+    spoken(&l, 100, &[(3, "Speaker 1")]);
+    spoken(&l, 200, &[(1, "Speaker 1")]);
+    assert_eq!(l.recent_speakers(&defaults).unwrap(), ["Speaker 1"]);
 }
 
 #[test]

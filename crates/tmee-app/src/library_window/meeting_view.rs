@@ -271,6 +271,12 @@ fn voice_choices(names: &std::collections::BTreeMap<i64, String>, suggested: &st
     offered.chain(asked).collect()
 }
 
+/// The names that speakers were given lately, to give them again. Not the ones they had before
+/// anybody named them, in whichever language.
+fn recent_names(lib: &Library) -> Vec<String> {
+    lib.recent_speakers(&super::review::default_speaker_names()).unwrap_or_default()
+}
+
 /// The back button was clicked.
 pub(super) struct Back;
 
@@ -807,7 +813,7 @@ impl MeetingView {
         let field = cx.new(|cx| InputState::new(window, cx).default_value(name.to_owned()));
         let sounds_like = self.suggested.get(&cluster).cloned();
         // The name that is offered above is not offered again below.
-        let recent: Vec<String> = self.lib.recent_speakers().unwrap_or_default().into_iter().filter(|name| Some(name) != sounds_like.as_ref()).collect();
+        let recent: Vec<String> = recent_names(&self.lib).into_iter().filter(|name| Some(name) != sounds_like.as_ref()).collect();
         let this = cx.weak_entity();
         let first = Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -1365,7 +1371,7 @@ mod tests {
     use super::super::meeting_jobs::{About, Note, Services, Work, languages, note, running, set_finishing, set_reviewer, start_review, stop_all};
     use super::super::review_models::{Progress, Whisper};
     use super::super::summary_jobs::test_support::wait;
-    use super::{MeetingView, PlayerState, downloading, language_name, meta_line, review_choices, skip, started_at_label, voice_choices};
+    use super::{MeetingView, PlayerState, downloading, language_name, meta_line, recent_names, review_choices, skip, started_at_label, voice_choices};
 
     fn a_meeting(language: Option<&str>, translate_to: Option<&str>) -> Meeting {
         Meeting {
@@ -1846,6 +1852,20 @@ mod tests {
         cx.simulate_click(save.center(), Default::default());
         cx.run_until_parked();
         cx.update(|_, cx| assert!(page.read(cx).model.lines().iter().all(|l| l.speaker == "Alice")));
+    }
+
+    #[test]
+    fn a_name_nobody_gave_is_not_a_recent_name_in_any_language() {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        add_lines(&lib, &id, 3);
+        let mut lines = lib.segments(&id).unwrap();
+        // The first two were told apart while Tmee spoke Chinese and English; the third was named.
+        for (i, name) in ["说话人 1", "Speaker 2", "Jane"].into_iter().enumerate() {
+            lines[i].speaker = Some(tmee_model::live::Speaker { cluster: i as i64 + 1, name: name.into() });
+        }
+        lib.replace_segments(&id, &lines).unwrap();
+        assert_eq!(recent_names(&lib), ["Jane"]);
     }
 
     /// A meeting whose speakers were told apart: one line of each, who sound like `voices`.
