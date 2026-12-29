@@ -1,0 +1,319 @@
+//! The General tab: the global shortcut, what a recording starts with, and where recordings are.
+//!
+//! The status item menu offers the same choices for the next recording; here they can be found
+//! without knowing the menu. Changes are saved at once; the app registers a new shortcut when it
+//! sees it on its next tick.
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use tmee_capture::macos::speech::LanguageOption;
+
+use super::{Now, SettingsView, column, field, hint};
+use crate::app_state::translation_target;
+use crate::menu_action::MenuAction;
+use crate::menu_model::{LangItem, language_items, language_label, translation_items};
+use crate::settings::{DEFAULT_HOTKEY, StartView};
+use crate::shortcut;
+
+const START_VIEWS: [(StartView, &str); 3] = [(StartView::Captions, "Show captions"), (StartView::MainWindow, "Open main window"), (StartView::MenuBarOnly, "Menu bar only")];
+
+/// What a language picker lists.
+pub(super) struct Languages {
+    pub items: Vec<LangItem>,
+    /// What the list says below its items: it is still loading, or macOS gave none.
+    pub note: Option<&'static str>,
+}
+
+fn languages(options: Option<&[LanguageOption]>, items: Vec<LangItem>) -> Languages {
+    let note = match options {
+        None => Some("Loading…"),
+        Some([]) => Some("Languages couldn't be loaded"),
+        Some(_) => None,
+    };
+    Languages { items, note }
+}
+
+/// `list`'s items in `menu`; `pick` gets the id of the chosen one.
+fn language_menu(mut menu: PopupMenu, list: Languages, this: &WeakEntity<SettingsView>, pick: fn(&mut SettingsView, String, &mut Context<SettingsView>)) -> PopupMenu {
+    for i in list.items {
+        let (this, id) = (this.clone(), i.id);
+        menu = menu.item(PopupMenuItem::new(i.title).checked(i.checked).disabled(!i.enabled).on_click(move |_, _, cx| {
+            let id = id.clone();
+            let _ = this.update(cx, |v, cx| pick(v, id, cx));
+        }));
+    }
+    match list.note {
+        Some(note) => menu.item(PopupMenuItem::new(note).disabled(true)),
+        None => menu,
+    }
+}
+
+impl SettingsView {
+    // ---- the shortcut ----
+
+    /// The window waits for a key press as the new shortcut.
+    pub(super) fn capturing(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    /// Waits for the new shortcut, or gives up waiting. Every key press in this window is the
+    /// answer until then: also those the app's menu or a text field would take.
+    fn toggle_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.capturing() {
+            return self.stop_capture(cx);
+        }
+        let (this, here) = (cx.weak_entity(), window.window_handle());
+        self.capture = Some(cx.intercept_keystrokes(move |ev, window, cx| {
+            if window.window_handle() == here {
+                cx.stop_propagation();
+                let _ = this.update(cx, |v, cx| v.key_pressed(&ev.keystroke, cx));
+            }
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn stop_capture(&mut self, cx: &mut Context<Self>) {
+        if self.capture.take().is_some() {
+            self.shortcut_error = None;
+            cx.notify();
+        }
+    }
+
+    fn key_pressed(&mut self, key: &Keystroke, cx: &mut Context<Self>) {
+        if key.key == "escape" && !key.modifiers.modified() {
+            return self.stop_capture(cx);
+        }
+        match shortcut::from_keystroke(key) {
+            Ok(spec) => {
+                self.stop_capture(cx);
+                self.apply(|s| s.set_hotkey(spec), cx);
+            }
+            Err(why) => {
+                self.shortcut_error = Some(why);
+                cx.notify();
+            }
+        }
+    }
+
+    /// What is wrong with the shortcut, if anything, and whether it is a warning.
+    pub(super) fn shortcut_note(&self, cx: &App) -> Option<(String, bool)> {
+        if self.capturing() {
+            return Some(self.shortcut_error.map_or_else(|| ("Press the keys to use, or Esc to keep the old ones.".into(), false), |why| (why.into(), true)));
+        }
+        let saved = shortcut::symbols(&self.state.read(cx).settings().hotkey);
+        Now::get(cx).shortcut_unavailable.then(|| (format!("macOS didn't let Tmee have {saved}. Another app may use it: try another one."), true))
+    }
+
+    // ---- what a recording starts with ----
+
+    pub(super) fn set_start_view(&mut self, view: StartView, cx: &mut Context<Self>) {
+        self.apply(|s| s.set_start_view(view), cx);
+    }
+
+    /// A running recording keeps what it started with, so these wait until it ended: a change
+    /// that does nothing now would only confuse.
+    fn locked(&self, cx: &App) -> bool {
+        Now::get(cx).recording
+    }
+
+    fn set_live_transcript(&mut self, on: bool, cx: &mut Context<Self>) {
+        if !self.locked(cx) {
+            self.apply(|s| s.set_live_transcript(on), cx);
+        }
+    }
+
+    /// Also when it is the language already: choosing it again tries a failed download again.
+    pub(super) fn set_meeting_language(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.locked(cx) {
+            // The app downloads its speech model if needed, and asks what it translates to.
+            let _ = self.actions.send(MenuAction::SetMeetingLanguage(id.clone()));
+            self.apply(|s| s.set_meeting_language(id), cx);
+        }
+    }
+
+    /// `None` turns translation off and keeps its language for the next time.
+    pub(super) fn set_translation(&mut self, to: Option<String>, cx: &mut Context<Self>) {
+        if self.locked(cx) {
+            return;
+        }
+        self.apply(
+            |s| match to {
+                Some(id) => {
+                    s.set_user_language(Some(id))?;
+                    s.set_translation_enabled(true)
+                }
+                None => s.set_translation_enabled(false),
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn meeting_languages(&self, cx: &App) -> Languages {
+        let lists = self.lists.lock().unwrap_or_else(|p| p.into_inner());
+        let speech = lists.speech.as_deref();
+        languages(speech, language_items(speech.unwrap_or_default(), &self.state.read(cx).settings().meeting_language))
+    }
+
+    /// The languages the meeting language can be translated to; not loaded while the list is
+    /// still the one of another meeting language.
+    pub(super) fn translation_languages(&self, cx: &App) -> Languages {
+        let state = self.state.read(cx);
+        let s = state.settings();
+        let lists = self.lists.lock().unwrap_or_else(|p| p.into_inner());
+        let options = lists.translation.as_ref().filter(|(from, _)| *from == s.meeting_language).map(|(_, l)| l.as_slice());
+        let selected = if s.translation_enabled { state.user_language() } else { String::new() };
+        languages(options, translation_items(options.unwrap_or_default(), &selected))
+    }
+
+    // ---- rendering ----
+
+    pub(super) fn general_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.state.read(cx);
+        let s = state.settings().clone();
+        let user_language = state.user_language();
+        let locked = self.locked(cx);
+        let this = cx.weak_entity();
+
+        let capturing = self.capturing();
+        let keys = Button::new("shortcut-keys")
+            .small()
+            .map(|b| if capturing { b.primary().label("Type the shortcut…") } else { b.outline().label(shortcut::symbols(&s.hotkey)) })
+            .on_click(cx.listener(|v, _, window, cx| v.toggle_capture(window, cx)));
+        let reset = (!capturing && s.hotkey != DEFAULT_HOTKEY).then(|| {
+            let reset = Button::new("shortcut-reset").ghost().small().label("Reset").on_click(cx.listener(|v, _, _, cx| v.apply(|s| s.set_hotkey(DEFAULT_HOTKEY.into()), cx)));
+            div().debug_selector(|| "reset-shortcut".into()).child(reset)
+        });
+        let muted = cx.theme().muted_foreground;
+        let warning = cx.theme().warning;
+        let note = match self.shortcut_note(cx) {
+            Some((text, warn)) => div().text_xs().text_color(if warn { warning } else { muted }).child(text),
+            None => hint("Starts and stops a recording from any app.", cx),
+        };
+
+        let start_view = START_VIEWS.iter().find(|(v, _)| *v == s.start_view).map_or("", |(_, title)| *title);
+        let start = Button::new("start-view").outline().small().label(start_view).dropdown_caret(true).dropdown_menu({
+            let (this, current) = (this.clone(), s.start_view);
+            move |mut menu, _, _| {
+                for (view, title) in START_VIEWS {
+                    let this = this.clone();
+                    menu = menu.item(PopupMenuItem::new(title).checked(view == current).on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |v, cx| v.set_start_view(view, cx));
+                    }));
+                }
+                menu
+            }
+        });
+
+        let meeting = Button::new("meeting-language").outline().small().label(language_label(&s.meeting_language)).dropdown_caret(true).disabled(locked).dropdown_menu({
+            let this = this.clone();
+            move |menu, _, cx| {
+                let Some(list) = this.upgrade().map(|v| v.read(cx).meeting_languages(cx)) else { return menu };
+                language_menu(menu.scrollable(true).max_h(px(320.0)), list, &this, |v, id, cx| v.set_meeting_language(id, cx))
+            }
+        });
+        let translate = Button::new("translate-to")
+            .outline()
+            .small()
+            .label(if s.translation_enabled { language_label(&user_language) } else { "Off".into() })
+            .dropdown_caret(true)
+            .disabled(locked)
+            .dropdown_menu({
+                let (this, on) = (this.clone(), s.translation_enabled);
+                move |menu, _, cx| {
+                    let Some(list) = this.upgrade().map(|v| v.read(cx).translation_languages(cx)) else { return menu };
+                    let off = this.clone();
+                    let menu = menu.scrollable(true).max_h(px(320.0)).item(PopupMenuItem::new("Off").checked(!on).on_click(move |_, _, cx| {
+                        let _ = off.update(cx, |v, cx| v.set_translation(None, cx));
+                    }));
+                    language_menu(menu.separator(), list, &this, |v, id, cx| v.set_translation(Some(id), cx))
+                }
+            });
+        let translation = if !s.translation_enabled {
+            "Captions and transcripts stay in the meeting language."
+        } else if translation_target(&s, None, &*state.live_factory(), &s.meeting_language).is_none() {
+            "The same as the meeting language: nothing is translated."
+        } else {
+            "Captions and transcripts show both languages."
+        };
+
+        let folder = state.library().media_root().to_owned();
+        let shown = home_relative(&folder);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .when(locked, |d| d.child(div().text_sm().text_color(muted).child("Recording now. What it started with can be changed when it has ended.")))
+            .child(field("Shortcut", cx).child(column().child(div().flex().items_center().gap_2().child(div().debug_selector(|| "shortcut".into()).child(keys)).children(reset)).child(note)))
+            .child(field("When starting", cx).child(div().flex().child(start)))
+            .child(field("Live transcript", cx).child(toggle(
+                "live-transcript",
+                "Transcribe while recording",
+                "Captions need it. Without it, transcribe a meeting afterwards on its page.",
+                s.live_transcript,
+                locked,
+                cx.listener(|v, on: &bool, _, cx| v.set_live_transcript(*on, cx)),
+                cx,
+            )))
+            .child(field("Language", cx).child(column().child(div().flex().child(meeting)).child(hint("What is spoken in your meetings. A new language downloads its speech model first.", cx))))
+            .child(field("Translate to", cx).child(column().child(div().flex().child(translate)).child(hint(translation, cx))))
+            .child(field("Reminder", cx).child(toggle(
+                "reminder",
+                "Remind me to record",
+                "Asks when another app starts to use the microphone.",
+                s.reminder_enabled,
+                false,
+                cx.listener(|v, on: &bool, _, cx| {
+                    let on = *on;
+                    v.apply(|s| s.set_reminder_enabled(on), cx);
+                }),
+                cx,
+            )))
+            .child(field("Speakers", cx).child(toggle(
+                "identify-speakers",
+                "Identify speakers after recording",
+                "Tells the voices apart on this Mac. Downloads 64 MB on first use.",
+                s.identify_speakers,
+                false,
+                cx.listener(|v, on: &bool, _, cx| {
+                    let on = *on;
+                    v.apply(|s| s.set_identify_speakers(on), cx);
+                }),
+                cx,
+            )))
+            .child(
+                field("Recordings", cx).child(
+                    column()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().min_w_0().text_sm().truncate().child(shown))
+                                .child(Button::new("show-recordings").outline().small().flex_none().label("Show in Finder").on_click(move |_, _, cx| cx.reveal_path(&folder))),
+                        )
+                        .child(hint("Audio and video stay in this folder on your Mac.", cx)),
+                ),
+            )
+            .into_any_element()
+    }
+}
+
+/// A switch with what it does below; `selector` finds it in tests.
+fn toggle(selector: &'static str, label: &'static str, about: &'static str, on: bool, disabled: bool, on_click: impl Fn(&bool, &mut Window, &mut App) + 'static, cx: &App) -> Div {
+    let switch = Switch::new(selector).small().checked(on).label(label).disabled(disabled).on_click(on_click);
+    column().child(div().h_6().flex().items_center().child(div().debug_selector(move || selector.into()).child(switch))).child(hint(about, cx))
+}
+
+/// `~/Library/…` for a path in the user's home folder.
+fn home_relative(path: &std::path::Path) -> String {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}

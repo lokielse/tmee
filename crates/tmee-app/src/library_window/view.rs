@@ -34,6 +34,8 @@ use super::summary_jobs;
 use super::{FolderSection, LibraryModel, MeetingRow, Route, route_for_row};
 use crate::app_state::RecorderStatus;
 use crate::captions;
+use crate::settings::DEFAULT_HOTKEY;
+use crate::shortcut;
 
 actions!(tmee_library, [
     /// Closes the key window (File → Close Window, Cmd-W).
@@ -107,9 +109,8 @@ fn only_captions(cx: &App) -> bool {
 
 /// Opens the main window, or brings the open one to the front, and shows `route` (`None`: the
 /// route it shows already; a new window starts on the Inbox). `live` replaces the current
-/// recording like `set_live(Some(..))`; `None` keeps what `set_live` gave. `shortcut` is the
-/// start/stop shortcut shown in the empty state, e.g. "⌃⌥⌘R".
-pub fn open_route(lib: Library, shortcut: String, route: Option<Route>, live: Option<LiveHandle>, cx: &mut App) {
+/// recording like `set_live(Some(..))`; `None` keeps what `set_live` gave.
+pub fn open_route(lib: Library, route: Option<Route>, live: Option<LiveHandle>, cx: &mut App) {
     if live.is_some() {
         set_live(live, cx);
     }
@@ -136,7 +137,6 @@ pub fn open_route(lib: Library, shortcut: String, route: Option<Route>, live: Op
         Some(Some((handle, view))) => {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
             let _ = view.update(cx, |v, cx| {
-                v.set_shortcut(&shortcut);
                 v.reload(cx);
                 if let Some(r) = route {
                     v.navigate(r, cx);
@@ -157,7 +157,7 @@ pub fn open_route(lib: Library, shortcut: String, route: Option<Route>, live: Op
     };
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
         sync_theme(window, cx);
-        let view = cx.new(|cx| LibraryView::new(lib, shortcut, route, window, cx));
+        let view = cx.new(|cx| LibraryView::new(lib, route, window, cx));
         view.read(cx).focus.clone().focus(window, cx);
         view
     });
@@ -315,8 +315,10 @@ fn system_accent() -> Option<Hsla> {
     Some(Rgba { r: c.redComponent() as f32, g: c.greenComponent() as f32, b: c.blueComponent() as f32, a: 1.0 }.into())
 }
 
-fn empty_copy(shortcut: &str) -> SharedString {
-    format!("No recordings yet. Start one from the menu bar or press {shortcut}.").into()
+/// What a library without recordings says: how to start one, with the shortcut as it is now.
+fn empty_copy(cx: &App) -> SharedString {
+    let hotkey = cx.try_global::<Services>().map_or(DEFAULT_HOTKEY, |s| s.settings.hotkey.as_str());
+    format!("No recordings yet. Start one from the menu bar or press {}.", shortcut::symbols(hotkey)).into()
 }
 
 fn reveal_in_finder(dir: &Path) -> Result<(), String> {
@@ -481,16 +483,17 @@ pub struct LibraryView {
     error: Option<SharedString>,
     /// The library could not be read; `model` is the last good snapshot (empty at first).
     load_error: Option<SharedString>,
-    empty_copy: SharedString,
     focus: FocusHandle,
     dialog: Option<NameDialog>,
     _subs: Vec<Subscription>,
 }
 
 impl LibraryView {
-    fn new(lib: Library, shortcut: String, route: Option<Route>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(lib: Library, route: Option<Route>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subs = vec![
             window.observe_window_appearance(sync_theme),
+            // The settings changed: the empty library names the shortcut.
+            cx.observe_global::<Services>(|_, cx| cx.notify()),
             cx.observe_window_activation(window, |v, window, cx| {
                 if window.is_window_active() {
                     sync_theme(window, cx);
@@ -519,7 +522,6 @@ impl LibraryView {
             model: LibraryModel::default(),
             error: None,
             load_error: None,
-            empty_copy: empty_copy(&shortcut),
             focus: cx.focus_handle(),
             dialog: None,
             _subs: subs,
@@ -529,10 +531,6 @@ impl LibraryView {
             v.navigate(r, cx);
         }
         v
-    }
-
-    fn set_shortcut(&mut self, shortcut: &str) {
-        self.empty_copy = empty_copy(shortcut);
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -1063,7 +1061,7 @@ impl LibraryView {
                     .dropdown_menu(move |menu, _, _| folder_menu(menu, &this, &fid, &fname, is_inbox)),
             );
         let body = if section.meetings.is_empty() {
-            let copy: SharedString = if self.model.is_empty() { self.empty_copy.clone() } else { "No meetings in this folder.".into() };
+            let copy: SharedString = if self.model.is_empty() { empty_copy(cx) } else { "No meetings in this folder.".into() };
             div()
                 .flex_1()
                 .flex()
@@ -1198,7 +1196,7 @@ mod tests {
     use super::super::meeting_view::test_support::{Players, add_lines, library, meeting, services};
     use super::super::ask_jobs;
     use super::super::summary_jobs;
-    use super::{FolderAction, LibraryView, Route, captions, folder_actions, install, only_captions};
+    use super::{FolderAction, LibraryView, Route, Services, captions, empty_copy, folder_actions, install, only_captions};
     use crate::transcript::TranscriptModel;
 
     struct Blank;
@@ -1253,6 +1251,17 @@ mod tests {
         });
     }
 
+    /// It is the one of the settings, also after it changed there.
+    #[gpui_kit::test]
+    fn an_empty_library_names_the_shortcut(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            assert!(empty_copy(cx).ends_with("or press ⌃⌥⌘R."), "{}", empty_copy(cx));
+            let settings = crate::settings::Settings { hotkey: "Alt+F6".into(), ..Default::default() };
+            super::set_services(Services { settings, ..services(&Arc::default()) }, cx);
+            assert!(empty_copy(cx).ends_with("or press ⌥F6."), "{}", empty_copy(cx));
+        });
+    }
+
     /// The main window's content with fake players.
     fn window<'a>(cx: &'a mut TestAppContext, lib: &Library, players: &Arc<Players>) -> (Entity<LibraryView>, &'a mut VisualTestContext) {
         cx.update(|cx| {
@@ -1261,7 +1270,7 @@ mod tests {
         });
         let mut view = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let v = cx.new(|cx| LibraryView::new(lib.clone(), String::new(), None, window, cx));
+            let v = cx.new(|cx| LibraryView::new(lib.clone(), None, window, cx));
             v.update(cx, |v, _| v.open_player = players.opener());
             v.read(cx).focus.clone().focus(window, cx);
             view = Some(v.clone());

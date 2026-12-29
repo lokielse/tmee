@@ -66,7 +66,7 @@ mod app {
     use tmee_store::Library;
 
     use crate::hotkey::Hotkey;
-    use crate::menu::{Lists, MenuAction, MenuModel, MenuTarget, shortcut_symbols};
+    use crate::menu::{Lists, MenuAction, MenuModel, MenuTarget};
     use crate::permissions::{self, AUDIO_CAPTURE_URL, MICROPHONE_URL, SCREEN_CAPTURE_URL};
     use crate::status_item::{Look, StatusItem};
 
@@ -147,26 +147,17 @@ mod app {
             cx.on_action(move |_: &QuitTmee, _| {
                 let _ = quit_tx.send(MenuAction::Quit);
             });
-            settings_window::install(state.clone(), ai.clone(), cx);
-            cx.on_action(|_: &ShowSettings, cx| cx.defer(|cx| settings_window::open(settings_window::Tab::Ai, cx)));
+            settings_window::install(settings_window::Deps { state: state.clone(), ai: ai.clone(), lists: lists.clone(), actions: tx.clone() }, cx);
+            cx.on_action(|_: &ShowSettings, cx| cx.defer(|cx| settings_window::open(settings_window::Tab::General, cx)));
             cx.bind_keys([KeyBinding::new("cmd-q", QuitTmee, None), KeyBinding::new("cmd-,", ShowSettings, None)]);
             cx.set_menus([
                 Menu { name: "Tmee".into(), items: vec![MenuItem::action("Settings…", ShowSettings), MenuItem::separator(), MenuItem::action("Quit Tmee", QuitTmee)], disabled: false },
                 Menu { name: "File".into(), items: vec![MenuItem::action("Close Window", library_window::CloseWindow)], disabled: false },
             ]);
-            let live = LiveUi::new(state.clone(), shortcut_symbols(&settings.hotkey), tx.clone(), cx);
+            let live = LiveUi::new(state.clone(), tx.clone(), cx);
             let target = MenuTarget::new(mtm, model.clone(), tx);
             let menu = target.root_menu(mtm);
             let status = StatusItem::new(mtm, &menu);
-            let hotkey = match Hotkey::register(&settings.hotkey) {
-                Ok(h) => Some(h),
-                Err(e) => {
-                    eprintln!("tmee: global shortcut unavailable: {e}");
-                    model.borrow_mut().hotkey_unavailable = true;
-                    None
-                }
-            };
-
             let mut ui = Ui {
                 state: state.clone(),
                 live,
@@ -176,7 +167,8 @@ mod app {
                 _menu: menu,
                 model,
                 actions,
-                hotkey,
+                hotkey: Hotkey::new(),
+                hotkey_wanted: None,
                 lists,
                 refreshing: Arc::new(AtomicBool::new(false)),
                 recovery: Some(start_recovery(lib.clone())),
@@ -184,6 +176,7 @@ mod app {
                 quit_requested: None,
                 reminder: Reminder::start(settings.reminder_enabled),
             };
+            ui.sync_hotkey(cx);
             ui.refresh_lists(cx);
 
             if !settings.permissions_explained {
@@ -257,7 +250,10 @@ mod app {
         _menu: Retained<NSMenu>,
         model: Rc<RefCell<MenuModel>>,
         actions: Receiver<MenuAction>,
-        hotkey: Option<Hotkey>,
+        hotkey: Hotkey,
+        /// What `hotkey` was last asked to be: the saved shortcut, or none while the settings
+        /// window waits for a new one.
+        hotkey_wanted: Option<String>,
         lists: Arc<Mutex<Lists>>,
         refreshing: Arc<AtomicBool>,
         /// `Some` until phase 1 of launch recovery is done; no recording may start before (it would
@@ -452,7 +448,8 @@ mod app {
             while let Ok(a) = self.actions.try_recv() {
                 self.handle(a, cx);
             }
-            if self.hotkey.as_ref().is_some_and(|h| h.take_pressed()) && self.quit_requested.is_none() {
+            self.sync_hotkey(cx);
+            if self.hotkey.take_pressed() && self.quit_requested.is_none() {
                 let idle = self.state.read(cx).status() == RecorderStatus::Idle;
                 self.handle(if idle { MenuAction::Start } else { MenuAction::Stop }, cx);
             }
@@ -500,13 +497,35 @@ mod app {
             m.quitting = quitting;
             m.captions_open = captions::is_open(cx);
             m.warnings = s.warnings().iter().map(warning_line).collect();
+            let now = settings_window::Now { recording: status != RecorderStatus::Idle, shortcut_unavailable: m.hotkey_unavailable };
             if m.settings != *s.settings() {
                 m.settings = s.settings().clone();
                 m.user_language = s.user_language();
                 let services = Services { settings: s.settings().clone(), ..cx.global::<Services>().clone() };
                 drop(m);
                 library_window::set_services(services, cx);
+            } else {
+                drop(m);
             }
+            settings_window::set_now(now, cx);
+        }
+
+        /// Registers the saved shortcut when it changed. There is none while the settings window
+        /// waits for a new one: pressing the old one must reach the window.
+        fn sync_hotkey(&mut self, cx: &App) {
+            let wanted = (!settings_window::capturing_shortcut(cx)).then(|| self.state.read(cx).settings().hotkey.clone());
+            if wanted == self.hotkey_wanted {
+                return;
+            }
+            let set = self.hotkey.set(wanted.as_deref());
+            if let Err(e) = &set {
+                eprintln!("tmee: global shortcut unavailable: {e}");
+            }
+            // Without one on purpose, the last answer stands.
+            if wanted.is_some() {
+                self.model.borrow_mut().hotkey_unavailable = set.is_err();
+            }
+            self.hotkey_wanted = wanted;
         }
 
         fn handle(&mut self, action: MenuAction, cx: &mut App) {
@@ -572,7 +591,7 @@ mod app {
                 MenuAction::SetIdentifySpeakers(on) => self.state.update(cx, |s, _| s.set_identify_speakers(on)),
                 MenuAction::SetReminder(on) => self.state.update(cx, |s, _| s.set_reminder_enabled(on)),
                 MenuAction::ShowSettings => {
-                    settings_window::open(settings_window::Tab::Ai, cx);
+                    settings_window::open(settings_window::Tab::General, cx);
                     Ok(())
                 }
                 MenuAction::ShowPermissions => {

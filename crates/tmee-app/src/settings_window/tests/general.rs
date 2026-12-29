@@ -1,0 +1,198 @@
+//! The General tab: what a recording starts with, and the global shortcut.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui_kit::{KeyBinding, Modifiers, TestAppContext, VisualTestContext, actions};
+use tmee_capture::macos::speech::{LangStatus, LanguageOption};
+
+use super::super::{Now, Tab, capturing_shortcut, install, open, set_now};
+use super::{T, deps, window_at};
+use crate::ai::test_support::FakeAi;
+use crate::menu_action::MenuAction;
+use crate::settings::{DEFAULT_HOTKEY, Settings, StartView};
+use crate::shortcut::NEEDS_MODIFIER;
+
+actions!(settings_general_tests, [Bound]);
+
+fn click(selector: &'static str, cx: &mut VisualTestContext) {
+    let b = cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector}"));
+    cx.simulate_click(b.center(), Modifiers::default());
+    cx.run_until_parked();
+}
+
+/// The settings as they are now, which is also what the file says.
+fn saved(t: &T, cx: &mut VisualTestContext) -> Settings {
+    let now = t.deps.state.read_with(cx, |s, _| s.settings().clone());
+    assert_eq!(Settings::load(&t.dir.path().join("settings.json")), now, "it is saved");
+    now
+}
+
+fn language(id: &str, name: &str, status: LangStatus) -> LanguageOption {
+    LanguageOption { id: id.into(), name: name.into(), status }
+}
+
+#[gpui_kit::test]
+fn switches_change_what_the_next_recording_starts_with(cx: &mut TestAppContext) {
+    let (t, view, cx) = window_at(cx, FakeAi::default(), Tab::General);
+    let before = Settings::default();
+    assert!(before.live_transcript && before.reminder_enabled && !before.identify_speakers);
+    click("live-transcript", cx);
+    click("reminder", cx);
+    click("identify-speakers", cx);
+    let s = saved(&t, cx);
+    assert!(!s.live_transcript && !s.reminder_enabled && s.identify_speakers);
+    click("live-transcript", cx);
+    assert!(saved(&t, cx).live_transcript);
+
+    view.update(cx, |v, cx| v.set_start_view(StartView::MenuBarOnly, cx));
+    assert_eq!(saved(&t, cx).start_view, StartView::MenuBarOnly);
+}
+
+#[gpui_kit::test]
+fn a_new_shortcut_is_taken_from_the_keyboard(cx: &mut TestAppContext) {
+    let (t, view, cx) = window_at(cx, FakeAi::default(), Tab::General);
+    assert!(cx.debug_bounds("reset-shortcut").is_none(), "nothing to go back to");
+    click("shortcut", cx);
+    assert!(view.read_with(cx, |v, _| v.capturing()));
+
+    // Typing must stay possible everywhere: a letter alone is not taken.
+    cx.simulate_keystrokes("k");
+    assert_eq!(view.read_with(cx, |v, _| (v.capturing(), v.shortcut_error)), (true, Some(NEEDS_MODIFIER)));
+    assert_eq!(saved(&t, cx).hotkey, DEFAULT_HOTKEY);
+
+    // Also keys the app has a use for: they are the shortcut now, and do nothing else.
+    let used = Rc::new(Cell::new(0));
+    cx.update(|_, cx| {
+        let used = used.clone();
+        cx.on_action(move |_: &Bound, _| used.set(used.get() + 1));
+        cx.bind_keys([KeyBinding::new("cmd-shift-9", Bound, None)]);
+    });
+    cx.simulate_keystrokes("cmd-shift-9");
+    assert_eq!(saved(&t, cx).hotkey, "Shift+Cmd+9");
+    assert_eq!(view.read_with(cx, |v, _| (v.capturing(), v.shortcut_error)), (false, None));
+    assert_eq!(used.get(), 0);
+
+    // Then keys are the app's again.
+    cx.simulate_keystrokes("cmd-shift-9");
+    assert_eq!((saved(&t, cx).hotkey.as_str(), used.get()), ("Shift+Cmd+9", 1));
+
+    click("reset-shortcut", cx);
+    assert_eq!(saved(&t, cx).hotkey, DEFAULT_HOTKEY);
+}
+
+#[gpui_kit::test]
+fn the_shortcut_stays_when_the_user_turns_away(cx: &mut TestAppContext) {
+    let (t, view, cx) = window_at(cx, FakeAi::default(), Tab::General);
+    click("shortcut", cx);
+    cx.simulate_keystrokes("escape");
+    assert!(!view.read_with(cx, |v, _| v.capturing()));
+
+    click("shortcut", cx);
+    click("shortcut", cx);
+    assert!(!view.read_with(cx, |v, _| v.capturing()), "a second click gives up as well");
+
+    click("shortcut", cx);
+    view.update(cx, |v, cx| v.show(Tab::Ai, cx));
+    assert!(!view.read_with(cx, |v, _| v.capturing()), "another tab");
+
+    view.update(cx, |v, cx| v.show(Tab::General, cx));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    click("shortcut", cx);
+    assert!(view.read_with(cx, |v, _| v.capturing()));
+    cx.deactivate_window();
+    assert!(!view.read_with(cx, |v, _| v.capturing()), "another app: its keys are not Tmee's to take");
+    assert_eq!(saved(&t, cx).hotkey, DEFAULT_HOTKEY);
+}
+
+#[gpui_kit::test]
+fn the_saved_shortcut_is_off_while_the_open_window_waits_for_a_new_one(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let t = deps(cx, FakeAi::default());
+    cx.update(|cx| {
+        install(t.deps.clone(), cx);
+        assert!(!capturing_shortcut(cx), "no window");
+        open(Tab::General, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(t.actions.try_iter().collect::<Vec<_>>(), [MenuAction::Opened], "the lists of languages are refreshed");
+    let window = cx.update(|cx| cx.windows()[0]);
+    let mut cx = VisualTestContext::from_window(window, cx);
+    assert!(!cx.update(|_, cx| capturing_shortcut(cx)));
+    click("shortcut", &mut cx);
+    assert!(cx.update(|_, cx| capturing_shortcut(cx)));
+    cx.simulate_keystrokes("alt-f6");
+    assert!(!cx.update(|_, cx| capturing_shortcut(cx)));
+    assert_eq!(saved(&t, &mut cx).hotkey, "Alt+F6");
+
+    // Closed while waiting: nothing is left waiting.
+    click("shortcut", &mut cx);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(!cx.cx.update(|cx| capturing_shortcut(cx)));
+}
+
+#[gpui_kit::test]
+fn languages_are_chosen_from_those_macos_offers(cx: &mut TestAppContext) {
+    let (t, view, cx) = window_at(cx, FakeAi::default(), Tab::General);
+    {
+        let mut l = t.deps.lists.lock().unwrap();
+        l.speech = Some(vec![language("en-US", "English (United States)", LangStatus::Installed), language("de-DE", "German (Germany)", LangStatus::Downloadable)]);
+        l.translation = Some(("en-US".into(), vec![language("zh-Hans", "Chinese, Simplified", LangStatus::Installed)]));
+    }
+    let titles = |items: Vec<crate::menu_model::LangItem>| items.into_iter().map(|i| (i.title, i.checked)).collect::<Vec<_>>();
+    let meeting = view.read_with(cx, |v, cx| v.meeting_languages(cx));
+    assert_eq!(titles(meeting.items), [("English (United States)".to_owned(), true), ("German (Germany) — download".to_owned(), false)]);
+    let to = view.read_with(cx, |v, cx| v.translation_languages(cx));
+    assert_eq!(to.note, None);
+    assert_eq!(titles(to.items).iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["Chinese, Simplified"]);
+
+    view.update(cx, |v, cx| v.set_meeting_language("de-DE".into(), cx));
+    assert_eq!(saved(&t, cx).meeting_language, "de-DE");
+    // The app downloads the speech model. Choosing the language again is how to try that again.
+    view.update(cx, |v, cx| v.set_meeting_language("de-DE".into(), cx));
+    let download = MenuAction::SetMeetingLanguage("de-DE".into());
+    assert_eq!(t.actions.try_iter().collect::<Vec<_>>(), [download.clone(), download]);
+    // The list is still the one for English.
+    assert_eq!(view.read_with(cx, |v, cx| v.translation_languages(cx)).note, Some("Loading…"));
+
+    view.update(cx, |v, cx| v.set_translation(None, cx));
+    let s = saved(&t, cx);
+    assert!(!s.translation_enabled);
+    view.update(cx, |v, cx| v.set_translation(Some("zh-Hans".into()), cx));
+    let s = saved(&t, cx);
+    assert_eq!((s.translation_enabled, s.user_language.as_deref()), (true, Some("zh-Hans")));
+}
+
+#[gpui_kit::test]
+fn what_a_recording_started_with_waits_for_its_end(cx: &mut TestAppContext) {
+    let (t, view, cx) = window_at(cx, FakeAi::default(), Tab::General);
+    cx.update(|_, cx| set_now(Now { recording: true, shortcut_unavailable: false }, cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        v.set_meeting_language("de-DE".into(), cx);
+        v.set_translation(None, cx);
+    });
+    click("live-transcript", cx);
+    assert_eq!(saved(&t, cx), Settings::default());
+    assert!(t.actions.try_recv().is_err(), "nothing is downloaded either");
+    // The rest is not the recording's.
+    click("reminder", cx);
+    assert!(!saved(&t, cx).reminder_enabled);
+
+    cx.update(|_, cx| set_now(Now::default(), cx));
+    cx.run_until_parked();
+    click("live-transcript", cx);
+    assert!(!saved(&t, cx).live_transcript);
+}
+
+#[gpui_kit::test]
+fn a_shortcut_macos_refused_is_pointed_out(cx: &mut TestAppContext) {
+    let (_t, view, cx) = window_at(cx, FakeAi::default(), Tab::General);
+    assert!(view.read_with(cx, |v, cx| v.shortcut_note(cx)).is_none());
+    cx.update(|_, cx| set_now(Now { recording: false, shortcut_unavailable: true }, cx));
+    cx.run_until_parked();
+    let (text, warn) = view.read_with(cx, |v, cx| v.shortcut_note(cx)).unwrap();
+    assert!(warn && text.contains("⌃⌥⌘R"), "{text}");
+}

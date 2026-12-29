@@ -15,4 +15,6 @@ pub mod menu_model;
 pub mod settings;
 #[cfg(target_os = "macos")]
 pub mod settings_window;
+#[cfg(target_os = "macos")]
+pub mod shortcut;
 pub mod transcript;

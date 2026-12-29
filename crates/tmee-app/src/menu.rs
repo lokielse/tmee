@@ -14,26 +14,16 @@ use objc2_app_kit::{NSControlStateValueOff, NSControlStateValueOn, NSEventModifi
 use objc2_foundation::NSString;
 use tmee_app::app_state::RecorderStatus;
 pub use tmee_app::menu_action::MenuAction;
+pub use tmee_app::menu_model::Lists;
 use tmee_app::menu_model::{LangItem, language_items, translation_items};
 use tmee_app::settings::{CaptureTargetRef, Settings, StartView};
+use tmee_app::shortcut;
 use tmee_capture::macos::speech::LanguageOption;
 use tmee_capture::macos::{CaptureTarget, InputDevice};
 use tmee_model::{AudioPreset, VideoTargetKind};
 use tmee_store::Library;
 
 pub const BLUETOOTH_NOTE: &str = "Using a Bluetooth headset mic lowers its audio quality";
-
-/// What the submenus list, refreshed off the main thread: listing windows and languages can block.
-#[derive(Default)]
-pub struct Lists {
-    pub devices: Vec<InputDevice>,
-    pub targets: Vec<CaptureTarget>,
-    /// Speech languages; `None` until loaded.
-    pub speech: Option<Vec<LanguageOption>>,
-    /// The meeting language these translation languages are for, and the languages; `None` until
-    /// loaded.
-    pub translation: Option<(String, Vec<LanguageOption>)>,
-}
 
 pub struct MenuModel {
     pub status: RecorderStatus,
@@ -190,7 +180,7 @@ impl MenuTarget {
         }
         menu.addItem(&self.item("Stop", MenuAction::Stop, !idle, false));
         if m.hotkey_unavailable {
-            menu.addItem(&self.note(&format!("Shortcut {} unavailable", shortcut_symbols(&m.settings.hotkey)), None));
+            menu.addItem(&self.note(&format!("Shortcut {} unavailable", shortcut::symbols(&m.settings.hotkey)), None));
         }
         menu.addItem(&sep());
 
@@ -336,19 +326,6 @@ impl MenuTarget {
             })
             .collect()
     }
-}
-
-/// `Ctrl+Alt+Cmd+R` → `⌃⌥⌘R`.
-pub fn shortcut_symbols(spec: &str) -> String {
-    spec.split('+')
-        .map(|part| match part.trim().to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => "⌃".to_owned(),
-            "alt" | "option" => "⌥".to_owned(),
-            "cmd" | "command" | "super" | "meta" => "⌘".to_owned(),
-            "shift" => "⇧".to_owned(),
-            _ => part.trim().to_uppercase(),
-        })
-        .collect()
 }
 
 fn window_label(app: &str, title: &str) -> String {
