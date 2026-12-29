@@ -36,6 +36,7 @@ use crossbeam_channel::{Receiver, TryRecvError};
 use tmee_capture::source::{AudioSource, VideoSource};
 use tmee_core::health::HealthWarning;
 use tmee_core::live::{LiveConfig, LiveEvent, LiveTranscript};
+use tmee_core::reminder::meeting_app;
 use tmee_core::session::{RecordingSession, SessionConfig, SessionDeps, SessionEvent, Sources};
 use tmee_model::live::{SttEngine, Translator, needs_translation};
 use tmee_model::{AudioPreset, FolderId, MeetingId, TrackKind};
@@ -70,6 +71,9 @@ pub trait SourceFactory {
     fn video(&self, target: &CaptureTargetRef) -> std::result::Result<Box<dyn VideoSource>, String>;
     /// Connected input devices; empty when they cannot be listed.
     fn input_devices(&self) -> Vec<MicDevice>;
+    /// Bundle IDs of the other processes that record from a microphone now; empty when that
+    /// cannot be told.
+    fn apps_using_mic(&self) -> Vec<String>;
 }
 
 /// A connected input device.
@@ -398,7 +402,9 @@ impl AppState {
             None => (None, None),
         };
         let folder = self.target_folder();
-        let cfg = SessionConfig { folder: folder.clone(), title: meeting_title(), preset: s.preset, video: video_kind };
+        // The call that is on now is most likely what is recorded.
+        let title = meeting_title(meeting_app(&self.sources.apps_using_mic()).as_deref());
+        let cfg = SessionConfig { folder: folder.clone(), title, preset: s.preset, video: video_kind };
         let (preset, meeting_language, live_on) = (s.preset, self.meeting_language(), s.live_transcript);
         let translate_to = translation_target(s, None, &*self.live, &meeting_language);
         let session = RecordingSession::start_with_deps(&self.lib, cfg, Sources { audio, video }, (self.session_deps)())?;
@@ -614,16 +620,18 @@ impl AppState {
     }
 }
 
-/// "Meeting 2026-12-20 14:03" in local time.
-fn meeting_title() -> String {
+/// "Meeting 2026-12-20 14:03" in local time, or "Zoom meeting 2026-12-20 14:03" when the call is
+/// in the meeting app `app`.
+fn meeting_title(app: Option<&str>) -> String {
+    let what = app.map_or_else(|| "Meeting".to_owned(), |app| format!("{app} meeting"));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as libc::time_t).unwrap_or(0);
     // SAFETY: `tm` is a plain C struct, fully written by `localtime_r` on success.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: both pointers are valid for the call.
     if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
-        return "Meeting".to_owned();
+        return what;
     }
-    format!("Meeting {:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+    format!("{what} {:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 
 /// Production sources: TmeeKit system audio tap, microphone and ScreenCaptureKit.
@@ -665,6 +673,10 @@ impl SourceFactory for MacSourceFactory {
             .into_iter()
             .map(|d| MicDevice { uid: d.uid, name: d.name, is_default: d.is_default })
             .collect()
+    }
+
+    fn apps_using_mic(&self) -> Vec<String> {
+        tmee_capture::macos::processes_using_mic()
     }
 }
 

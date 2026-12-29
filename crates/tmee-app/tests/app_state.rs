@@ -57,6 +57,8 @@ struct FakeFactory {
     fail_mic: bool,
     /// What `input_devices` lists (empty: listing failed).
     devices: Vec<MicDevice>,
+    /// The bundle IDs of the processes that record from a microphone.
+    using_mic: Vec<String>,
 }
 
 /// An audio source whose `start` fails.
@@ -94,6 +96,9 @@ impl SourceFactory for FakeFactory {
     }
     fn input_devices(&self) -> Vec<MicDevice> {
         self.devices.clone()
+    }
+    fn apps_using_mic(&self) -> Vec<String> {
+        self.using_mic.clone()
     }
 }
 
@@ -222,6 +227,38 @@ fn start_uses_saved_preset_and_folder() {
     assert_eq!(m.audio_preset, AudioPreset::MicOnly);
     assert_eq!(m.folder, folder);
     assert_eq!(*e.factory.made.lock().unwrap(), vec![Made::Mic { uid: Some("usb-mic".into()), voice_processing: false }]);
+}
+
+/// The title a recording that starts now gets, when `using_mic` record from a microphone.
+fn title_with(using_mic: &[&str]) -> String {
+    let mut e = env();
+    e.factory.using_mic = using_mic.iter().map(|id| id.to_string()).collect();
+    let mut app = app(&e);
+    app.start_recording().unwrap();
+    let id = app.stop().unwrap();
+    e.lib.meeting(&id).unwrap().title
+}
+
+/// Whether `text` is a local date and time like "2026-12-20 14:03".
+fn is_date_and_time(text: &str) -> bool {
+    let shape: String = text.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
+    shape == "0000-00-00 00:00"
+}
+
+#[test]
+fn a_recording_is_named_after_the_meeting_app_that_uses_the_microphone() {
+    let title = title_with(&["com.apple.VoiceMemos", "us.zoom.xos"]);
+    let when = title.strip_prefix("Zoom meeting ").unwrap_or_else(|| panic!("{title}"));
+    assert!(is_date_and_time(when), "{title}");
+}
+
+#[test]
+fn a_recording_without_a_meeting_app_is_a_meeting() {
+    for using_mic in [&[][..], &["com.google.Chrome.helper"], &["com.apple.VoiceMemos"]] {
+        let title = title_with(using_mic);
+        let when = title.strip_prefix("Meeting ").unwrap_or_else(|| panic!("{title}"));
+        assert!(is_date_and_time(when), "{title}");
+    }
 }
 
 #[test]

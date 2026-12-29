@@ -23,6 +23,24 @@ pub const MIC_USE_BEFORE_FIRE: Duration = Duration::from_secs(3);
 /// How long an app must stay off the mic before it can trigger a reminder again.
 pub const QUIET_BEFORE_REARM: Duration = Duration::from_secs(60);
 
+/// The known apps that are browsers. One that uses the microphone says that a call may be on,
+/// not which.
+const BROWSERS: &[&str] = &["com.google.Chrome", "com.apple.Safari", "com.microsoft.edgemac", "company.thebrowser.Browser"];
+
+/// Whether a process with `bundle_id` is the app `known`. Browsers and Electron apps use helper
+/// processes for the microphone (`com.google.Chrome.helper`), so the IDs below an app's are its too.
+fn belongs_to(bundle_id: &str, known: &str) -> bool {
+    bundle_id == known || bundle_id.strip_prefix(known).is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// The name of the meeting app among the processes that use the microphone: what a recording
+/// that starts now is most likely of. A browser is none, and of two apps the one that is known
+/// first is named.
+pub fn meeting_app(using_mic: &[String]) -> Option<String> {
+    let known = DEFAULT_KNOWN.iter().filter(|known| !BROWSERS.contains(known));
+    known.copied().find(|known| using_mic.iter().any(|id| belongs_to(id, known))).map(app_name)
+}
+
 /// Display name of a known bundle ID; the bundle ID itself for anything else.
 pub fn app_name(bundle_id: &str) -> String {
     match bundle_id {
@@ -66,14 +84,9 @@ impl ReminderPolicy {
         Self { known, apps: HashMap::new() }
     }
 
-    /// The known bundle ID that `bundle_id` belongs to. Browsers and Electron apps use helper
-    /// processes for the microphone (`com.google.Chrome.helper`), so a known ID also matches
-    /// IDs below it: `bundle_id == known || bundle_id.starts_with(known + ".")`.
+    /// The known bundle ID that `bundle_id` belongs to.
     fn known_for(&self, bundle_id: &str) -> Option<&str> {
-        self.known
-            .iter()
-            .find(|k| bundle_id == k.as_str() || bundle_id.strip_prefix(k.as_str()).is_some_and(|rest| rest.starts_with('.')))
-            .map(String::as_str)
+        self.known.iter().map(String::as_str).find(|known| belongs_to(bundle_id, known))
     }
 
     /// Call every poll with the bundle IDs of processes using the mic. Returns the known bundle

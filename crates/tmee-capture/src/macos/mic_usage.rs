@@ -1,4 +1,4 @@
-//! Which processes are using the microphone (for the meeting reminder).
+//! Which processes are using the microphone (for the meeting reminder and a recording's name).
 
 use std::ffi::CStr;
 
@@ -6,7 +6,8 @@ use super::ffi;
 
 /// Bundle IDs of the other processes currently capturing audio input, deduplicated. Browser and
 /// Electron helper processes report their own IDs (e.g. `com.google.Chrome.helper`); matching
-/// them to an app is the caller's job. Empty if enumeration fails. Call off the main thread.
+/// them to an app is the caller's job. Empty if enumeration fails. Takes a few milliseconds: poll
+/// it off the main thread.
 pub fn processes_using_mic() -> Vec<String> {
     // SAFETY: returns a malloc'd NUL-terminated string (or NULL), freed below with tmee_string_free.
     let raw = unsafe { ffi::tmee_processes_using_mic() };

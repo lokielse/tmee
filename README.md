@@ -87,6 +87,10 @@ folder are in it, and the Meeting Language menu shows it instead of a choice.
 The same choices are in Settings (⌘,) → General, with the reminder to record and where the
 recordings are kept. Click the shortcut there and press other keys to change ⌃⌥⌘R.
 
+A recording is named after the time it starts at, and after the meeting app that is using the
+microphone then (Teams, Zoom, Webex or FaceTime): "Zoom meeting 2026-12-20 14:03". Right-click a
+meeting in the library to rename it.
+
 ## Review a recording
 
 Use **Search** in the sidebar to find words or phrases in the original transcript or translation
