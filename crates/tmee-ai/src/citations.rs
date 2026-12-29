@@ -10,8 +10,21 @@ use tmee_model::live::timestamp;
 /// returns each cited line once, in order of appearance. A range links to its first line; numbers
 /// that are not in the transcript are removed. Code and Markdown links stay as they are.
 pub fn resolve(body: &str, segments: &[Segment], preset: AudioPreset) -> (String, Vec<Citation>) {
-    let mut out = String::with_capacity(body.len());
     let mut cited: Vec<Citation> = Vec::new();
+    let out = resolve_with(body, segments.len(), &mut |n| {
+        let s = &segments[n - 1];
+        if cited.iter().all(|c| c.n as usize != n) {
+            cited.push(Citation { n: n as u32, start_ms: s.start_ms, speaker: s.speaker_label(preset).into(), text: s.text.clone() });
+        }
+        timestamp(s.start_ms)
+    });
+    (out, cited)
+}
+
+/// `resolve` for any numbered lines, 1 to `lines`: `label` is asked what the link to a cited line
+/// says, for each citation in order of appearance.
+pub(crate) fn resolve_with(body: &str, lines: usize, label: &mut dyn FnMut(usize) -> String) -> String {
+    let mut out = String::with_capacity(body.len());
     let mut fenced = false;
     for line in body.split_inclusive('\n') {
         if line.trim_start().starts_with("```") {
@@ -20,10 +33,10 @@ pub fn resolve(body: &str, segments: &[Segment], preset: AudioPreset) -> (String
         } else if fenced {
             out += line;
         } else {
-            resolve_line(line, segments, preset, &mut out, &mut cited);
+            resolve_line(line, lines, label, &mut out);
         }
     }
-    (out, cited)
+    out
 }
 
 /// The answer without what some models put around it: their thoughts, or a code fence.
@@ -59,7 +72,7 @@ pub(crate) fn without_citations(body: &str) -> String {
     out + rest
 }
 
-fn resolve_line(line: &str, segments: &[Segment], preset: AudioPreset, out: &mut String, cited: &mut Vec<Citation>) {
+fn resolve_line(line: &str, lines: usize, label: &mut dyn FnMut(usize) -> String, out: &mut String) {
     let mut rest = line;
     while let Some(at) = rest.find(['`', '[', '【']) {
         out.push_str(&rest[..at]);
@@ -85,21 +98,17 @@ fn resolve_line(line: &str, segments: &[Segment], preset: AudioPreset, out: &mut
             rest = &rest[stop..];
             continue;
         }
-        let Some(numbers) = numbers(&rest[inner_at..end], segments.len()) else {
+        let Some(numbers) = numbers(&rest[inner_at..end], lines) else {
             out.push_str(&rest[..inner_at]);
             rest = &rest[inner_at..];
             continue;
         };
         out.truncate(out.trim_end_matches(' ').len());
         for n in numbers {
-            let s = &segments[n - 1];
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push(' ');
             }
-            out.push_str(&format!("[{}{CITE}{n})", timestamp(s.start_ms)));
-            if cited.iter().all(|c| c.n as usize != n) {
-                cited.push(Citation { n: n as u32, start_ms: s.start_ms, speaker: s.speaker_label(preset).into(), text: s.text.clone() });
-            }
+            out.push_str(&format!("[{}{CITE}{n})", label(n)));
         }
         rest = &rest[after..];
     }

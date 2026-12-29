@@ -3,7 +3,7 @@ use tmee_model::FolderId;
 
 use crate::{Error, Result};
 
-const VERSION: i64 = 6;
+const VERSION: i64 = 7;
 
 const V1: &str = "
 CREATE TABLE folders (
@@ -89,6 +89,23 @@ CREATE TABLE answers (
 CREATE INDEX answers_meeting ON answers(meeting_id, created_at);
 ";
 
+const V7: &str = "
+CREATE TABLE folder_answers (
+    id TEXT PRIMARY KEY,
+    folder_id TEXT NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    question TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_version INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    citations TEXT NOT NULL,
+    meetings_read INTEGER NOT NULL,
+    meetings_total INTEGER NOT NULL
+);
+CREATE INDEX folder_answers_folder ON folder_answers(folder_id, created_at);
+";
+
 /// Configures the connection, migrates the schema, seeds the Inbox and returns its id.
 pub fn init(conn: &mut Connection) -> Result<FolderId> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -152,6 +169,12 @@ pub fn init(conn: &mut Connection) -> Result<FolderId> {
         // What is spoken in a folder's meetings (BCP 47); NULL: what is chosen for recordings.
         tx.execute_batch("ALTER TABLE folders ADD COLUMN meeting_language TEXT;")?;
         tx.pragma_update(None, "user_version", 6)?;
+        tx.commit()?;
+    }
+    if version < 7 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(V7)?;
+        tx.pragma_update(None, "user_version", 7)?;
         tx.commit()?;
     }
     let existing: Option<String> =

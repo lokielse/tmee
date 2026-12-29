@@ -144,6 +144,12 @@ hear it.
 about a topic, who took a task, what a term meant. An answer links to the sentences it rests on, like
 the summary, and a follow-up question is understood together with the last ones.
 
+A folder has an **Ask** button too, next to its name. A question there is answered from the transcripts
+of the folder's meetings: what was agreed about a topic over the last weeks, what is still open, who
+said they would do something. Each link in the answer names the day and the time, and a click opens
+that meeting at the sentence. Tmee reads the newest meetings, as many as fit in one question to the
+model, and says under the answer when it could not read them all.
+
 ### Choose a provider
 
 Open Settings (⌘,) → AI and click **Add**.
@@ -184,8 +190,10 @@ macOS by itself.
 Only the text of the transcript is sent, together with the title, your name and the folder's
 settings, and only to the provider you chose: when you press Summarize, when you ask a question, or
 after each meeting if you turn automatic summaries on (they are off by default). A question is sent
-with the last three questions about that meeting and their answers. Questions go to the provider of
-summaries unless you choose another one for them. Tmee never switches to another provider by itself.
+with the last three questions about that meeting and their answers. A question about a folder is sent
+with the transcripts, titles and dates of the folder's newest meetings and the last three questions
+about that folder. Questions go to the provider of summaries unless you choose another one for them.
+Tmee never switches to another provider by itself.
 
 A provider you chose for translation gets every sentence of a recording as it is said, with the
 folder's brief and glossary and the four sentences before it with their translations. It gets

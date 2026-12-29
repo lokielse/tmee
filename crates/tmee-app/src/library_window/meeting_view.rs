@@ -34,6 +34,7 @@ use super::meeting_jobs::{
     wants_translation,
 };
 use super::review_models::{Progress, Whisper, first_run_mb};
+use super::ask_jobs::Subject;
 use super::ask_panel::AskPanel;
 use super::cited_text::PlayFrom;
 use super::summary_panel::SummaryPanel;
@@ -72,7 +73,7 @@ impl Side {
 /// A side panel's header was asked for the other panel.
 pub(super) struct ShowSide(pub Side);
 
-fn is_narrow(window: &Window) -> bool {
+pub(super) fn is_narrow(window: &Window) -> bool {
     window.viewport_size().width - SIDEBAR_WIDTH < WIDE
 }
 
@@ -318,7 +319,7 @@ impl MeetingView {
         });
         let (slider, slider_sub) = Self::new_slider(0, 0, cx);
         let summary = cx.new(|cx| SummaryPanel::new(id.clone(), lib.clone(), cx));
-        let ask = cx.new(|cx| AskPanel::new(id.clone(), lib.clone(), cx));
+        let ask = cx.new(|cx| AskPanel::new(Subject::Meeting(id.clone()), lib.clone(), cx));
         let panel_subs = [
             cx.subscribe(&summary, |v, _, ev: &PlayFrom, cx| v.play_cited(ev.0, cx)),
             cx.subscribe(&ask, |v, _, ev: &PlayFrom, cx| v.play_cited(ev.0, cx)),

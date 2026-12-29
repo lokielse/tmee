@@ -14,8 +14,9 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, Theme, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use objc2_app_kit::{NSColor, NSColorSpace, NSWorkspace};
@@ -28,8 +29,10 @@ use super::export;
 use super::folder_settings::{self, Speech};
 use super::live_view::{LiveHandle, LiveView, status_glyph, status_text};
 use super::meeting_jobs::{self, Services};
-use super::meeting_view::{Back, MeetingView, OpenPlayer, open_player};
-use super::ask_jobs;
+use super::meeting_view::{Back, MeetingView, OpenPlayer, is_narrow, open_player};
+use super::ask_jobs::{self, Subject};
+use super::ask_panel::AskPanel;
+use super::cited_text::OpenCited;
 use super::summary_jobs;
 use super::{FolderSection, LibraryModel, MeetingRow, Route, route_for_row};
 use crate::app_state::RecorderStatus;
@@ -428,16 +431,7 @@ impl SearchDialog {
     fn choose(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(hit) = self.hits.get(index) else { return };
         window.close_dialog(cx);
-        let _ = self.library.update(cx, |v, cx| {
-            if v.live_meeting(cx).as_ref() == Some(&hit.meeting) {
-                v.navigate(Route::Live, cx);
-                return;
-            }
-            v.navigate(Route::Meeting(hit.meeting.clone()), cx);
-            if let Some((page, _)) = &v.page {
-                page.update(cx, |p, cx| p.play_at(hit.start_ms, window, cx));
-            }
-        });
+        let _ = self.library.update(cx, |v, cx| v.play_meeting_at(&hit.meeting, hit.start_ms, window, cx));
     }
 }
 
@@ -483,6 +477,10 @@ pub struct LibraryView {
     live: Option<Entity<LiveView>>,
     /// The page of the route's meeting.
     page: Option<(Entity<MeetingView>, Subscription)>,
+    /// Folders are shown with the questions about their meetings beside them.
+    asking: bool,
+    /// The questions about the route's folder, while `asking`.
+    folder_ask: Option<(Entity<AskPanel>, Subscription)>,
     open_player: OpenPlayer,
     window: AnyWindowHandle,
     /// The last change that failed.
@@ -522,6 +520,8 @@ impl LibraryView {
             folder: lib.inbox(),
             live: handle.map(|h| cx.new(|cx| LiveView::new(h, status, cx))),
             page: None,
+            asking: false,
+            folder_ask: None,
             open_player: open_player(),
             window: window.window_handle(),
             lib,
@@ -573,6 +573,7 @@ impl LibraryView {
     /// Opens the page of the route's meeting and closes any other one, which stops its playback;
     /// `reload`: a page that stays is read again.
     fn sync_page(&mut self, reload: bool, cx: &mut Context<Self>) {
+        self.sync_folder_ask(reload, cx);
         let wanted = match &self.route {
             Route::Meeting(id) => Some(id.clone()),
             _ => None,
@@ -591,6 +592,62 @@ impl LibraryView {
                 let back = cx.subscribe(&page, |v, _, _: &Back, cx| v.navigate(Route::Folder(v.folder.clone()), cx));
                 self.page = Some((page, back));
             }
+        }
+    }
+
+    /// Keeps the questions about the route's folder while they are shown, and lets go of those
+    /// about any other; `reload`: questions that stay are read again.
+    fn sync_folder_ask(&mut self, reload: bool, cx: &mut Context<Self>) {
+        let wanted = match &self.route {
+            Route::Folder(id) if self.asking => Some(id.clone()),
+            _ => None,
+        };
+        let about = wanted.clone().map(Subject::Folder);
+        self.folder_ask.take_if(|(p, _)| Some(p.read(cx).about()) != about.as_ref());
+        let (Some(folder), Some(about)) = (wanted, about) else { return };
+        let has_transcript = self.lib.transcribed_meetings(&folder).is_ok_and(|m| !m.is_empty());
+        match &self.folder_ask {
+            Some((panel, _)) if reload => panel.update(cx, |p, cx| p.refresh(has_transcript, false, cx)),
+            Some(_) => {}
+            None => {
+                let lib = self.lib.clone();
+                let panel = cx.new(|cx| {
+                    let mut panel = AskPanel::new(about, lib, cx);
+                    panel.refresh(has_transcript, false, cx);
+                    panel
+                });
+                let cited = cx.subscribe(&panel, |v, _, ev: &OpenCited, cx| v.open_cited(ev.meeting.clone(), ev.start_ms, cx));
+                self.folder_ask = Some((panel, cited));
+            }
+        }
+    }
+
+    /// Shows or hides the questions about the folders' meetings.
+    fn toggle_asking(&mut self, cx: &mut Context<Self>) {
+        self.asking = !self.asking;
+        self.sync_folder_ask(false, cx);
+        cx.notify();
+    }
+
+    /// An answer about a folder cites a sentence of one of its meetings.
+    fn open_cited(&mut self, meeting: MeetingId, start_ms: i64, cx: &mut Context<Self>) {
+        let (this, window) = (cx.weak_entity(), self.window);
+        // The event comes from inside the window's own update.
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| this.update(cx, |v, cx| v.play_meeting_at(&meeting, start_ms, window, cx)));
+        });
+    }
+
+    /// Opens the meeting's page and plays from `start_ms`; the current recording is shown live
+    /// instead, and a meeting that is gone leaves the folder shown.
+    fn play_meeting_at(&mut self, meeting: &MeetingId, start_ms: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live_meeting(cx).as_ref() == Some(meeting) {
+            self.navigate(Route::Live, cx);
+            return;
+        }
+        self.navigate(Route::Meeting(meeting.clone()), cx);
+        if let Some((page, _)) = self.page.as_ref().filter(|(p, _)| p.read(cx).id() == meeting) {
+            page.update(cx, |p, cx| p.play_at(start_ms, window, cx));
         }
     }
 
@@ -749,6 +806,7 @@ impl LibraryView {
             trf!("Delete “{name}”?", name = name),
             tr("Its meetings move to Inbox."),
             move |v, cx| {
+                ask_jobs::cancel(&Subject::Folder(id.clone()), cx);
                 let r = v.lib.delete_folder(&id);
                 let r = v.changed(t!("Couldn't delete the folder"), r, cx);
                 v.report(r, cx);
@@ -778,7 +836,7 @@ impl LibraryView {
             tr("Its recordings are removed from this Mac."),
             move |v, cx| {
                 summary_jobs::cancel(&id, cx);
-                ask_jobs::cancel(&id, cx);
+                ask_jobs::cancel(&Subject::Meeting(id.clone()), cx);
                 let r = v.lib.delete_meeting(&id);
                 let r = v.changed(t!("Couldn't delete the meeting"), r, cx);
                 v.report(r, cx);
@@ -1012,11 +1070,11 @@ impl LibraryView {
     }
 
     /// The right side: any banners above the route's pane.
-    fn render_main(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_main(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pane = match (&self.route, &self.live) {
             (Route::Live, Some(live)) => live.clone().into_any_element(),
             (Route::Meeting(_), _) if let Some((page, _)) = &self.page => page.clone().into_any_element(),
-            _ => self.render_folder(cx),
+            _ => self.render_folder(window, cx),
         };
         v_flex()
             .flex_1()
@@ -1026,8 +1084,9 @@ impl LibraryView {
             .child(div().flex().flex_1().min_h_0().w_full().child(pane))
     }
 
-    /// A folder's meetings.
-    fn render_folder(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// A folder's meetings, and beside them the questions about them while those are asked for. A
+    /// narrow window shows the questions in place of the meetings.
+    fn render_folder(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme().clone();
         let Some(section) = self.section().cloned() else {
             // Nothing could be read yet (e.g. the database is locked or damaged).
@@ -1059,6 +1118,18 @@ impl LibraryView {
             .child(div().text_sm().text_color(t.muted_foreground).child(count))
             .child(div().flex_1())
             .child(
+                div().debug_selector(|| "ask-folder".into()).child(
+                    Button::new("ask-folder")
+                        .outline()
+                        .xsmall()
+                        .label(tr("Ask"))
+                        .selected(self.asking)
+                        .toggled(self.asking)
+                        .tooltip(tr("Ask about the meetings in this folder"))
+                        .on_click(cx.listener(|v, _, _, cx| v.toggle_asking(cx))),
+                ),
+            )
+            .child(
                 Button::new("folder-menu")
                     .ghost()
                     .xsmall()
@@ -1079,9 +1150,17 @@ impl LibraryView {
                 .into_any_element()
         } else {
             let rows: Vec<_> = section.meetings.iter().enumerate().map(|(ix, m)| self.render_meeting(ix, m, cx)).collect();
-            div().id("meetings").flex_1().min_h_0().px_2().pb_2().overflow_y_scrollbar().child(v_flex().gap_0p5().children(rows)).into_any_element()
+            div().id("meetings").debug_selector(|| "meetings".into()).flex_1().min_h_0().px_2().pb_2().overflow_y_scrollbar().child(v_flex().gap_0p5().children(rows)).into_any_element()
         };
-        v_flex().flex_1().min_w_0().h_full().child(header).child(body).into_any_element()
+        let page = v_flex().flex_1().min_w_0().h_full().child(header);
+        let Some((ask, _)) = &self.folder_ask else { return page.child(body).into_any_element() };
+        if is_narrow(window) {
+            return page.child(div().flex_1().min_h_0().w_full().border_t_1().border_color(t.border).child(ask.clone())).into_any_element();
+        }
+        h_resizable("folder-page")
+            .child(resizable_panel().child(page.child(body)))
+            .child(resizable_panel().size(px(340.0)).size_range(px(280.0)..px(520.0)).fixed().child(ask.clone()))
+            .into_any_element()
     }
 }
 
@@ -1167,7 +1246,7 @@ fn folder_menu(mut menu: PopupMenu, view: &WeakEntity<LibraryView>, id: &FolderI
 }
 
 impl Render for LibraryView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
         let (bg, fg) = (t.background, t.foreground);
         h_flex()
@@ -1185,7 +1264,7 @@ impl Render for LibraryView {
             .bg(bg)
             .text_color(fg)
             .child(self.render_sidebar(cx))
-            .child(self.render_main(cx))
+            .child(self.render_main(window, cx))
     }
 }
 
@@ -1195,13 +1274,14 @@ mod tests {
     use std::sync::Arc;
 
     use gpui_kit::component::{Root, WindowExt as _};
-    use gpui_kit::{AppContext as _, Context, Empty, Entity, IntoElement, Render, TestAppContext, VisualTestContext, Window};
+    use gpui_kit::{AppContext as _, Context, Empty, Entity, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, Window, point, px, size};
     use tmee_model::{AudioPreset, MeetingStatus};
     use tmee_store::Library;
 
     use super::super::meeting_view::test_support::{Players, add_lines, library, meeting, services};
-    use super::super::ask_jobs;
+    use super::super::ask_jobs::{self, Subject};
     use super::super::summary_jobs;
+    use super::super::summary_jobs::test_support::{answers, wait, with_ai};
     use super::{FolderAction, LibraryView, Route, Services, captions, empty_copy, folder_actions, install, only_captions};
     use crate::transcript::TranscriptModel;
 
@@ -1414,15 +1494,148 @@ mod tests {
         let (view, cx) = window(cx, &lib, &Arc::default());
         // Without a provider the jobs fail at once, which is a state to forget too.
         cx.update(|_, cx| summary_jobs::start(&lib, &id, None, cx));
-        cx.update(|_, cx| ask_jobs::start(&lib, &id, "Why?", cx));
+        let about = Subject::Meeting(id.clone());
+        cx.update(|_, cx| ask_jobs::start(&lib, &about, "Why?", cx));
         assert!(cx.update(|_, cx| summary_jobs::state(&id, cx)).is_some());
-        assert!(cx.update(|_, cx| ask_jobs::asked(&id, cx)).is_some());
+        assert!(cx.update(|_, cx| ask_jobs::asked(&about, cx)).is_some());
         cx.update(|window, cx| view.update(cx, |v, cx| v.delete_meeting(id.clone(), "Sync".into(), window, cx)));
         cx.run_until_parked();
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert!(lib.meeting(&id).is_err());
         assert_eq!(cx.update(|_, cx| summary_jobs::state(&id, cx)), None);
-        assert_eq!(cx.update(|_, cx| ask_jobs::asked(&id, cx)), None);
+        assert_eq!(cx.update(|_, cx| ask_jobs::asked(&about, cx)), None);
+    }
+
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let b = cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector}"));
+        cx.simulate_click(b.center(), Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// Types a question about the folder that is shown and sends it with Return; back once it is
+    /// answered.
+    fn ask_folder(question: &str, lib: &Library, cx: &mut VisualTestContext) {
+        click("question", cx);
+        cx.simulate_input(question);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let about = Subject::Folder(lib.inbox());
+        wait(cx, "the answer", |cx| cx.update(|_, cx| ask_jobs::asked(&about, cx)).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_is_asked_about_and_a_citation_opens_its_meeting(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        for lines in [3, 2] {
+            add_lines(&lib, &meeting(&lib, MeetingStatus::Ready), lines);
+        }
+        let players = Arc::<Players>::default();
+        cx.update(|cx| cx.set_global(with_ai(vec![answers("[5] moved to Monday")])));
+        let (view, cx) = window(cx, &lib, &players);
+        cx.simulate_resize(size(px(1080.0), px(680.0)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("meetings").is_some() && cx.debug_bounds("question").is_none());
+
+        click("ask-folder", cx);
+        assert!(cx.debug_bounds("meetings").is_some() && cx.debug_bounds("suggestion-0").is_some(), "beside the meetings");
+        ask_folder("When do we ship?", &lib, cx);
+        let asked = lib.folder_answers(&lib.inbox()).unwrap();
+        assert_eq!((asked.len(), asked[0].question.as_str(), asked[0].meetings_read, asked[0].meetings_total), (1, "When do we ship?", 2, 2));
+        // The last line of the meeting that is read last: which of the two, their ids decide.
+        let cited = asked[0].citations[0].clone();
+        assert_eq!((cited.n, cited.title.as_str()), (5, "Sync"));
+        assert!(cx.debug_bounds("suggestion-0").is_none(), "the answers take their place");
+
+        // The answer starts with its citation, below the question.
+        let list = cx.debug_bounds("answers").expect("the answers");
+        cx.simulate_click(list.origin + point(px(24.0), px(68.0)), Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!(v.route, Route::Meeting(cited.meeting.clone())));
+        assert_eq!((players.is_playing(), players.position()), (true, cited.start_ms));
+        assert_eq!(cx.opened_url(), None);
+
+        // Back in the folder the answer is still beside its meetings.
+        go(&view, Route::Folder(lib.inbox()), cx);
+        assert!(cx.debug_bounds("answers").is_some() && cx.debug_bounds("meetings").is_some());
+        click("ask-folder", cx);
+        assert!(cx.debug_bounds("answers").is_none() && cx.debug_bounds("meetings").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn the_questions_beside_a_folder_are_its_own(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        add_lines(&lib, &meeting(&lib, MeetingStatus::Ready), 2);
+        let empty = lib.create_folder("Atlas").unwrap();
+        cx.update(|cx| cx.set_global(with_ai(vec![answers("On Monday [2].")])));
+        let (view, cx) = window(cx, &lib, &Arc::default());
+        cx.simulate_resize(size(px(1080.0), px(680.0)));
+        click("ask-folder", cx);
+        ask_folder("When?", &lib, cx);
+        assert!(cx.debug_bounds("answers").is_some());
+
+        // Another folder: nothing was asked there, and without a transcript nothing can be.
+        go(&view, Route::Folder(empty.clone()), cx);
+        assert!(cx.debug_bounds("answers").is_none() && cx.debug_bounds("suggestion-0").is_some());
+        click("suggestion-0", cx);
+        click("question", cx);
+        cx.simulate_input("Why?");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| ask_jobs::asked(&Subject::Folder(empty.clone()), cx)), None);
+        assert!(lib.folder_answers(&empty).unwrap().is_empty());
+
+        go(&view, Route::Folder(lib.inbox()), cx);
+        assert!(cx.debug_bounds("answers").is_some() && cx.debug_bounds("suggestion-0").is_none());
+
+        // A meeting with a transcript arrives in the other folder while its questions are shown.
+        go(&view, Route::Folder(empty.clone()), cx);
+        let moved = meeting(&lib, MeetingStatus::Ready);
+        add_lines(&lib, &moved, 1);
+        lib.move_meeting(&moved, &empty).unwrap();
+        cx.update(|_, cx| {
+            cx.set_global(with_ai(vec![answers("Because [1].")]));
+            view.update(cx, |v, cx| v.reload(cx));
+        });
+        cx.run_until_parked();
+        click("suggestion-0", cx);
+        let about = Subject::Folder(empty.clone());
+        wait(cx, "the answer", |cx| cx.update(|_, cx| ask_jobs::asked(&about, cx)).is_none());
+        assert_eq!(lib.folder_answers(&empty).unwrap().len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_narrow_window_shows_the_questions_in_place_of_the_meetings(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        add_lines(&lib, &meeting(&lib, MeetingStatus::Ready), 2);
+        cx.update(|cx| cx.set_global(with_ai(vec![])));
+        let (_view, cx) = window(cx, &lib, &Arc::default());
+        cx.simulate_resize(size(px(780.0), px(520.0)));
+        cx.run_until_parked();
+        click("ask-folder", cx);
+        assert!(cx.debug_bounds("question").is_some() && cx.debug_bounds("meetings").is_none());
+        click("ask-folder", cx);
+        assert!(cx.debug_bounds("question").is_none() && cx.debug_bounds("meetings").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn deleting_the_folder_stops_the_question_about_it(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let folder = lib.create_folder("Atlas").unwrap();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        add_lines(&lib, &id, 1);
+        lib.move_meeting(&id, &folder).unwrap();
+        cx.update(|cx| cx.set_global(with_ai(vec![Ok(tmee_ai::fake::FakeModel::answering(&["half"]).hanging())])));
+        let (view, cx) = window(cx, &lib, &Arc::default());
+        let about = Subject::Folder(folder.clone());
+        cx.update(|_, cx| ask_jobs::start(&lib, &about, "Why?", cx));
+        wait(cx, "some text", |cx| cx.update(|_, cx| ask_jobs::asked(&about, cx)).is_some_and(|a| a.state == ask_jobs::AskState::Writing("half".into())));
+        cx.update(|window, cx| view.update(cx, |v, cx| v.delete_folder(folder.clone(), "Atlas".into(), window, cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(lib.list_folders().unwrap().iter().all(|f| f.id != folder));
+        assert_eq!(cx.update(|_, cx| ask_jobs::asked(&about, cx)), None);
+        assert_eq!(lib.meeting(&id).unwrap().folder, lib.inbox());
     }
 }

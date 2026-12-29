@@ -264,9 +264,9 @@ impl SummaryPanel {
         cited_text(
             id,
             text,
-            move |n, cx| shown.upgrade()?.read(cx).summary()?.citations.iter().find(|c| c.n == n).cloned(),
-            move |ms, cx| {
-                let _ = clicked.update(cx, |_, cx| cx.emit(PlayFrom(ms)));
+            move |n, cx| shown.upgrade()?.read(cx).summary()?.citations.iter().find(|c| c.n == n).map(Into::into),
+            move |cited, cx| {
+                let _ = clicked.update(cx, |_, cx| cx.emit(PlayFrom(cited.start_ms)));
             },
         )
     }
