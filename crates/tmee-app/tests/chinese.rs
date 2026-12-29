@@ -4,7 +4,7 @@
 
 use tmee_app::app_state::folder_language;
 use tmee_app::l10n::{Language, language, tr};
-use tmee_app::library_window::{LibraryModel, duration_label, started_at_label_at_offset};
+use tmee_app::library_window::{LibraryModel, default_speaker_name, duration_label, started_at_label_at_offset};
 use tmee_app::menu_model::{folder_language_items, folder_language_note, language_items, language_label, translation_items};
 use tmee_app::shortcut;
 use tmee_app::updates::{UNREACHABLE, Updates, Version};
@@ -85,6 +85,12 @@ fn sentences_with_parts_and_sentences_kept_as_constants_are_chinese() {
     let failed = Updates { checking: false, available: None, last: Some(Err(UNREACHABLE.into())) };
     assert_eq!(failed.sentence(v(4)), "连不上 GitHub。网络通吗？");
     assert_eq!(tr("Cancel"), "取消");
+}
+
+#[test]
+fn a_speaker_nobody_named_has_a_chinese_name() {
+    chinese();
+    assert_eq!(default_speaker_name(2), "说话人 2");
 }
 
 #[test]

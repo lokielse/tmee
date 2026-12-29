@@ -9,7 +9,21 @@ use tmee_store::{Library, Voiceprint};
 
 use super::review_models::{CANCELLED, VOICE_LIBRARY, VOICE_MODEL, Whisper, run as run_program};
 
-use crate::l10n::tr;
+use crate::l10n::{Language, tr, tr_with, translate};
+
+/// What a speaker is called until somebody names them.
+const SPEAKER: &str = t!("Speaker {number}");
+
+/// What speaker `number` of a meeting is called until somebody names them, in the app's language.
+pub fn default_speaker_name(number: i64) -> String {
+    tr_with(SPEAKER, &[("number", &number)])
+}
+
+/// `SPEAKER` in every language Tmee speaks: a transcript keeps the name in the language its
+/// speakers were told apart in.
+pub(super) fn default_speaker_names() -> Vec<&'static str> {
+    Language::ALL.iter().map(|language| translate(*language, SPEAKER).unwrap_or(SPEAKER)).collect()
+}
 
 type Row<'a> = (i64, i64, &'a str);
 
@@ -226,7 +240,7 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whis
                     let cluster = *clusters.entry(label).or_insert(next);
                     line.speaker = Some(Speaker {
                         cluster,
-                        name: trf!("Speaker {number}", number = cluster),
+                        name: default_speaker_name(cluster),
                     });
                     changed = true;
                 } else {
@@ -273,6 +287,11 @@ mod tests {
     use tmee_store::{NewMeeting, TrackRecord};
 
     use super::*;
+
+    #[test]
+    fn a_speaker_nobody_named_has_a_name_in_every_language() {
+        assert_eq!(default_speaker_names(), ["Speaker {number}", "说话人 {number}"]);
+    }
 
     #[test]
     fn a_voice_is_heard_where_nobody_else_speaks() {

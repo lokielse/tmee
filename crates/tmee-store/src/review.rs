@@ -1,6 +1,9 @@
 use crate::{Error, Library, Result};
 use tmee_model::MeetingId;
 
+/// How many names `recent_speakers` gives at most.
+const RECENT: usize = 8;
+
 #[derive(Debug, Clone)]
 pub struct Hit {
     pub meeting: MeetingId,
@@ -73,12 +76,28 @@ impl Library {
         self.write_transcript_json(id)
     }
 
-    pub fn recent_speakers(&self) -> Result<Vec<String>> {
+    /// The last names that speakers were given, those of the newest meetings first. `defaults`:
+    /// what a speaker is called before anybody names them, with `{number}` for their number. One
+    /// for each language Tmee speaks, because a transcript keeps that name in the language of
+    /// the day.
+    pub fn recent_speakers(&self, defaults: &[&str]) -> Result<Vec<String>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT speaker FROM segments JOIN meetings m ON m.id=meeting_id
-            WHERE speaker IS NOT NULL AND speaker != 'Speaker ' || cluster GROUP BY speaker ORDER BY max(m.started_at) DESC LIMIT 8",
+            "SELECT speaker, cluster FROM segments JOIN meetings m ON m.id=meeting_id
+            WHERE speaker IS NOT NULL AND cluster IS NOT NULL GROUP BY speaker, cluster ORDER BY max(m.started_at) DESC, speaker",
         )?;
-        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        let mut names: Vec<String> = Vec::new();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (name, cluster) = row?;
+            let number = cluster.to_string();
+            if defaults.iter().any(|d| d.replace("{number}", &number) == name) || names.contains(&name) {
+                continue;
+            }
+            names.push(name);
+            if names.len() == RECENT {
+                break;
+            }
+        }
+        Ok(names)
     }
 }

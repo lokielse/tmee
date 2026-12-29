@@ -193,6 +193,8 @@ pub use summary_jobs::{SummaryNotice, stop_all as stop_summaries, take_notices a
 pub(crate) use view::shown_route;
 #[cfg(target_os = "macos")]
 pub use folder_settings::Speech;
+#[cfg(target_os = "macos")]
+pub use review::default_speaker_name;
 pub use view::{CloseWindow, captions_changed, install, open_route, reload, set_finishing, set_live, set_recorder_status, set_services, set_speech, sync_theme};
 
 #[cfg(all(test, target_os = "macos"))]
