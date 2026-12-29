@@ -1,4 +1,4 @@
-//! The General tab: what a recording starts with, and the global shortcut.
+//! The General tab: what a recording starts with, and the global shortcuts.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -6,14 +6,14 @@ use std::rc::Rc;
 use gpui_kit::{KeyBinding, Modifiers, TestAppContext, VisualTestContext, actions};
 use tmee_capture::macos::speech::{LangStatus, LanguageOption};
 
-use super::super::general::{app_language_name, refine_hint};
+use super::super::general::{app_language_name, refine_hint, shortcut_about};
 use super::super::{Now, Tab, capturing_shortcut, install, open, set_now, set_updates};
 use super::{T, deps, pick, window_at};
 use crate::ai::test_support::FakeAi;
 use crate::l10n::Language;
 use crate::menu_action::MenuAction;
-use crate::settings::{DEFAULT_HOTKEY, Settings, StartView, Whisper};
-use crate::shortcut::NEEDS_MODIFIER;
+use crate::settings::{DEFAULT_HOTKEY, DEFAULT_PAUSE_HOTKEY, Settings, StartView, Whisper};
+use crate::shortcut::{NEEDS_MODIFIER, Role, TAKEN_BY_PAUSE, TAKEN_BY_START_STOP};
 use crate::updates::{UNREACHABLE, Updates, Version};
 
 actions!(settings_general_tests, [Bound]);
@@ -141,6 +141,90 @@ fn a_new_shortcut_is_taken_from_the_keyboard(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_shortcut_that_pauses_has_keys_of_its_own(cx: &mut TestAppContext) {
+    let (t, view, cx) = window_at(cx, FakeAi::default(), Tab::General);
+    let waits = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| (v.capturing_for(), v.shortcut_error));
+    let (keys, pause_keys) = (cx.debug_bounds("shortcut").unwrap(), cx.debug_bounds("pause-shortcut").unwrap());
+    assert!(pause_keys.top() > keys.bottom(), "below the one that starts and stops");
+    assert!(cx.debug_bounds("reset-pause-shortcut").is_none(), "nothing to go back to");
+    let lines = |cx: &mut VisualTestContext| view.read_with(cx, |v, cx| Role::ALL.map(|role| v.shortcut_line(role, cx)));
+    let about = Role::ALL.map(|role| (shortcut_about(role, &Settings::default()), false));
+    assert_eq!(lines(cx), about, "what each is for");
+
+    click("pause-shortcut", cx);
+    assert_eq!(waits(cx), (Some(Role::Pause), None));
+    // Only the one that was clicked asks for keys.
+    assert_eq!(lines(cx), [about[0].clone(), ("Press the keys to use, or Esc to keep the old ones.".into(), false)]);
+
+    // The keys that stop a recording stay the ones that stop it.
+    cx.simulate_keystrokes("ctrl-alt-cmd-r");
+    assert_eq!(waits(cx), (Some(Role::Pause), Some(TAKEN_BY_START_STOP)));
+    assert_eq!(saved(&t, cx), Settings::default());
+    assert_eq!(lines(cx), [about[0].clone(), (TAKEN_BY_START_STOP.into(), true)]);
+
+    cx.simulate_keystrokes("alt-f7");
+    assert_eq!(waits(cx), (None, None));
+    assert_eq!(saved(&t, cx), Settings { pause_hotkey: "Alt+F7".into(), ..Default::default() });
+
+    // And the other way around.
+    click("shortcut", cx);
+    cx.simulate_keystrokes("alt-f7");
+    assert_eq!(waits(cx), (Some(Role::StartStop), Some(TAKEN_BY_PAUSE)));
+    cx.simulate_keystrokes("ctrl-alt-cmd-p");
+    assert_eq!(waits(cx), (None, None));
+    assert_eq!(saved(&t, cx), Settings { hotkey: DEFAULT_PAUSE_HOTKEY.into(), pause_hotkey: "Alt+F7".into(), ..Default::default() });
+
+    // No way back to keys the other one has now.
+    assert!(cx.debug_bounds("reset-pause-shortcut").is_none());
+    click("reset-shortcut", cx);
+    assert_eq!(saved(&t, cx), Settings { pause_hotkey: "Alt+F7".into(), ..Default::default() });
+    assert!(cx.debug_bounds("reset-shortcut").is_none());
+    click("reset-pause-shortcut", cx);
+    assert_eq!(saved(&t, cx), Settings::default());
+    assert!(cx.debug_bounds("reset-pause-shortcut").is_none());
+}
+
+#[gpui_kit::test]
+fn one_shortcut_at_a_time_waits_for_keys(cx: &mut TestAppContext) {
+    let (t, view, cx) = window_at(cx, FakeAi::default(), Tab::General);
+    let waits = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| (v.capturing_for(), v.shortcut_error));
+    click("shortcut", cx);
+    cx.simulate_keystrokes("k");
+    assert_eq!(waits(cx), (Some(Role::StartStop), Some(NEEDS_MODIFIER)));
+
+    // A click on the other one: that one waits, and what was wrong is forgotten.
+    click("pause-shortcut", cx);
+    assert_eq!(waits(cx), (Some(Role::Pause), None));
+    cx.simulate_keystrokes("alt-f8");
+    assert_eq!(waits(cx), (None, None));
+    assert_eq!(saved(&t, cx), Settings { pause_hotkey: "Alt+F8".into(), ..Default::default() });
+
+    click("pause-shortcut", cx);
+    click("pause-shortcut", cx);
+    assert_eq!(waits(cx), (None, None), "a second click gives up");
+    click("pause-shortcut", cx);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(waits(cx), (None, None));
+    assert_eq!(saved(&t, cx).pause_hotkey, "Alt+F8");
+
+    // The other one can go back to its keys while this one waits.
+    view.update(cx, |v, cx| v.apply(|s| s.set_shortcut(Role::StartStop, "Alt+F6".into()), cx));
+    cx.run_until_parked();
+    click("pause-shortcut", cx);
+    assert!(cx.debug_bounds("reset-pause-shortcut").is_none(), "not the one that waits");
+    click("reset-shortcut", cx);
+    assert_eq!((saved(&t, cx).hotkey.as_str(), waits(cx)), (DEFAULT_HOTKEY, (Some(Role::Pause), None)));
+}
+
+#[test]
+fn each_shortcut_says_what_it_is_for() {
+    let s = Settings { hotkey: "Alt+F6".into(), ..Default::default() };
+    assert_eq!(shortcut_about(Role::StartStop, &s), "Starts and stops a recording from any app.");
+    // Whoever pauses with a key press learns which one ends the recording.
+    assert_eq!(shortcut_about(Role::Pause, &s), "Pauses a recording and goes on with it, from any app. ⌥F6 stops it, paused or not.");
+}
+
+#[gpui_kit::test]
 fn the_shortcut_stays_when_the_user_turns_away(cx: &mut TestAppContext) {
     let (t, view, cx) = window_at(cx, FakeAi::default(), Tab::General);
     click("shortcut", cx);
@@ -254,7 +338,7 @@ fn a_folder_with_its_own_language_is_named_and_translated_from(cx: &mut TestAppC
 #[gpui_kit::test]
 fn what_a_recording_started_with_waits_for_its_end(cx: &mut TestAppContext) {
     let (t, view, cx) = window_at(cx, FakeAi::default(), Tab::General);
-    cx.update(|_, cx| set_now(Now { recording: true, shortcut_unavailable: false }, cx));
+    cx.update(|_, cx| set_now(Now { recording: true, ..Default::default() }, cx));
     cx.run_until_parked();
     view.update(cx, |v, cx| {
         v.set_meeting_language("de-DE".into(), cx);
@@ -276,11 +360,19 @@ fn what_a_recording_started_with_waits_for_its_end(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_shortcut_macos_refused_is_pointed_out(cx: &mut TestAppContext) {
     let (_t, view, cx) = window_at(cx, FakeAi::default(), Tab::General);
-    assert!(view.read_with(cx, |v, cx| v.shortcut_note(cx)).is_none());
-    cx.update(|_, cx| set_now(Now { recording: false, shortcut_unavailable: true }, cx));
+    let note = |role, cx: &mut VisualTestContext| view.read_with(cx, |v, cx| v.shortcut_note(role, cx));
+    assert_eq!(Role::ALL.map(|role| note(role, cx)), [None, None]);
+    cx.update(|_, cx| set_now(Now { recording: false, shortcuts_unavailable: [true, false] }, cx));
     cx.run_until_parked();
-    let (text, warn) = view.read_with(cx, |v, cx| v.shortcut_note(cx)).unwrap();
+    let (text, warn) = note(Role::StartStop, cx).unwrap();
     assert!(warn && text.contains("⌃⌥⌘R"), "{text}");
+    assert_eq!(note(Role::Pause, cx), None, "the other one is fine");
+
+    cx.update(|_, cx| set_now(Now { recording: false, shortcuts_unavailable: [false, true] }, cx));
+    cx.run_until_parked();
+    let (text, warn) = note(Role::Pause, cx).unwrap();
+    assert!(warn && text.contains("⌃⌥⌘P"), "{text}");
+    assert_eq!(note(Role::StartStop, cx), None);
 }
 
 #[gpui_kit::test]

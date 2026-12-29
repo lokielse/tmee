@@ -12,6 +12,7 @@ use tmee_ai::ProviderConfig;
 use tmee_model::{AudioPreset, FolderId, VideoTargetKind};
 
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Cmd+R";
+pub const DEFAULT_PAUSE_HOTKEY: &str = "Ctrl+Alt+Cmd+P";
 pub const DEFAULT_MEETING_LANGUAGE: &str = "en-US";
 
 /// A remembered video target. Display ids are stable while the display stays connected; window ids
@@ -110,6 +111,8 @@ pub struct Settings {
     pub folder: Option<FolderId>,
     /// Global start/stop shortcut, e.g. `Ctrl+Alt+Cmd+R`.
     pub hotkey: String,
+    /// Global shortcut that pauses a recording and goes on with it, e.g. `Ctrl+Alt+Cmd+P`.
+    pub pause_hotkey: String,
     /// Meeting reminder notification (Task 11).
     pub reminder_enabled: bool,
     /// Write the transcript of each new recording again with this model, before its speakers are
@@ -148,6 +151,7 @@ impl Default for Settings {
             video: None,
             folder: None,
             hotkey: DEFAULT_HOTKEY.to_owned(),
+            pause_hotkey: DEFAULT_PAUSE_HOTKEY.to_owned(),
             reminder_enabled: true,
             refine_after_recording: None,
             identify_speakers: false,
@@ -211,6 +215,16 @@ mod tests {
     use tmee_ai::cli::{AgentId, CliConfig};
 
     use super::*;
+
+    #[test]
+    fn the_settings_of_an_older_tmee_get_the_keys_that_pause() {
+        let old: Settings = serde_json::from_str(r#"{ "hotkey": "Alt+F6", "reminder_enabled": false }"#).unwrap();
+        assert_eq!(old, Settings { hotkey: "Alt+F6".into(), reminder_enabled: false, ..Default::default() });
+        assert_eq!(old.pause_hotkey, DEFAULT_PAUSE_HOTKEY);
+        // What was chosen is kept.
+        let chosen: Settings = serde_json::from_str(&serde_json::to_string(&Settings { pause_hotkey: "Alt+F7".into(), ..Default::default() }).unwrap()).unwrap();
+        assert_eq!(chosen.pause_hotkey, "Alt+F7");
+    }
 
     #[test]
     fn questions_go_where_summaries_go_unless_another_provider_is_chosen() {

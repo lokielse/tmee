@@ -58,8 +58,9 @@ Make sure everyone agrees to the recording and follow your workplace policy.
 </p>
 
 
-Start and stop from the menu bar icon or with ⌃⌥⌘R. While recording you can switch views at any
-time without affecting the recording:
+Start and stop from the menu bar icon or with ⌃⌥⌘R. ⌃⌥⌘P pauses a recording and goes on with it;
+⌃⌥⌘R stops it, paused or not. While recording you can switch views at any time without affecting
+the recording:
 
 - **Menu bar only:** the icon shows the elapsed time; no window, no Dock icon.
 - **Main window:** "Show Main Window" opens the live transcript. When the recording ends it goes on
@@ -100,7 +101,8 @@ A folder can have its own meeting language, set in its Folder Settings: recordin
 folder are in it, and the Meeting Language menu shows it instead of a choice.
 
 The same choices are in Settings (⌘,) → General, with the reminder to record and where the
-recordings are kept. Click the shortcut there and press other keys to change ⌃⌥⌘R.
+recordings are kept. Click a shortcut there and press other keys to change ⌃⌥⌘R or ⌃⌥⌘P; the two
+cannot have the same keys.
 
 Tmee itself speaks English and Simplified Chinese (简体中文). It starts in the language of your
 macOS; **App language** in Settings → General chooses the other one, from the next time Tmee is

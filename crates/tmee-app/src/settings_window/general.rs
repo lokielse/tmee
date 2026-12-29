@@ -1,4 +1,4 @@
-//! The General tab: the global shortcut, what a recording starts with, and where recordings are.
+//! The General tab: the global shortcuts, what a recording starts with, and where recordings are.
 //!
 //! The status item menu offers the same choices for the next recording; here they can be found
 //! without knowing the menu. Changes are saved at once; the app registers a new shortcut when it
@@ -17,8 +17,8 @@ use crate::app_state::translation_target;
 use crate::l10n::{Language, tr};
 use crate::menu_action::MenuAction;
 use crate::menu_model::{LangItem, language_items, language_label, translation_items};
-use crate::settings::{DEFAULT_HOTKEY, StartView, Whisper};
-use crate::shortcut;
+use crate::settings::{Settings, StartView, Whisper};
+use crate::shortcut::{self, Role};
 use crate::updates::{Updates, Version};
 
 const START_VIEWS: [(StartView, &str); 3] = [(StartView::Captions, t!("Show captions")), (StartView::MainWindow, t!("Open main window")), (StartView::MenuBarOnly, t!("Menu bar only"))];
@@ -49,6 +49,14 @@ pub(super) fn refine_hint(model: Option<Whisper>, installed: bool) -> String {
     };
     let size = crate::library_window::review_download_mb(Some(model));
     trf!("{model} is not on this Mac yet, and Tmee does not download it by itself. Choose {item} once in the Review menu of a meeting ({size} MB); new recordings are refined from then on.", model = name, item = item, size = size)
+}
+
+/// What a shortcut is for, below its keys.
+pub(super) fn shortcut_about(role: Role, s: &Settings) -> String {
+    match role {
+        Role::StartStop => tr("Starts and stops a recording from any app.").into(),
+        Role::Pause => trf!("Pauses a recording and goes on with it, from any app. {shortcut} stops it, paused or not.", shortcut = shortcut::symbols(&s.hotkey)),
+    }
 }
 
 /// What a language picker lists.
@@ -95,26 +103,35 @@ fn language_menu(mut menu: PopupMenu, list: Languages, this: &WeakEntity<Setting
 }
 
 impl SettingsView {
-    // ---- the shortcut ----
+    // ---- the shortcuts ----
 
-    /// The window waits for a key press as the new shortcut.
+    /// The window waits for a key press as the new keys of a shortcut.
     pub(super) fn capturing(&self) -> bool {
         self.capture.is_some()
     }
 
-    /// Waits for the new shortcut, or gives up waiting. Every key press in this window is the
-    /// answer until then: also those the app's menu or a text field would take.
-    fn toggle_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.capturing() {
-            return self.stop_capture(cx);
+    /// The shortcut whose new keys the window waits for.
+    pub(super) fn capturing_for(&self) -> Option<Role> {
+        self.capture.as_ref().map(|(role, _)| *role)
+    }
+
+    /// Waits for the new keys of `role`'s shortcut, or gives up waiting for them. Every key press
+    /// in this window is the answer until then: also those the app's menu or a text field would
+    /// take.
+    fn toggle_capture(&mut self, role: Role, window: &mut Window, cx: &mut Context<Self>) {
+        let waited_for = self.capturing_for();
+        self.stop_capture(cx);
+        if waited_for == Some(role) {
+            return;
         }
         let (this, here) = (cx.weak_entity(), window.window_handle());
-        self.capture = Some(cx.intercept_keystrokes(move |ev, window, cx| {
+        let keys = cx.intercept_keystrokes(move |ev, window, cx| {
             if window.window_handle() == here {
                 cx.stop_propagation();
-                let _ = this.update(cx, |v, cx| v.key_pressed(&ev.keystroke, cx));
+                let _ = this.update(cx, |v, cx| v.key_pressed(role, &ev.keystroke, cx));
             }
-        }));
+        });
+        self.capture = Some((role, keys));
         cx.notify();
     }
 
@@ -125,14 +142,17 @@ impl SettingsView {
         }
     }
 
-    fn key_pressed(&mut self, key: &Keystroke, cx: &mut Context<Self>) {
+    fn key_pressed(&mut self, role: Role, key: &Keystroke, cx: &mut Context<Self>) {
         if key.key == "escape" && !key.modifiers.modified() {
             return self.stop_capture(cx);
         }
-        match shortcut::from_keystroke(key) {
+        let other = role.other();
+        // The keys of the other shortcut would leave one of the two without a press.
+        let new = shortcut::from_keystroke(key).and_then(|spec| if shortcut::same(&spec, other.saved(self.state.read(cx).settings())) { Err(other.taken()) } else { Ok(spec) });
+        match new {
             Ok(spec) => {
                 self.stop_capture(cx);
-                self.apply(|s| s.set_hotkey(spec), cx);
+                self.apply(|s| s.set_shortcut(role, spec), cx);
             }
             Err(why) => {
                 self.shortcut_error = Some(why);
@@ -141,13 +161,42 @@ impl SettingsView {
         }
     }
 
-    /// What is wrong with the shortcut, if anything, and whether it is a warning.
-    pub(super) fn shortcut_note(&self, cx: &App) -> Option<(String, bool)> {
-        if self.capturing() {
+    /// What is wrong with `role`'s shortcut, if anything, and whether it is a warning.
+    pub(super) fn shortcut_note(&self, role: Role, cx: &App) -> Option<(String, bool)> {
+        if self.capturing_for() == Some(role) {
             return Some(self.shortcut_error.map_or_else(|| (tr("Press the keys to use, or Esc to keep the old ones.").into(), false), |why| (tr(why).into(), true)));
         }
-        let saved = shortcut::symbols(&self.state.read(cx).settings().hotkey);
-        Now::get(cx).shortcut_unavailable.then(|| (trf!("macOS didn't let Tmee have {shortcut}. Another app may use it: try another one.", shortcut = saved), true))
+        let saved = shortcut::symbols(role.saved(self.state.read(cx).settings()));
+        Now::get(cx).shortcuts_unavailable[role as usize].then(|| (trf!("macOS didn't let Tmee have {shortcut}. Another app may use it: try another one.", shortcut = saved), true))
+    }
+
+    /// What is said below the keys of `role`'s shortcut, and whether it is a warning: what is
+    /// wrong with them, else what they are for.
+    pub(super) fn shortcut_line(&self, role: Role, cx: &App) -> (String, bool) {
+        self.shortcut_note(role, cx).unwrap_or_else(|| (shortcut_about(role, self.state.read(cx).settings()), false))
+    }
+
+    /// The keys of `role`'s shortcut as a button that takes new ones, a way back to the keys a
+    /// new user has, and what the shortcut is for or what is wrong with it.
+    fn shortcut_keys(&self, role: Role, s: &Settings, cx: &mut Context<Self>) -> Div {
+        let (keys_id, reset_id, keys_at, reset_at) = match role {
+            Role::StartStop => ("shortcut-keys", "shortcut-reset", "shortcut", "reset-shortcut"),
+            Role::Pause => ("pause-shortcut-keys", "pause-shortcut-reset", "pause-shortcut", "reset-pause-shortcut"),
+        };
+        let capturing = self.capturing_for() == Some(role);
+        let keys = Button::new(keys_id)
+            .small()
+            .map(|b| if capturing { b.primary().label(tr("Type the shortcut…")) } else { b.outline().label(shortcut::symbols(role.saved(s))) })
+            .on_click(cx.listener(move |v, _, window, cx| v.toggle_capture(role, window, cx)));
+        let default = role.default_keys();
+        // No way back while the other shortcut has those keys.
+        let reset = (!capturing && role.saved(s) != default && !shortcut::same(default, role.other().saved(s))).then(|| {
+            let reset = Button::new(reset_id).ghost().small().label(tr("Reset")).on_click(cx.listener(move |v, _, _, cx| v.apply(|s| s.set_shortcut(role, default.into()), cx)));
+            div().debug_selector(|| reset_at.into()).child(reset)
+        });
+        let (line, warn) = self.shortcut_line(role, cx);
+        let note = div().text_xs().text_color(if warn { cx.theme().warning } else { cx.theme().muted_foreground }).child(line);
+        column().child(div().flex().items_center().gap_2().child(div().debug_selector(|| keys_at.into()).child(keys)).children(reset)).child(note)
     }
 
     /// `None`: the language for the user's macOS. The words on screen stay as they are: Tmee
@@ -226,27 +275,17 @@ impl SettingsView {
     // ---- rendering ----
 
     pub(super) fn general_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.state.read(cx).settings().clone();
+        let start_stop_keys = self.shortcut_keys(Role::StartStop, &s, cx);
+        let pause_keys = self.shortcut_keys(Role::Pause, &s, cx);
+
         let state = self.state.read(cx);
-        let s = state.settings().clone();
         let user_language = state.user_language();
         let locked = self.locked(cx);
         let this = cx.weak_entity();
 
-        let capturing = self.capturing();
-        let keys = Button::new("shortcut-keys")
-            .small()
-            .map(|b| if capturing { b.primary().label(tr("Type the shortcut…")) } else { b.outline().label(shortcut::symbols(&s.hotkey)) })
-            .on_click(cx.listener(|v, _, window, cx| v.toggle_capture(window, cx)));
-        let reset = (!capturing && s.hotkey != DEFAULT_HOTKEY).then(|| {
-            let reset = Button::new("shortcut-reset").ghost().small().label(tr("Reset")).on_click(cx.listener(|v, _, _, cx| v.apply(|s| s.set_hotkey(DEFAULT_HOTKEY.into()), cx)));
-            div().debug_selector(|| "reset-shortcut".into()).child(reset)
-        });
         let muted = cx.theme().muted_foreground;
         let warning = cx.theme().warning;
-        let note = match self.shortcut_note(cx) {
-            Some((text, warn)) => div().text_xs().text_color(if warn { warning } else { muted }).child(text),
-            None => hint(tr("Starts and stops a recording from any app."), cx),
-        };
 
         let start_view = START_VIEWS.iter().find(|(v, _)| *v == s.start_view).map_or("", |(_, title)| tr(title));
         let start = Button::new("start-view").outline().small().label(start_view).dropdown_caret(true).dropdown_menu({
@@ -354,7 +393,8 @@ impl SettingsView {
             .flex_col()
             .gap_4()
             .when(locked, |d| d.child(div().text_sm().text_color(muted).child(tr("Recording now. What it started with can be changed when it has ended."))))
-            .child(field(tr("Shortcut"), cx).child(column().child(div().flex().items_center().gap_2().child(div().debug_selector(|| "shortcut".into()).child(keys)).children(reset)).child(note)))
+            .child(field(tr("Shortcut"), cx).child(start_stop_keys))
+            .child(field(tr("Pause shortcut"), cx).child(pause_keys))
             .child(field(tr("When starting"), cx).child(div().flex().child(start)))
             .child(field(tr("Live transcript"), cx).child(toggle(
                 "live-transcript",
