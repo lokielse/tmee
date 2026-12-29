@@ -1,0 +1,9 @@
+[package]
+name = "tmee-l10n"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"

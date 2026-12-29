@@ -15,6 +15,8 @@ use super::meeting_jobs::Services;
 use super::model_stream::stream;
 use super::view::is_shown;
 
+use crate::l10n::tr;
+
 const MAX_RUNNING: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,7 +150,7 @@ fn run(id: MeetingId, cx: &mut App) {
     let Some(job) = all.jobs.get_mut(&id) else { return };
     let provider = services.as_ref().and_then(|s| s.settings.ai.summary_provider().cloned());
     let (Some(services), Some(provider)) = (services, provider) else {
-        job.state = SummaryState::Failed(AiError::NotConfigured("Choose what writes summaries in Settings.".into()));
+        job.state = SummaryState::Failed(AiError::NotConfigured(tr("Choose what writes summaries in Settings.").into()));
         return;
     };
     job.state = SummaryState::Writing(SharedString::default());
@@ -169,7 +171,7 @@ fn run(id: MeetingId, cx: &mut App) {
     let written = id.clone();
     stream(
         work,
-        "Something went wrong while summarizing.",
+        tr("Something went wrong while summarizing."),
         move |text, cx| set_text(&written, seq, text, cx),
         move |result, cx| finish(&id, seq, result, cx),
         cx,
@@ -192,10 +194,10 @@ fn finish(id: &MeetingId, seq: u64, result: Result<Summary, AiError>, cx: &mut A
     all.running -= 1;
     if let Some(job) = all.jobs.get_mut(id).filter(|j| j.seq == seq) {
         if job.automatic && !shown {
-            let name = job.lib.meeting(id).map_or_else(|_| "Meeting".into(), |m| m.title);
+            let name = job.lib.meeting(id).map_or_else(|_| tr("Meeting").into(), |m| m.title);
             let (title, body) = match &result {
-                Ok(_) => ("Summary ready", name),
-                Err(e) => ("Couldn't write a summary", format!("{name}: {e}")),
+                Ok(_) => (tr("Summary ready"), name),
+                Err(e) => (tr("Couldn't write a summary"), trf!("{problem}: {error}", problem = name, error = e)),
             };
             all.notices.push(SummaryNotice { meeting: id.clone(), title, body });
         }

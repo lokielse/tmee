@@ -1,6 +1,10 @@
 //! Tmee menu bar app: status item, menu, global hotkey, notifications, the permissions window and
 //! the live UI (main window and captions panel) around a UI-agnostic `AppState`.
 
+// `trf!` and `t!` in every module.
+#[macro_use]
+extern crate tmee_l10n;
+
 #[cfg(target_os = "macos")]
 mod hotkey;
 #[cfg(target_os = "macos")]
@@ -44,14 +48,16 @@ mod app {
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2_app_kit::NSMenu;
+    use objc2_foundation::NSLocale;
     use tmee_app::app_state::{AppDeps, AppEvent, AppState, MacLiveFactory, MacSourceFactory, RecorderStatus, quit_ready};
     use tmee_app::captions;
     use tmee_app::ai::{Ai, SystemAi};
     use tmee_app::keychain::Keychain;
+    use tmee_app::l10n::{Language, tr};
     use tmee_app::library_window::{self, Route, Services};
     use tmee_app::live_ui::LiveUi;
     use tmee_app::menu_model::language_label;
-    use tmee_app::settings::default_settings_path;
+    use tmee_app::settings::{Settings, default_settings_path};
     use tmee_app::settings_window;
     use tmee_app::updates::{self, Checker};
     use tmee_capture::macos::notify::{self, NotifyAction, notify};
@@ -99,6 +105,10 @@ mod app {
             eprintln!("tmee: HOME is not set");
             std::process::exit(1);
         };
+        // Before anything is said: the language the user chose, else the one for their macOS
+        // (for this app, if they chose one for it in System Settings).
+        let preferred: Vec<String> = NSLocale::preferredLanguages().iter().map(|l| l.to_string()).collect();
+        tmee_app::speak(Language::choose(Settings::load(&settings_path).app_language.as_deref(), &preferred));
 
         gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
             gpui_kit::init(cx);
@@ -164,12 +174,12 @@ mod app {
             cx.bind_keys([KeyBinding::new("cmd-q", QuitTmee, None), KeyBinding::new("cmd-,", ShowSettings, None)]);
             cx.set_menus([
                 Menu { name: "Tmee".into(), items: vec![
-                        MenuItem::action("Settings…", ShowSettings),
-                        MenuItem::action("Check for Updates…", CheckForUpdates),
+                        MenuItem::action(tr("Settings…"), ShowSettings),
+                        MenuItem::action(tr("Check for Updates…"), CheckForUpdates),
                         MenuItem::separator(),
-                        MenuItem::action("Quit Tmee", QuitTmee),
+                        MenuItem::action(tr("Quit Tmee"), QuitTmee),
                     ], disabled: false },
-                Menu { name: "File".into(), items: vec![MenuItem::action("Close Window", library_window::CloseWindow)], disabled: false },
+                Menu { name: tr("File").into(), items: vec![MenuItem::action(tr("Close Window"), library_window::CloseWindow)], disabled: false },
             ]);
             let live = LiveUi::new(state.clone(), tx.clone(), cx);
             let target = MenuTarget::new(mtm, model.clone(), tx);
@@ -360,7 +370,7 @@ mod app {
             if !missing || !self.downloading.insert(locale.to_owned()) {
                 return;
             }
-            notify_model(locale, &format!("Downloading {} speech model…", language_label(locale)));
+            notify_model(locale, &trf!("Downloading {language} speech model…", language = language_label(locale)));
             let (id, tx) = (locale.to_owned(), self.done_tx.clone());
             let spawned = std::thread::Builder::new().name("tmee-speech-model".into()).spawn(move || {
                 let r = AppleSpeech.prepare(&id, &mut |_| {});
@@ -378,10 +388,10 @@ mod app {
                 let _ = self.speech.send(());
                 let name = language_label(&locale);
                 match result {
-                    Ok(()) => notify_model(&locale, &format!("{name} is ready")),
+                    Ok(()) => notify_model(&locale, &trf!("{language} is ready", language = name)),
                     Err(e) => {
                         eprintln!("tmee: speech model {locale}: {e}");
-                        let body = format!("Tmee couldn't download the {name} speech model. Check your internet connection, then pick the language again.");
+                        let body = trf!("Tmee couldn't download the {language} speech model. Check your internet connection, then pick the language again.", language = name);
                         notify_model(&locale, &body);
                     }
                 }
@@ -435,10 +445,10 @@ mod app {
                 if let Some(id) = self.policy.tick(&using, recording, self.started.elapsed()) {
                     notify(
                         REMINDER_ID,
-                        "Meeting detected",
-                        &format!("{} is using the microphone. Start recording?", app_name(&id)),
+                        tr("Meeting detected"),
+                        &trf!("{app} is using the microphone. Start recording?", app = app_name(&id)),
                         None,
-                        Some(NotifyAction { id: REMINDER_ACTION, title: "Start recording" }),
+                        Some(NotifyAction { id: REMINDER_ACTION, title: tr("Start recording") }),
                     );
                 }
             }
@@ -453,8 +463,8 @@ mod app {
                         self.recovery = None;
                         if n > 0 {
                             library_window::reload(cx);
-                            let s = if n == 1 { "" } else { "s" };
-                            notify("recovered", "Tmee", &format!("Recovered {n} interrupted recording{s}"), None, None);
+                            let recovered = if n == 1 { tr("Recovered 1 interrupted recording").to_owned() } else { trf!("Recovered {n} interrupted recordings", n = n) };
+                            notify("recovered", "Tmee", &recovered, None, None);
                         }
                         if std::mem::take(&mut self.start_after_recovery) && self.quit_requested.is_none() {
                             self.start(cx);
@@ -538,7 +548,7 @@ mod app {
         fn announce_update(&mut self, recording: bool, cx: &mut App) {
             let told = self.state.read(cx).settings().update_notified.clone();
             let Some(new) = updates::news(self.updates.state(), told.as_deref(), recording) else { return };
-            notify("update", &format!("Tmee {new} is available"), "Click to see what is new and to download it.", Some(&new.page()), None);
+            notify("update", &trf!("Tmee {new} is available", new = new), tr("Click to see what is new and to download it."), Some(&new.page()), None);
             // Remembered also when it cannot be saved, so it is told once in any case.
             if let Err(e) = self.state.update(cx, |s, _| s.mark_update_notified(new.to_string())) {
                 eprintln!("tmee: {e}");
@@ -707,7 +717,7 @@ mod app {
             self.live.sync(cx);
             if let Err(e) = started {
                 eprintln!("tmee: cannot start recording: {e}");
-                notify("start-failed", "Tmee couldn't start recording", &e.to_string(), None, None);
+                notify("start-failed", tr("Tmee couldn't start recording"), &e.to_string(), None, None);
                 if matches!(e, tmee_app::app_state::Error::Session(tmee_core::Error::Capture(tmee_capture::source::CaptureError::PermissionDenied(_)))) {
                     permissions::open(false, cx);
                 }
@@ -744,29 +754,38 @@ mod app {
     }
 
     fn notify_stop_failed(reason: &str) {
-        notify("stop-failed", "Tmee couldn't stop the recording cleanly", &format!("The audio recorded so far is kept on disk. {reason}"), None, None);
+        notify("stop-failed", tr("Tmee couldn't stop the recording cleanly"), &trf!("The audio recorded so far is kept on disk. {reason}", reason = reason), None, None);
     }
 
     fn track_name(k: TrackKind) -> &'static str {
         match k {
-            TrackKind::System => "System audio",
-            TrackKind::Mic => "Microphone",
-            TrackKind::Screen => "Screen",
+            TrackKind::System => tr("System audio"),
+            TrackKind::Mic => tr("Microphone"),
+            TrackKind::Screen => tr("Screen"),
+        }
+    }
+
+    /// A track in the middle of a sentence.
+    fn track_in_sentence(k: TrackKind) -> &'static str {
+        match k {
+            TrackKind::System => tr("system audio"),
+            TrackKind::Mic => tr("microphone"),
+            TrackKind::Screen => tr("screen"),
         }
     }
 
     /// One-line warning shown at the top of the menu while recording.
     fn warning_line(w: &HealthWarning) -> String {
         match w {
-            HealthWarning::NoFrames(TrackKind::System) => "No system audio. Check Screen & System Audio Recording".into(),
-            HealthWarning::NoFrames(k) => format!("No {} input", track_name(*k).to_lowercase()),
-            HealthWarning::Silent(TrackKind::System) => "System audio has been silent for a while. Check Screen & System Audio Recording".into(),
-            HealthWarning::Silent(k) => format!("{} has been silent for a while", track_name(*k)),
-            HealthWarning::SystemAudioBlocked => "No system audio. Check Screen & System Audio Recording".into(),
-            HealthWarning::TrackWriteFailed(k) => format!("{} is no longer being saved", track_name(*k)),
-            HealthWarning::FramesDropped(k) => format!("Some {} audio was lost", track_name(*k).to_lowercase()),
-            HealthWarning::DiskLow { .. } => "Disk space is low".into(),
-            HealthWarning::DiskCritical { .. } => "Disk is full. Recording stopped".into(),
+            HealthWarning::NoFrames(TrackKind::System) => tr("No system audio. Check Screen & System Audio Recording").into(),
+            HealthWarning::NoFrames(k) => trf!("No {track} input", track = track_in_sentence(*k)),
+            HealthWarning::Silent(TrackKind::System) => tr("System audio has been silent for a while. Check Screen & System Audio Recording").into(),
+            HealthWarning::Silent(k) => trf!("{track} has been silent for a while", track = track_name(*k)),
+            HealthWarning::SystemAudioBlocked => tr("No system audio. Check Screen & System Audio Recording").into(),
+            HealthWarning::TrackWriteFailed(k) => trf!("{track} is no longer being saved", track = track_name(*k)),
+            HealthWarning::FramesDropped(k) => trf!("Some {track} audio was lost", track = track_in_sentence(*k)),
+            HealthWarning::DiskLow { .. } => tr("Disk space is low").into(),
+            HealthWarning::DiskCritical { .. } => tr("Disk is full. Recording stopped").into(),
         }
     }
 
@@ -776,21 +795,21 @@ mod app {
                 let (id, body, url): (&str, String, Option<&str>) = match w {
                     HealthWarning::NoFrames(TrackKind::System) | HealthWarning::SystemAudioBlocked => (
                         "health.no-system",
-                        "Tmee isn't receiving system audio. Allow Tmee under Privacy & Security → Screen & System Audio Recording.".into(),
+                        tr("Tmee isn't receiving system audio. Allow Tmee under Privacy & Security → Screen & System Audio Recording.").into(),
                         Some(AUDIO_CAPTURE_URL),
                     ),
                     HealthWarning::NoFrames(_) => (
                         "health.no-mic",
-                        "Tmee isn't receiving microphone audio. Check the input device, or allow Tmee under Privacy & Security → Microphone.".into(),
+                        tr("Tmee isn't receiving microphone audio. Check the input device, or allow Tmee under Privacy & Security → Microphone.").into(),
                         Some(MICROPHONE_URL),
                     ),
                     HealthWarning::Silent(k) => {
                         let mins = HealthConfig::default().silence_after.as_secs() / 60;
-                        let body = format!("{} has been silent for {mins} minutes while the other track is active.", track_name(*k));
+                        let body = trf!("{track} has been silent for {mins} minutes while the other track is active.", track = track_name(*k), mins = mins);
                         match k {
                             TrackKind::System => (
                                 "health.silent",
-                                format!("{body} If you hear the call, allow Tmee under Privacy & Security → Screen & System Audio Recording."),
+                                trf!("{silent} If you hear the call, allow Tmee under Privacy & Security → Screen & System Audio Recording.", silent = body),
                                 Some(AUDIO_CAPTURE_URL),
                             ),
                             _ => ("health.silent", body, None),
@@ -798,36 +817,36 @@ mod app {
                     }
                     HealthWarning::TrackWriteFailed(k) => (
                         "health.write-failed",
-                        format!("Tmee stopped saving {}. Free up disk space or check the disk.", track_name(*k).to_lowercase()),
+                        trf!("Tmee stopped saving {track}. Free up disk space or check the disk.", track = track_in_sentence(*k)),
                         None,
                     ),
                     HealthWarning::FramesDropped(k) => (
                         "health.frames-dropped",
-                        format!("Tmee couldn't keep up and lost some {} audio. The recording goes on.", track_name(*k).to_lowercase()),
+                        trf!("Tmee couldn't keep up and lost some {track} audio. The recording goes on.", track = track_in_sentence(*k)),
                         None,
                     ),
                     HealthWarning::DiskLow { .. } => (
                         "health.disk-low",
-                        "Less than 2 GB of disk space left. Tmee stops the recording at 500 MB to keep the files intact.".into(),
+                        tr("Less than 2 GB of disk space left. Tmee stops the recording at 500 MB to keep the files intact.").into(),
                         None,
                     ),
                     HealthWarning::DiskCritical { .. } => {
-                        ("health.disk-critical", "Your disk is almost full, so Tmee stopped the recording and saved it.".into(), None)
+                        ("health.disk-critical", tr("Your disk is almost full, so Tmee stopped the recording and saved it.").into(), None)
                     }
                 };
                 notify(id, "Tmee", &body, url, None);
             }
             AppEvent::VideoFailed(reason) => {
                 let url = (!permissions::screen_capture_granted()).then_some(SCREEN_CAPTURE_URL);
-                notify("video-failed", "Tmee", &format!("Screen recording stopped; audio keeps recording. {reason}"), url, None);
+                notify("video-failed", "Tmee", &trf!("Screen recording stopped; audio keeps recording. {reason}", reason = reason), url, None);
             }
             AppEvent::MicFallback { using } => {
-                notify("mic-fallback", "Tmee", &format!("Your selected microphone isn't available; using {using}."), None, None);
+                notify("mic-fallback", "Tmee", &trf!("Your selected microphone isn't available; using {using}.", using = using), None, None);
             }
             AppEvent::SourceFailed(k, reason) => {
                 let (body, url) = match k {
-                    TrackKind::System => ("Tmee couldn't capture system audio, so only the microphone is being recorded.", AUDIO_CAPTURE_URL),
-                    _ => ("Tmee couldn't start the microphone, so only system audio is being recorded.", MICROPHONE_URL),
+                    TrackKind::System => (tr("Tmee couldn't capture system audio, so only the microphone is being recorded."), AUDIO_CAPTURE_URL),
+                    _ => (tr("Tmee couldn't start the microphone, so only system audio is being recorded."), MICROPHONE_URL),
                 };
                 notify("source-failed", "Tmee", &format!("{body} {reason}"), Some(url), None);
             }
@@ -837,7 +856,7 @@ mod app {
                 notify(
                     "finalize-failed",
                     "Tmee",
-                    "The recording is saved, but Tmee couldn't finish processing it. It will try again at the next launch.",
+                    tr("The recording is saved, but Tmee couldn't finish processing it. It will try again at the next launch."),
                     None,
                     None,
                 );

@@ -89,6 +89,11 @@ folder are in it, and the Meeting Language menu shows it instead of a choice.
 The same choices are in Settings (⌘,) → General, with the reminder to record and where the
 recordings are kept. Click the shortcut there and press other keys to change ⌃⌥⌘R.
 
+Tmee itself speaks English and Simplified Chinese (简体中文). It starts in the language of your
+macOS; **App language** in Settings → General chooses the other one, from the next time Tmee is
+opened. This is the language of the menus and windows only: the languages of a meeting are the
+ones chosen above.
+
 A recording is named after the time it starts at, and after the meeting app that is using the
 microphone then (Teams, Zoom, Webex or FaceTime): "Zoom meeting 2026-12-20 14:03". Right-click a
 meeting in the library to rename it.

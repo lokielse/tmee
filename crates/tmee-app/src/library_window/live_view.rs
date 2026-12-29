@@ -12,6 +12,7 @@ use tmee_model::MeetingId;
 
 use super::transcript_list::{LineStyle, ListSync, line_body, speaker_text_color};
 use crate::app_state::{RecorderStatus, format_elapsed};
+use crate::l10n::{tr, tr_text};
 use crate::menu_action::MenuAction;
 use crate::settings_window;
 use crate::transcript::{Line, LiveStatus, TranscriptModel, TranslationHint};
@@ -37,9 +38,9 @@ pub struct LiveHandle {
 /// "Recording" or "Paused", and the elapsed time.
 pub fn status_text(status: RecorderStatus) -> (&'static str, String) {
     match status {
-        RecorderStatus::Paused { elapsed } => ("Paused", format_elapsed(elapsed)),
-        RecorderStatus::Recording { elapsed } => ("Recording", format_elapsed(elapsed)),
-        RecorderStatus::Idle => ("Recording", format_elapsed(Default::default())),
+        RecorderStatus::Paused { elapsed } => (tr("Paused"), format_elapsed(elapsed)),
+        RecorderStatus::Recording { elapsed } => (tr("Recording"), format_elapsed(elapsed)),
+        RecorderStatus::Idle => (tr("Recording"), format_elapsed(Default::default())),
     }
 }
 
@@ -157,24 +158,24 @@ impl LiveView {
                 Button::new("live-captions")
                     .outline()
                     .small()
-                    .label("Captions")
+                    .label(tr("Captions"))
                     .selected(captions_open)
                     .toggled(captions_open)
-                    .tooltip("Show or hide the floating captions")
+                    .tooltip(tr("Show or hide the floating captions"))
                     .on_click(cx.listener(|v, _, _, _| v.send(MenuAction::ToggleCaptions))),
             )
             .child(
                 Button::new("live-pause")
                     .outline()
                     .small()
-                    .label(if paused { "Resume" } else { "Pause" })
+                    .label(if paused { tr("Resume") } else { tr("Pause") })
                     .on_click(cx.listener(move |v, _, _, _| v.send(if paused { MenuAction::Resume } else { MenuAction::Pause }))),
             )
             .child(
                 Button::new("live-stop")
                     .outline()
                     .small()
-                    .label("Stop")
+                    .label(tr("Stop"))
                     .text_color(t.danger)
                     .on_click(cx.listener(|v, _, _, _| v.send(MenuAction::Stop))),
             )
@@ -204,11 +205,11 @@ impl LiveView {
                 .when_some(failed, |d, f| d.child(f))
                 .when_some(hint, |d, h| {
                     d.child(
-                        h_flex().gap_2().child(div().min_w_0().child(h.text)).child(
+                        h_flex().gap_2().child(div().min_w_0().child(tr_text(&h.text))).child(
                             Button::new("translation-settings")
                                 .link()
                                 .xsmall()
-                                .label("Open Settings")
+                                .label(tr("Open Settings"))
                                 .on_click(move |_, _, cx| settings_window::fix_translation(h.by_provider, cx)),
                         ),
                     )
@@ -247,7 +248,7 @@ impl LiveView {
                 .shadow_md()
                 .cursor_pointer()
                 .child(Icon::new(IconName::ArrowDown).xsmall())
-                .child("Jump to latest")
+                .child(tr("Jump to latest"))
                 .on_click(cx.listener(|v, _, _, cx| v.jump_to_latest(cx))),
         )
     }
@@ -296,7 +297,7 @@ pub(super) fn line_row(line: &Line, t: &Theme) -> Div {
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(speaker_text_color(&line.speaker, style.dark))
-                        .child(line.speaker.clone()),
+                        .child(tr_text(&line.speaker)),
                 )
                 .child(line_body(line, &style)),
         )
@@ -304,15 +305,15 @@ pub(super) fn line_row(line: &Line, t: &Theme) -> Div {
 
 fn status_copy(status: &LiveStatus) -> String {
     match status {
-        LiveStatus::Idle => "Starting live transcript…".into(),
-        LiveStatus::Preparing => "Downloading speech model…".into(),
-        LiveStatus::Listening => "Listening…".into(),
+        LiveStatus::Idle => tr("Starting live transcript…").into(),
+        LiveStatus::Preparing => tr("Downloading speech model…").into(),
+        LiveStatus::Listening => tr("Listening…").into(),
         LiveStatus::Failed(reason) => unavailable_copy(reason),
     }
 }
 
 fn unavailable_copy(reason: &str) -> String {
-    format!("Live transcript unavailable: {reason}. Recording continues.")
+    trf!("Live transcript unavailable: {reason}. Recording continues.", reason = tr_text(reason))
 }
 
 impl Render for LiveView {

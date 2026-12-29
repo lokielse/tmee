@@ -12,6 +12,7 @@ use tmee_ai::{ApiKey, Cancel, ProviderConfig, ProviderKind, default_base_url, no
 
 use super::{column, editor_page, field, hint};
 use crate::ai::{Ai, host, try_out};
+use crate::l10n::tr;
 
 /// The small text under a provider's name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +32,7 @@ fn capitalized(s: &str) -> String {
 
 /// "Pro plan", or whose plan it is when the agent does not say which.
 fn plan_label(agent: AgentId, plan: Option<&str>) -> String {
-    format!("{} plan", plan.map_or_else(|| spec(agent).account.into(), capitalized))
+    trf!("{name} plan", name = plan.map_or_else(|| spec(agent).account.into(), capitalized))
 }
 
 /// The model as people call it: "sonnet" is "Sonnet".
@@ -49,20 +50,20 @@ pub(super) fn agent_line(c: &CliConfig, status: Option<&AgentStatus>) -> Line {
     let s = spec(c.agent);
     let with_model = |text: String| if c.model.is_empty() { text } else { format!("{text} · {}", model_label(&c.model)) };
     match status {
-        None => fine("Checking…".into()),
-        Some(AgentStatus { program: None, .. }) => Line { install: Some(s.install_url), ..warn("Not installed".into()) },
+        None => fine(tr("Checking…").into()),
+        Some(AgentStatus { program: None, .. }) => Line { install: Some(s.install_url), ..warn(tr("Not installed").into()) },
         Some(AgentStatus { sign_in, .. }) => match sign_in {
             SignIn::Subscription { plan } => fine(with_model(plan_label(c.agent, plan.as_deref()))),
-            SignIn::ApiBilling => warn("Signed in with an API key. Usage is billed to that account, not to a plan.".into()),
-            SignIn::SignedOut => warn(format!("Not signed in. Run “{}” in Terminal.", s.sign_in_command)),
-            SignIn::Unknown => fine(with_model("Installed".into())),
+            SignIn::ApiBilling => warn(tr("Signed in with an API key. Usage is billed to that account, not to a plan.").into()),
+            SignIn::SignedOut => warn(trf!("Not signed in. Run “{command}” in Terminal.", command = s.sign_in_command)),
+            SignIn::Unknown => fine(with_model(tr("Installed").into())),
         },
     }
 }
 
 pub(super) fn api_line(p: &ProviderConfig, key_saved: bool) -> Line {
     let (host, is_local) = host(&p.base_url);
-    let place = if key_saved { "Key saved in Keychain".into() } else if is_local { format!("{host} · on this Mac") } else { format!("{host} · no key") };
+    let place = if key_saved { tr("Key saved in Keychain").into() } else if is_local { trf!("{host} · on this Mac", host = host) } else { trf!("{host} · no key", host = host) };
     Line { text: format!("{} · {place}", p.model).into(), warn: false, recheck: false, install: None }
 }
 
@@ -132,7 +133,7 @@ impl ProviderEditor {
         let base_url = if config.cli.is_some() { cli.base_url.clone().unwrap_or_default() } else { config.base_url.clone() };
         let url_example = match config.kind {
             ProviderKind::AzureOpenAi => "https://<resource>.openai.azure.com/openai/v1",
-            ProviderKind::Cli => "Default",
+            ProviderKind::Cli => tr("Default"),
             _ => default_base_url(&config).unwrap_or("https://example.com/v1"),
         };
         let mut input = |value: String, placeholder: &str| {
@@ -141,11 +142,11 @@ impl ProviderEditor {
         };
         let name = input(config.name.clone(), "");
         let base_url = input(base_url, url_example);
-        let model = input(config.model.clone(), if config.kind == ProviderKind::AzureOpenAi { "Deployment name" } else { "Model name" });
-        let program = input(cli.program.clone().unwrap_or_default(), "Found automatically");
+        let model = input(config.model.clone(), if config.kind == ProviderKind::AzureOpenAi { tr("Deployment name") } else { tr("Model name") });
+        let program = input(cli.program.clone().unwrap_or_default(), tr("Found automatically"));
         let command = input(cli.custom_command.clone().unwrap_or_default(), "my-agent --print");
         // Never filled in: the saved key is not read back.
-        let key_hint = if key_saved { "Saved in Keychain" } else { "Paste your key" };
+        let key_hint = if key_saved { tr("Saved in Keychain") } else { tr("Paste your key") };
         let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(key_hint));
         let subscriptions = [&name, &base_url, &key, &model, &program, &command]
             .map(|i| {
@@ -230,11 +231,11 @@ impl ProviderEditor {
         let mut c = self.draft(cx);
         // The saved key is not read for this; that it exists is enough.
         let key = self.typed_key(cx).or_else(|| self.key_saved.then(|| ApiKey::new("saved")));
-        let sentence = |e: tmee_ai::AiError| SharedString::from(e.to_string().replace(" in Settings.", "."));
+        let sentence = |e: tmee_ai::AiError| SharedString::from(e.to_string().replace(tr(" in Settings."), tr(".")));
         match &mut c.cli {
             Some(cli) => {
                 if cli.agent == AgentId::Custom && cli.custom_command.is_none() {
-                    return Err("Enter the command to run.".into());
+                    return Err(tr("Enter the command to run.").into());
                 }
                 if let Some(url) = &mut cli.base_url {
                     let kind = if cli.agent == AgentId::Claude { ProviderKind::Anthropic } else { ProviderKind::OpenAi };
@@ -360,7 +361,7 @@ impl ProviderEditor {
         let default = default_base_url(&self.config);
         let is_changed = default.is_some_and(|d| !url.trim().is_empty() && url.trim().trim_end_matches('/') != d);
         let agent = self.agent();
-        field("Base URL", cx).child(
+        field(tr("Base URL"), cx).child(
             column()
                 .child(
                     div()
@@ -369,13 +370,13 @@ impl ProviderEditor {
                         .gap_2()
                         .child(div().flex_1().child(Input::new(&self.base_url).small()))
                         .when(is_changed, |d| {
-                            d.child(Button::new("default-url").ghost().small().label("Use default").on_click(cx.listener(|v, _, window, cx| v.use_default_url(window, cx))))
+                            d.child(Button::new("default-url").ghost().small().label(tr("Use default")).on_click(cx.listener(|v, _, window, cx| v.use_default_url(window, cx))))
                         }),
                 )
                 .when(sends_key_in_clear(&url), |d| {
-                    d.child(div().text_xs().text_color(cx.theme().warning).child("Not encrypted: others on the network could read your key and your transcripts. Use https if you can."))
+                    d.child(div().text_xs().text_color(cx.theme().warning).child(tr("Not encrypted: others on the network could read your key and your transcripts. Use https if you can.")))
                 })
-                .when(agent.is_some(), |d| d.child(hint("Your sign-in is sent to this address.", cx))),
+                .when(agent.is_some(), |d| d.child(hint(tr("Your sign-in is sent to this address."), cx))),
         )
     }
 
@@ -385,7 +386,7 @@ impl ProviderEditor {
             Models::Listed(m) if !m.is_empty() => {
                 let ids: Vec<SharedString> = m.iter().map(|m| m.id.clone().into()).collect();
                 let current = self.model.read(cx).value();
-                Button::new("models").outline().small().label("Choose").dropdown_caret(true).dropdown_menu(move |menu, _, _| {
+                Button::new("models").outline().small().label(tr("Choose")).dropdown_caret(true).dropdown_menu(move |menu, _, _| {
                     let mut menu = menu.scrollable(true).max_h(px(320.0));
                     for id in &ids {
                         let (this, value) = (this.clone(), id.clone());
@@ -402,9 +403,9 @@ impl ProviderEditor {
             }
             models => {
                 let label = match models {
-                    Models::Listed(_) => "No models found",
-                    Models::Loading => "Loading…",
-                    Models::Unknown => "Load models",
+                    Models::Listed(_) => tr("No models found"),
+                    Models::Loading => tr("Loading…"),
+                    Models::Unknown => tr("Load models"),
                 };
                 let button = Button::new("load-models").outline().small().label(label);
                 button.loading(matches!(models, Models::Loading)).on_click(cx.listener(|v, _, _, cx| v.load_models(cx))).into_any_element()
@@ -415,24 +416,24 @@ impl ProviderEditor {
             .flex()
             .flex_col()
             .gap_4()
-            .child(field("Name", cx).child(Input::new(&self.name).small()))
+            .child(field(tr("Name"), cx).child(Input::new(&self.name).small()))
             .child(self.url_field(cx))
-            .child(field("API key", cx).child(column().child(Input::new(&self.key).small().mask_toggle()).child(hint(
-                if is_local { "Not needed for a server on this Mac. If you enter one, it is kept in the macOS Keychain." } else { "Kept in the macOS Keychain, nowhere else." },
+            .child(field(tr("API key"), cx).child(column().child(Input::new(&self.key).small().mask_toggle()).child(hint(
+                if is_local { tr("Not needed for a server on this Mac. If you enter one, it is kept in the macOS Keychain.") } else { tr("Kept in the macOS Keychain, nowhere else.") },
                 cx,
             ))))
-            .child(field("Model", cx).child(div().flex().items_center().gap_2().child(div().flex_1().child(Input::new(&self.model).small())).child(models)))
+            .child(field(tr("Model"), cx).child(div().flex().items_center().gap_2().child(div().flex_1().child(Input::new(&self.model).small())).child(models)))
     }
 
     fn account(&self, agent: AgentId, cx: &mut Context<Self>) -> Div {
         let s = spec(agent);
         let line = match &self.status {
             Some(st) => agent_line(&CliConfig { model: String::new(), ..CliConfig::new(agent) }, Some(st)),
-            None => Line { text: format!("Uses your {} plan", s.account).into(), warn: false, recheck: false, install: None },
+            None => Line { text: trf!("Uses your {account} plan", account = s.account).into(), warn: false, recheck: false, install: None },
         };
         let signed_out = matches!(&self.status, Some(AgentStatus { sign_in: SignIn::SignedOut, .. }));
         let billed = matches!(&self.status, Some(AgentStatus { sign_in: SignIn::ApiBilling, .. }));
-        field("Account", cx).child(
+        field(tr("Account"), cx).child(
             column()
                 .pt_0p5()
                 .child(
@@ -445,8 +446,8 @@ impl ProviderEditor {
                         .child(line.text)
                         .when(signed_out, |d| d.child(Clipboard::new("copy-sign-in").value(s.sign_in_command))),
                 )
-                .when(!billed, |d| d.child(hint("Uses your plan's limits, not API credits.", cx)))
-                .when(agent == AgentId::Cursor, |d| d.child(hint("Runs in its read-only mode, in which it can still read files on this Mac.", cx))),
+                .when(!billed, |d| d.child(hint(tr("Uses your plan's limits, not API credits."), cx)))
+                .when(agent == AgentId::Cursor, |d| d.child(hint(tr("Runs in its read-only mode, in which it can still read files on this Mac."), cx))),
         )
     }
 
@@ -454,10 +455,10 @@ impl ProviderEditor {
         let form = div().flex().flex_col().gap_4();
         let Some(cli) = self.config.cli.clone() else { return form };
         if agent == AgentId::Custom {
-            return form.child(field("Name", cx).child(Input::new(&self.name).small())).child(field("Command", cx).child(
+            return form.child(field(tr("Name"), cx).child(Input::new(&self.name).small())).child(field(tr("Command"), cx).child(
                 column()
                     .child(Input::new(&self.command).small())
-                    .child(hint("Gets the prompt on stdin and answers on stdout. It runs in an empty folder, not in a shell.", cx)),
+                    .child(hint(tr("Gets the prompt on stdin and answers on stdout. It runs in an empty folder, not in a shell."), cx)),
             ));
         }
         let listed: Vec<AgentModel> = if let Models::Listed(m) = &self.models { m.clone() } else { Vec::new() };
@@ -465,12 +466,12 @@ impl ProviderEditor {
         let current = listed.iter().find(|m| m.id == cli.model).cloned();
         let label = match (&current, cli.model.as_str()) {
             (Some(m), _) => m.label.clone(),
-            (None, "") => format!("{}'s default", spec(agent).label),
+            (None, "") => trf!("{agent}'s default", agent = spec(agent).label),
             (None, id) => model_label(id),
         };
         let this = cx.entity().downgrade();
         let (chosen, models) = (cli.model.clone(), listed);
-        let default_label = format!("{}'s default", spec(agent).label);
+        let default_label = trf!("{agent}'s default", agent = spec(agent).label);
         let model = Button::new("agent-model").outline().small().label(label).loading(loading).dropdown_caret(true).dropdown_menu(move |menu, _, _| {
             let mut menu = menu.scrollable(true).max_h(px(320.0));
             let ids = std::iter::once((String::new(), default_label.clone())).chain(models.iter().map(|m| (m.id.clone(), m.label.clone())));
@@ -499,12 +500,12 @@ impl ProviderEditor {
         let effort = Button::new("agent-effort")
             .outline()
             .small()
-            .label(chosen.as_deref().map_or_else(|| "Default".into(), capitalized))
+            .label(chosen.as_deref().map_or_else(|| tr("Default").into(), capitalized))
             .dropdown_caret(true)
             .dropdown_menu(move |mut menu, _, _| {
                 for level in std::iter::once(None).chain(efforts.iter().cloned().map(Some)) {
                     let this = this.clone();
-                    let label = level.as_deref().map_or_else(|| "Default".into(), capitalized);
+                    let label = level.as_deref().map_or_else(|| tr("Default").into(), capitalized);
                     menu = menu.item(PopupMenuItem::new(label).checked(level == chosen).on_click(move |_, _, cx| {
                         let level = level.clone();
                         let _ = this.update(cx, |v, cx| v.set_cli(|c| c.effort = level, cx));
@@ -513,8 +514,8 @@ impl ProviderEditor {
                 menu
             });
         form.child(self.account(agent, cx))
-            .child(field("Model", cx).child(div().flex().child(model)))
-            .when(has_efforts, |d| d.child(field("Effort", cx).child(div().flex().child(effort))))
+            .child(field(tr("Model"), cx).child(div().flex().child(model)))
+            .when(has_efforts, |d| d.child(field(tr("Effort"), cx).child(div().flex().child(effort))))
             .child(
                 field("", cx).child(
                     div().flex().child(
@@ -522,7 +523,7 @@ impl ProviderEditor {
                             .ghost()
                             .small()
                             .icon(if self.advanced { IconName::ChevronDown } else { IconName::ChevronRight })
-                            .label("Advanced")
+                            .label(tr("Advanced"))
                             .on_click(cx.listener(|v, _, _, cx| {
                                 v.advanced = !v.advanced;
                                 cx.notify();
@@ -531,8 +532,8 @@ impl ProviderEditor {
                 ),
             )
             .when(self.advanced, |d| {
-                let d = d.child(field("Program", cx).child(
-                    column().child(Input::new(&self.program).small()).child(hint(format!("Only if Tmee doesn't find “{}” by itself.", spec(agent).binary), cx)),
+                let d = d.child(field(tr("Program"), cx).child(
+                    column().child(Input::new(&self.program).small()).child(hint(trf!("Only if Tmee doesn't find “{program}” by itself.", program = spec(agent).binary), cx)),
                 ));
                 if spec(agent).takes_base_url() { d.child(self.url_field(cx)) } else { d }
             })
@@ -544,8 +545,8 @@ impl ProviderEditor {
         let (trial, color) = match &self.trial {
             _ if self.error.is_some() => (self.error.clone(), t.danger),
             Trial::None => (None, t.muted_foreground),
-            Trial::Running => (Some("Asking for one word…".into()), t.muted_foreground),
-            Trial::Works => (Some("Works".into()), t.success),
+            Trial::Running => (Some(tr("Asking for one word…").into()), t.muted_foreground),
+            Trial::Works => (Some(tr("Works").into()), t.success),
             Trial::Failed(e) => (Some(e.clone()), t.danger),
         };
         div()
@@ -559,24 +560,24 @@ impl ProviderEditor {
                     .items_center()
                     .gap_2()
                     .when(!self.is_new, |d| {
-                        d.child(Button::new("remove").outline().danger().small().label("Remove").on_click(cx.listener(move |_, _, _, cx| cx.emit(EditorEvent::Remove(id.clone())))))
+                        d.child(Button::new("remove").outline().danger().small().label(tr("Remove")).on_click(cx.listener(move |_, _, _, cx| cx.emit(EditorEvent::Remove(id.clone())))))
                     })
                     .child(div().flex_1())
                     .child(
                         Button::new("test")
                             .outline()
                             .small()
-                            .label("Test")
+                            .label(tr("Test"))
                             .loading(self.trial == Trial::Running)
-                            .tooltip("Asks for a one-word answer")
+                            .tooltip(tr("Asks for a one-word answer"))
                             .on_click(cx.listener(|v, _, _, cx| v.try_out(cx))),
                     )
-                    .child(Button::new("cancel").outline().small().label("Cancel").on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Cancel))))
+                    .child(Button::new("cancel").outline().small().label(tr("Cancel")).on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Cancel))))
                     .child(
                         Button::new("done")
                             .primary()
                             .small()
-                            .label(if self.is_new { "Add" } else { "Done" })
+                            .label(if self.is_new { tr("Add") } else { tr("Done") })
                             .disabled(self.saving)
                             .on_click(cx.listener(|v, _, _, cx| v.save(cx))),
                     ),

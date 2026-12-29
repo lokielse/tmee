@@ -7509,6 +7509,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tmee-ai",
+ "tmee-l10n",
  "tmee-model",
  "tmee-store",
  "tokio",
@@ -7536,6 +7537,7 @@ dependencies = [
  "tmee-ai",
  "tmee-capture",
  "tmee-core",
+ "tmee-l10n",
  "tmee-mcp",
  "tmee-model",
  "tmee-store",
@@ -7568,6 +7570,13 @@ dependencies = [
  "tmee-capture",
  "tmee-model",
  "tmee-store",
+]
+
+[[package]]
+name = "tmee-l10n"
+version = "0.6.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

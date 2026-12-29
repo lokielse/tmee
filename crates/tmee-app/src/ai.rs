@@ -69,11 +69,14 @@ pub fn destination(p: &ProviderConfig) -> String {
     let (host, here) = host(url);
     if here && p.cli.is_none() {
         // What it does with the text is its own business: some models of Ollama run elsewhere.
-        return format!("Sends the transcript text to {} on this Mac.", p.name);
+        return trf!("Sends the transcript text to {name} on this Mac.", name = p.name);
     }
     // Named when it is not the provider's own address.
-    let at = if host.is_empty() || default_base_url(p) == Some(url) { String::new() } else { format!(" at {host}") };
-    format!("Sends the transcript text to {}{at}. Audio stays on this Mac.", p.name)
+    if host.is_empty() || default_base_url(p) == Some(url) {
+        trf!("Sends the transcript text to {name}. Audio stays on this Mac.", name = p.name)
+    } else {
+        trf!("Sends the transcript text to {name} at {host}. Audio stays on this Mac.", name = p.name, host = host)
+    }
 }
 
 /// Asks for one word, to see whether the settings work.

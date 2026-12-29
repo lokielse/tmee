@@ -40,9 +40,10 @@ use tmee_core::reminder::meeting_app;
 use tmee_core::session::{RecordingSession, SessionConfig, SessionDeps, SessionEvent, Sources};
 use tmee_model::live::{SttEngine, Translator, needs_translation};
 use tmee_model::{AudioPreset, FolderId, MeetingId, TrackKind};
-use tmee_store::Library;
+use tmee_store::{Folder, Library};
 
 use crate::ai::Ai;
+use crate::l10n::tr;
 use crate::settings::{AiSettings, CaptureTargetRef, Settings, StartView};
 use crate::translation;
 
@@ -113,8 +114,13 @@ pub fn folder_language(lib: &Library, saved: Option<&FolderId>) -> Option<(Strin
         eprintln!("tmee: cannot read the language of folder {folder}: {e}");
         None
     })?;
-    let name = lib.list_folders().ok()?.into_iter().find(|f| f.id == folder)?.name;
+    let name = folder_name(lib, &lib.list_folders().ok()?.into_iter().find(|f| f.id == folder)?);
     Some((name, language))
+}
+
+/// What a folder is called: the user named it, but the Inbox has the app's name for it.
+pub fn folder_name(lib: &Library, folder: &Folder) -> String {
+    if folder.id == lib.inbox() { tr("Inbox").to_owned() } else { folder.name.clone() }
 }
 
 /// The language a transcript in `meeting_language` is translated to: `target` if given, else the
@@ -300,6 +306,11 @@ impl AppState {
         self.update(|s| s.reminder_enabled = on)
     }
 
+    /// `None`: the language for the user's macOS. Tmee speaks it from its next launch on.
+    pub fn set_app_language(&mut self, language: Option<String>) -> Result<()> {
+        self.update(|s| s.app_language = language)
+    }
+
     pub fn set_check_for_updates(&mut self, on: bool) -> Result<()> {
         self.update(|s| s.check_for_updates = on)
     }
@@ -391,7 +402,7 @@ impl AppState {
             if !devices.is_empty() && !devices.iter().any(|d| d.uid == saved) {
                 let name = devices.iter().find(|d| d.is_default).map(|d| d.name.clone());
                 eprintln!("tmee: microphone {saved} is not connected; using the default input");
-                mic_fallback = Some(name.unwrap_or_else(|| "the default microphone".to_owned()));
+                mic_fallback = Some(name.unwrap_or_else(|| tr("the default microphone").to_owned()));
                 uid = None;
             }
         }
@@ -632,7 +643,7 @@ impl AppState {
 /// "Meeting 2026-12-20 14:03" in local time, or "Zoom meeting 2026-12-20 14:03" when the call is
 /// in the meeting app `app`.
 fn meeting_title(app: Option<&str>) -> String {
-    let what = app.map_or_else(|| "Meeting".to_owned(), |app| format!("{app} meeting"));
+    let what = app.map_or_else(|| tr("Meeting").to_owned(), |app| trf!("{app} meeting", app = app));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as libc::time_t).unwrap_or(0);
     // SAFETY: `tm` is a plain C struct, fully written by `localtime_r` on success.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -671,7 +682,7 @@ impl SourceFactory for MacSourceFactory {
                     .find(|c| c.id == t.id && c.app == t.app)
                     .or_else(|| windows.iter().find(|c| c.app == t.app && c.title == t.title))
                     .cloned()
-                    .ok_or_else(|| format!("The window \"{}\" ({}) is no longer open", t.title, t.app))?
+                    .ok_or_else(|| trf!("The window “{title}” ({app}) is no longer open", title = t.title, app = t.app))?
             }
         };
         Ok(Box::new(ScreenRecorder::new(target)))

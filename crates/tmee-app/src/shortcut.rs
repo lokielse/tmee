@@ -4,6 +4,8 @@
 use global_hotkey::hotkey::HotKey;
 use gpui_kit::Keystroke;
 
+use crate::l10n::tr;
+
 /// "⌃⌥⌘R" for `Ctrl+Alt+Cmd+R`.
 pub fn symbols(spec: &str) -> String {
     spec.split('+')
@@ -12,7 +14,7 @@ pub fn symbols(spec: &str) -> String {
             "alt" | "option" => "⌥".to_owned(),
             "cmd" | "command" | "super" | "meta" => "⌘".to_owned(),
             "shift" => "⇧".to_owned(),
-            "space" => "Space".to_owned(),
+            "space" => tr("Space").to_owned(),
             "enter" => "↩".to_owned(),
             "tab" => "⇥".to_owned(),
             "backspace" => "⌫".to_owned(),
@@ -30,8 +32,8 @@ pub fn symbols(spec: &str) -> String {
         .collect()
 }
 
-pub const NEEDS_MODIFIER: &str = "Hold Control, Option or Command with it.";
-pub const UNUSABLE_KEY: &str = "That key can't be part of a shortcut.";
+pub const NEEDS_MODIFIER: &str = t!("Hold Control, Option or Command with it.");
+pub const UNUSABLE_KEY: &str = t!("That key can't be part of a shortcut.");
 
 /// The shortcut this key press asks for, as it is saved; else what is wrong with it. A key alone
 /// (or with Shift) would be taken from every app while typing, so only function keys may stand

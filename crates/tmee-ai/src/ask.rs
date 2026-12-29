@@ -11,6 +11,7 @@ use crate::citations::{unwrapped, without_citations};
 use crate::local_time::date_time;
 use crate::prompt::{Material, inert, material};
 use crate::{AiError, Cancel, Request, TextModel, resolve};
+use tmee_l10n::tr;
 
 /// Stored with each answer.
 pub const ASK_PROMPT_VERSION: u32 = 1;
@@ -71,13 +72,13 @@ pub fn ask(
 ) -> Result<Answer, AiError> {
     let question = question.trim();
     if question.is_empty() {
-        return Err(AiError::Failed("Type a question first.".into()));
+        return Err(AiError::Failed(tr("Type a question first.").into()));
     }
-    let read = |e: tmee_store::Error| AiError::Failed(format!("Couldn't read this meeting: {e}"));
+    let read = |e: tmee_store::Error| AiError::Failed(trf!("Couldn't read this meeting: {error}", error = e));
     let meeting = lib.meeting(id).map_err(read)?;
     let segments = lib.segments(id).map_err(read)?;
     if segments.is_empty() {
-        return Err(AiError::Failed("This meeting has no transcript yet.".into()));
+        return Err(AiError::Failed(tr("This meeting has no transcript yet.").into()));
     }
     let context = lib.folder_context(&meeting.folder).map_err(read)?;
     let asked = lib.answers(id).map_err(read)?;
@@ -90,7 +91,7 @@ pub fn ask(
     }
     let text = unwrapped(&answer.text);
     if text.is_empty() {
-        return Err(AiError::Failed("The model returned an empty answer.".into()));
+        return Err(AiError::Failed(tr("The model returned an empty answer.").into()));
     }
     let (body, citations) = resolve(text, &segments, meeting.audio_preset);
     let answer = Answer {
@@ -104,7 +105,7 @@ pub fn ask(
         body,
         citations,
     };
-    lib.save_answer(&answer).map_err(|e| AiError::Failed(format!("Couldn't save the answer: {e}")))?;
+    lib.save_answer(&answer).map_err(|e| AiError::Failed(trf!("Couldn't save the answer: {error}", error = e)))?;
     Ok(answer)
 }
 

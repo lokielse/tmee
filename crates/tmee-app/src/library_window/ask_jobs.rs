@@ -14,6 +14,8 @@ use tmee_store::{Answer, Library};
 use super::meeting_jobs::Services;
 use super::model_stream::stream;
 
+use crate::l10n::tr;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AskState {
     /// The answer so far; empty until the model starts to answer.
@@ -72,7 +74,7 @@ pub(super) fn start(lib: &Library, id: &MeetingId, question: &str, cx: &mut App)
     let job = |state| Job { seq, lib: lib.clone(), cancel: cancel.clone(), asked: Asked { question: question.into(), state } };
     let provider = services.as_ref().and_then(|s| s.settings.ai.ask_provider().cloned());
     let (Some(services), Some(provider)) = (services, provider) else {
-        all.jobs.insert(id.clone(), job(AskState::Failed(AiError::NotConfigured("Choose what answers questions in Settings.".into()))));
+        all.jobs.insert(id.clone(), job(AskState::Failed(AiError::NotConfigured(tr("Choose what answers questions in Settings.").into()))));
         return;
     };
     all.jobs.insert(id.clone(), job(AskState::Writing(SharedString::default())));
@@ -90,7 +92,7 @@ pub(super) fn start(lib: &Library, id: &MeetingId, question: &str, cx: &mut App)
     let (written, id) = (id.clone(), id.clone());
     stream(
         work,
-        "Something went wrong while answering.",
+        tr("Something went wrong while answering."),
         move |text, cx| set_text(&written, seq, text, cx),
         move |result, cx| finish(&id, seq, result, cx),
         cx,

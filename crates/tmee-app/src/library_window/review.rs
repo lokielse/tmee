@@ -8,6 +8,8 @@ use tmee_store::Library;
 
 use super::review_models::{CANCELLED, Whisper, run as run_program};
 
+use crate::l10n::tr;
+
 type Row<'a> = (i64, i64, &'a str);
 
 fn parse(output: &str, offset: i64, whisper: bool) -> Result<Vec<Row<'_>>, String> {
@@ -16,15 +18,15 @@ fn parse(output: &str, offset: i64, whisper: bool) -> Result<Vec<Row<'_>>, Strin
             .ok()
             .filter(|v| v.is_finite() && *v >= 0.0)
             .map(|v| (v * 1000.0).round() as i64 + offset)
-            .ok_or("Invalid model timestamp")
+            .ok_or(tr("Invalid model timestamp"))
     };
     let mut rows = Vec::new();
     for line in output.lines() {
         let Some((start, tail)) = line.split_once(" -- ") else { continue };
-        let (end, text) = tail.split_once(if whisper { ": " } else { " " }).ok_or("Unexpected model output")?;
+        let (end, text) = tail.split_once(if whisper { ": " } else { " " }).ok_or(tr("Unexpected model output"))?;
         let (start, end) = (timestamp(start)?, timestamp(end)?);
         if end <= start {
-            return Err("Invalid model interval".into());
+            return Err(tr("Invalid model interval").into());
         }
         if !text.trim().is_empty() {
             rows.push((start, end, text.trim()));
@@ -67,7 +69,7 @@ fn infer(root: &Path, file: &Path, whisper: Option<Whisper>, language: &str, can
     let wav = tmp.path().join("audio.wav");
     let mut convert = Command::new("/usr/bin/afconvert");
     convert.arg(file).arg(&wav).args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"]);
-    run_program(&mut convert, cancel, || {}).map_err(|_| failed("Could not decode this audio track."))?;
+    run_program(&mut convert, cancel, || {}).map_err(|_| failed(tr("Could not decode this audio track.")))?;
     let bin = root.join("sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts/bin");
     let mut cmd = if let Some(model) = whisper {
         let mut cmd = Command::new(bin.join("sherpa-onnx-vad-with-offline-asr"));
@@ -82,7 +84,7 @@ fn infer(root: &Path, file: &Path, whisper: Option<Whisper>, language: &str, can
         ]);
         cmd
     };
-    run_program(cmd.current_dir(root).arg(wav), cancel, || {}).map_err(|_| failed("Local processing failed. Check the recording and language."))
+    run_program(cmd.current_dir(root).arg(wav), cancel, || {}).map_err(|_| failed(tr("Local processing failed. Check the recording and language.")))
 }
 
 /// Names the speakers of the meeting's transcript, or with `whisper` writes the transcript again
@@ -146,7 +148,7 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whis
                     let cluster = *clusters.entry(label).or_insert(next);
                     line.speaker = Some(Speaker {
                         cluster,
-                        name: format!("Speaker {cluster}"),
+                        name: trf!("Speaker {number}", number = cluster),
                     });
                     changed = true;
                 } else {
@@ -159,7 +161,7 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whis
         return Err(CANCELLED.into());
     }
     if !changed {
-        return Err(failed.unwrap_or_else(|| "No matching speech found. The transcript was kept.".into()));
+        return Err(failed.unwrap_or_else(|| tr("No matching speech found. The transcript was kept.").into()));
     }
     if whisper && meeting.language.is_none() {
         lib.set_meeting_languages(id, locale, meeting.translate_to.as_deref())

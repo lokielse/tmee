@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{CliAgent, CliConfig};
 use crate::{AiError, TextModel, anthropic_api, openai};
+use tmee_l10n::tr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -108,13 +109,13 @@ pub fn normalize_base_url(kind: ProviderKind, url: &str) -> Result<String, AiErr
     let wrong = |m: &str| Err(AiError::NotConfigured(m.into()));
     let url = url.trim().trim_end_matches('/');
     let Some(parsed) = Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host()) else {
-        return wrong("The base URL must be a web address that starts with https:// or http://.");
+        return wrong(tr("The base URL must be a web address that starts with https:// or http://."));
     };
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return wrong("The base URL must not contain a user name or password.");
+        return wrong(tr("The base URL must not contain a user name or password."));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return wrong("The base URL must not contain ? or #.");
+        return wrong(tr("The base URL must not contain ? or #."));
     }
     let mut url = url;
     let endpoint: &[&str] = if kind == ProviderKind::Anthropic { &["/messages", "/v1"] } else { &["/chat/completions"] };
@@ -147,7 +148,7 @@ pub(crate) struct Endpoint {
 fn endpoint(c: &ProviderConfig, key: Option<ApiKey>) -> Result<Endpoint, AiError> {
     let default = default_base_url(c);
     let base_url = match (c.base_url.trim(), default) {
-        ("", None) => return Err(AiError::NotConfigured(format!("Enter the base URL of {} in Settings.", c.name))),
+        ("", None) => return Err(AiError::NotConfigured(trf!("Enter the base URL of {name} in Settings.", name = c.name))),
         ("", Some(url)) => url.into(),
         (url, _) => normalize_base_url(c.kind, url)?,
     };
@@ -155,7 +156,7 @@ fn endpoint(c: &ProviderConfig, key: Option<ApiKey>) -> Result<Endpoint, AiError
     // Local servers need no key, and a gateway may add its own.
     let needs_key = c.kind == ProviderKind::AzureOpenAi || default == Some(base_url.as_str()) && !is_loopback(&base_url);
     if key.is_none() && needs_key {
-        return Err(AiError::NotConfigured(format!("Add an API key for {} in Settings.", c.name)));
+        return Err(AiError::NotConfigured(trf!("Add an API key for {name} in Settings.", name = c.name)));
     }
     Ok(Endpoint { kind: c.kind, name: c.name.clone(), base_url, model: c.model.trim().into(), key })
 }
@@ -164,13 +165,13 @@ fn endpoint(c: &ProviderConfig, key: Option<ApiKey>) -> Result<Endpoint, AiError
 pub fn build(c: &ProviderConfig, key: Option<ApiKey>) -> Result<Arc<dyn TextModel>, AiError> {
     if c.kind == ProviderKind::Cli {
         let Some(cli) = &c.cli else {
-            return Err(AiError::NotConfigured(format!("Choose an agent for {} in Settings.", c.name)));
+            return Err(AiError::NotConfigured(trf!("Choose an agent for {name} in Settings.", name = c.name)));
         };
         return Ok(Arc::new(CliAgent { name: c.name.clone(), config: cli.clone(), env: None }));
     }
     let e = endpoint(c, key)?;
     if e.model.is_empty() {
-        return Err(AiError::NotConfigured(format!("Choose a model for {} in Settings.", c.name)));
+        return Err(AiError::NotConfigured(trf!("Choose a model for {name} in Settings.", name = c.name)));
     }
     Ok(if c.kind == ProviderKind::Anthropic { Arc::new(anthropic_api::Anthropic(e)) } else { Arc::new(openai::OpenAi(e)) })
 }

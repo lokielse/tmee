@@ -9,6 +9,9 @@
 use tmee_model::{FolderId, MeetingId, MeetingStatus};
 use tmee_store::{Folder, Library, Meeting, Result};
 
+use crate::app_state::folder_name;
+use crate::l10n::tr;
+
 pub mod transcript_list;
 
 /// What the main window shows on the right.
@@ -58,7 +61,8 @@ impl LibraryModel {
         let sections = lib
             .list_folders()?
             .into_iter()
-            .map(|folder| {
+            .map(|mut folder| {
+                folder.name = folder_name(lib, &folder);
                 let meetings = lib.list_meetings(Some(&folder.id))?.iter().map(row).collect();
                 Ok(FolderSection { folder, meetings })
             })
@@ -118,7 +122,7 @@ fn row(m: &Meeting) -> MeetingRow {
 pub fn duration_label(duration_ms: Option<u64>) -> String {
     let Some(ms) = duration_ms else { return "—".into() };
     let mins = ms.saturating_add(30_000).div_euclid(60_000).max(1);
-    if mins < 60 { format!("{mins} min") } else { format!("{} h {:02} min", mins / 60, mins % 60) }
+    if mins < 60 { trf!("{mins} min", mins = mins) } else { trf!("{hours} h {mins} min", hours = mins / 60, mins = format!("{:02}", mins % 60)) }
 }
 
 /// Unix milliseconds as local time: "Dec 18, 10:02".
@@ -132,7 +136,7 @@ pub fn started_at_label(unix_ms: i64) -> String {
 
 /// Unix milliseconds at a fixed offset from UTC (seconds east): "Dec 18, 10:02".
 pub fn started_at_label_at_offset(unix_ms: i64, utc_offset_secs: i64) -> String {
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const MONTHS: [&str; 12] = [t!("Jan"), t!("Feb"), t!("Mar"), t!("Apr"), t!("May"), t!("Jun"), t!("Jul"), t!("Aug"), t!("Sep"), t!("Oct"), t!("Nov"), t!("Dec")];
     let secs = unix_ms.div_euclid(1000) + utc_offset_secs;
     let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Civil date from days since 1970-01-01 (Howard Hinnant's `civil_from_days`).
@@ -143,7 +147,8 @@ pub fn started_at_label_at_offset(unix_ms: i64, utc_offset_secs: i64) -> String 
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{} {day}, {:02}:{:02}", MONTHS[(month - 1) as usize], sod / 3600, sod % 3600 / 60)
+    let time = format!("{:02}:{:02}", sod / 3600, sod % 3600 / 60);
+    trf!("{month} {day}, {time}", month = tr(MONTHS[(month - 1) as usize]), day = day, time = time)
 }
 
 #[cfg(target_os = "macos")]

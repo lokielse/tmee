@@ -31,7 +31,7 @@ mod mac {
     const NOT_FOUND: i32 = -25300;
 
     fn message(e: Error) -> String {
-        format!("The Keychain did not allow it: {}", e.message().unwrap_or_else(|| format!("error {}", e.code())))
+        trf!("The Keychain did not allow it: {reason}", reason = e.message().unwrap_or_else(|| trf!("error {code}", code = e.code())))
     }
 
     impl KeyStore for Keychain {

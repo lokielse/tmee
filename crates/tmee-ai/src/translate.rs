@@ -140,8 +140,8 @@ impl Translator for ModelTranslator {
         let request = self.request(&sentence);
         let (answer, late) = within(self.patience, |cancel| self.model.generate(&request, cancel, &mut |_| {}));
         let answer = match answer {
-            Err(AiError::Cancelled) if late => Err(AiError::Network(format!("{name} took too long to translate a sentence."))),
-            Ok(c) if c.text.trim().is_empty() => Err(AiError::Failed(format!("{name} returned no translation."))),
+            Err(AiError::Cancelled) if late => Err(AiError::Network(trf!("{name} took too long to translate a sentence.", name = name))),
+            Ok(c) if c.text.trim().is_empty() => Err(AiError::Failed(trf!("{name} returned no translation.", name = name))),
             other => other,
         };
         let translated = match answer {

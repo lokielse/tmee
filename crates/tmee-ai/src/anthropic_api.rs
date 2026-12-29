@@ -60,7 +60,7 @@ fn client(e: &Endpoint) -> Result<Client, AiError> {
         None => b.without_auth(),
     };
     // Its message could name the key.
-    b.build().map_err(|_| AiError::NotConfigured(format!("The base URL or the API key of {} is not valid. Check them in Settings.", e.name)))
+    b.build().map_err(|_| AiError::NotConfigured(trf!("The base URL or the API key of {name} is not valid. Check them in Settings.", name = e.name)))
 }
 
 /// The outer error is the SDK's, the inner one is about how the answer ended.
@@ -119,6 +119,6 @@ fn failure(e: &Endpoint, err: &Error) -> AiError {
         Error::Connection(c) if c.is_connect() => e.unreachable(),
         Error::Connection(_) => e.broken_off(),
         // Only the kind of failure: the details could quote the request.
-        _ => AiError::Failed(format!("{} sent an answer that Tmee could not read. Check the base URL.", e.name)),
+        _ => AiError::Failed(trf!("{name} sent an answer that Tmee could not read. Check the base URL.", name = e.name)),
     }
 }

@@ -10,6 +10,8 @@ use tmee_store::{Library, Result, Summary};
 
 use super::meeting_view::{language_name, meta_line};
 
+use crate::l10n::tr;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Format {
     Markdown,
@@ -17,10 +19,10 @@ pub(super) enum Format {
 }
 
 const FORMATS: [(&str, Format); 4] = [
-    ("Markdown…", Format::Markdown),
-    ("Subtitles, original…", Format::Subtitles(SrtText::Original)),
-    ("Subtitles, translation…", Format::Subtitles(SrtText::Translation)),
-    ("Subtitles, both…", Format::Subtitles(SrtText::Both)),
+    (t!("Markdown…"), Format::Markdown),
+    (t!("Subtitles, original…"), Format::Subtitles(SrtText::Original)),
+    (t!("Subtitles, translation…"), Format::Subtitles(SrtText::Translation)),
+    (t!("Subtitles, both…"), Format::Subtitles(SrtText::Both)),
 ];
 
 /// What there is to export.
@@ -39,7 +41,7 @@ pub(super) fn menu(menu: PopupMenu, lines: Lines, on_pick: impl Fn(Format, &mut 
             Format::Subtitles(SrtText::Translation | SrtText::Both) => lines.translated,
             _ => lines.any,
         };
-        menu.item(PopupMenuItem::new(label).disabled(!possible).on_click(move |_, _, cx| on_pick(format, cx)))
+        menu.item(PopupMenuItem::new(tr(label)).disabled(!possible).on_click(move |_, _, cx| on_pick(format, cx)))
     })
 }
 
@@ -50,7 +52,7 @@ pub(super) fn lines(lib: &Library, id: &MeetingId) -> Lines {
 /// Asks where to save the meeting and writes it there. `summary`: the one that goes into Markdown.
 /// `done` gets an error as a sentence for the user; it is not called when the user cancels.
 pub(super) fn save(lib: &Library, id: &MeetingId, format: Format, summary: Option<Summary>, cx: &mut App, done: impl FnOnce(std::result::Result<(), String>, &mut App) + 'static) {
-    let failed = |e: &dyn std::fmt::Display| format!("Couldn't export this meeting: {e}");
+    let failed = |e: &dyn std::fmt::Display| trf!("Couldn't export this meeting: {e}", e = e);
     let (name, text) = match contents(lib, id, format, summary) {
         Ok(c) => c,
         Err(e) => return done(Err(failed(&e)), cx),

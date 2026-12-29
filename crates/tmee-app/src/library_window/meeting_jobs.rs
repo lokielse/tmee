@@ -19,6 +19,7 @@ use tmee_store::{Library, Meeting};
 use super::review_models::{Progress, Whisper};
 use crate::app_state::{LiveFactory, translation_target};
 use crate::ai::Ai;
+use crate::l10n::tr;
 use crate::settings::Settings;
 use crate::translation;
 
@@ -181,7 +182,7 @@ pub(super) fn start_transcription(lib: &Library, id: &MeetingId, cx: &mut App) {
         return;
     }
     let Some(services) = cx.try_global::<Services>().cloned() else { return };
-    let failed = |e: String| Note { text: format!("Couldn't transcribe this recording: {e}"), about: About::Transcription };
+    let failed = |e: String| Note { text: trf!("Couldn't transcribe this recording: {error}", error = e), about: About::Transcription };
     let meeting = match lib.meeting(id) {
         Ok(m) => m,
         Err(e) => return finish_job(id, Some(failed(e.to_string())), cx),
@@ -215,7 +216,7 @@ pub(super) fn start_transcription(lib: &Library, id: &MeetingId, cx: &mut App) {
             let note = match result {
                 Ok(0) => {
                     let kept = lib.segments(&id).is_ok_and(|s| !s.is_empty());
-                    let text = if kept { "No speech was found, so the current transcript was kept." } else { "No speech was found in this recording." };
+                    let text = if kept { tr("No speech was found, so the current transcript was kept.") } else { tr("No speech was found in this recording.") };
                     Some(Note { text: text.into(), about: About::Transcription })
                 }
                 Ok(_) => None,
@@ -273,7 +274,7 @@ impl Translator for Watched {
 
 /// Blocking, and the Translation framework hangs on the main thread.
 fn translate(lib: &Library, m: &Meeting, id: &MeetingId, s: &Services, from: &str, to: &str) -> Result<(), Note> {
-    let failed = |e: tmee_store::Error| Note { text: format!("Couldn't translate this transcript: {e}"), about: About::Translation };
+    let failed = |e: tmee_store::Error| Note { text: trf!("Couldn't translate this transcript: {error}", error = e), about: About::Translation };
     // What can be done about a translator that cannot be made, or that translates nothing.
     let about = if s.settings.ai.translation_provider().is_some() { About::TranslationProvider } else { About::TranslationLanguage };
     let context = lib.folder_context(&m.folder).map_err(failed)?;
@@ -288,7 +289,7 @@ fn translate(lib: &Library, m: &Meeting, id: &MeetingId, s: &Services, from: &st
         let why = translator.first_error.into_inner().unwrap_or_else(|p| p.into_inner()).filter(|_| about == About::TranslationProvider);
         return Err(match why {
             Some(text) => Note { text, about },
-            None => Note { text: "Couldn't translate this transcript.".into(), about: About::Translation },
+            None => Note { text: tr("Couldn't translate this transcript.").into(), about: About::Translation },
         });
     }
     lib.write_transcript_json(id).map_err(failed)
@@ -416,7 +417,7 @@ pub(super) fn start_review(lib: &Library, id: &MeetingId, work: Work, automatic:
                 }
             });
         }
-        let result = worker.join().unwrap_or_else(|_| Err("The review stopped unexpectedly.".into()));
+        let result = worker.join().unwrap_or_else(|_| Err(tr("The review stopped unexpectedly.").into()));
         cx.update(|cx| done(result, cancel.is_cancelled(), cx));
     })
     .detach();
