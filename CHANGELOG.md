@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.8.0](https://github.com/lokielse/tmee/compare/v0.7.0...v0.8.0) (2026-12-29)
+
+
+### Features
+
+* ask about the meetings of a folder ([#32](https://github.com/lokielse/tmee/issues/32)) ([0475c6b](https://github.com/lokielse/tmee/commit/0475c6b18c1815a52731c01887bd9c72860ee408))
+* help with a meeting while it is going on ([#36](https://github.com/lokielse/tmee/issues/36)) ([38758ba](https://github.com/lokielse/tmee/commit/38758ba3d6438b570b1645422d5533053d4be625))
+* suggest the name of a speaker who sounds like one you named ([#34](https://github.com/lokielse/tmee/issues/34)) ([4bdea5c](https://github.com/lokielse/tmee/commit/4bdea5c445f742f67310d80868d92a65e060c988))
+
+
+### Bug Fixes
+
+* keep default speaker names out of the recent names ([#35](https://github.com/lokielse/tmee/issues/35)) ([7690b2e](https://github.com/lokielse/tmee/commit/7690b2e554342fd808a480cfd537586be922b227))
+
 ## [0.7.0](https://github.com/lokielse/tmee/compare/v0.6.0...v0.7.0) (2026-12-29)
 
 
