@@ -127,31 +127,49 @@ impl Default for SessionDeps {
     }
 }
 
-/// Free space for the disk rules. On macOS the space available for important writes, which counts
-/// APFS purgeable space (the system frees it on demand) unlike `statvfs`; `statvfs` when that
-/// cannot be read and on other platforms.
+/// Free space for the disk rules: what macOS has for important writes and what the file system
+/// has free, whichever is more.
 pub fn disk_free(path: &Path) -> u64 {
     #[cfg(target_os = "macos")]
-    if let Some(n) = tmee_capture::macos::volume_available_bytes(path) {
-        return n;
-    }
-    statvfs_free(path)
-}
-
-/// Free space available to unprivileged users; `u64::MAX` when it cannot be read (never a false alarm).
-fn statvfs_free(path: &Path) -> u64 {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return u64::MAX };
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c` is a valid NUL-terminated path and `st` is a properly sized out parameter.
-    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+    let important = tmee_capture::macos::volume_available_bytes(path);
+    #[cfg(not(target_os = "macos"))]
+    let important = None;
+    let plain = statvfs_free(path);
+    if important.is_none() && plain.is_none() {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         if !LOGGED.swap(true, Ordering::Relaxed) {
             eprintln!("tmee: cannot read free disk space of {}: {}; disk protection is off", path.display(), std::io::Error::last_os_error());
         }
-        return u64::MAX;
     }
-    (st.f_bavail as u64).saturating_mul(st.f_frsize as u64)
+    free_space(important, plain)
+}
+
+/// What a recording can still write, of what macOS says is available for important writes and
+/// what the file system has free.
+///
+/// The first counts APFS purgeable space, which the system frees on demand, so it is the larger
+/// one and the one that matters. But macOS answers 0 where it cannot tell: on volumes that have no
+/// such space, and at times on a busy Mac. Taken alone that 0 stopped the recording as if the disk
+/// were full. A disk that is full has nothing free either way. `u64::MAX` when neither can be
+/// read: never a false alarm.
+fn free_space(important: Option<u64>, plain: Option<u64>) -> u64 {
+    match (important, plain) {
+        (Some(important), Some(plain)) => important.max(plain),
+        (Some(only), None) | (None, Some(only)) => only,
+        (None, None) => u64::MAX,
+    }
+}
+
+/// Free space available to unprivileged users; `None` when it cannot be read.
+fn statvfs_free(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `st` is a properly sized out parameter.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
 
 /// Pause sync, health polling and video checks run at most this often.
@@ -861,5 +879,36 @@ fn monitor(ctx: MonitorCtx) -> MonitorResult {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GB: u64 = 1_000_000_000;
+
+    #[test]
+    fn free_space_is_what_macos_or_the_file_system_has_whichever_is_more() {
+        // Purgeable space counts: the system frees it when a recording needs it.
+        assert_eq!(free_space(Some(120 * GB), Some(80 * GB)), 120 * GB);
+        // macOS could not tell. That is no full disk.
+        assert_eq!(free_space(Some(0), Some(80 * GB)), 80 * GB);
+        // A full disk is full by both.
+        assert_eq!(free_space(Some(GB / 4), Some(GB / 5)), GB / 4);
+        assert_eq!(free_space(Some(0), Some(0)), 0);
+        // One of them is better than none, and none is never an alarm.
+        assert_eq!((free_space(Some(3 * GB), None), free_space(None, Some(2 * GB)), free_space(Some(0), None)), (3 * GB, 2 * GB, 0));
+        assert_eq!(free_space(None, None), u64::MAX);
+    }
+
+    #[test]
+    fn the_file_system_says_what_is_free_where_there_is_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = statvfs_free(dir.path()).expect("readable");
+        assert!(free > 0, "{free}");
+        assert_eq!(statvfs_free(&dir.path().join("missing/nowhere")), None);
+        // A missing folder has no volume to ask: nothing is known, and nothing is stopped for it.
+        assert_eq!(disk_free(&dir.path().join("missing/nowhere")), u64::MAX);
     }
 }
