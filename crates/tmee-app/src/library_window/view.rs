@@ -280,18 +280,11 @@ pub fn set_speech(speech: Speech, cx: &mut App) {
 
 /// The stopped meetings still being encoded or whose live transcript is still being written
 /// (`AppState::finishing_meetings`). Their pages neither transcribe nor translate, and reload when
-/// this changes; those that are saved now are summarized if the user wants that. Cheap to call on
-/// every tick; call it before `reload` after a stop.
+/// this changes; those that are saved now get what the settings want for a new recording
+/// (`meeting_jobs::recorded`). Cheap to call on every tick; call it before `reload` after a stop.
 pub fn set_finishing(meetings: Vec<MeetingId>, lib: &Library, cx: &mut App) {
     for id in meeting_jobs::set_finishing(meetings, cx) {
-        let identify = cx.try_global::<Services>().is_some_and(|s| s.settings.identify_speakers);
-        if identify && meeting_jobs::running(&id, cx).is_none()
-            && lib.segments(&id).is_ok_and(|lines| !lines.is_empty() && lines.iter().all(|s| s.speaker.is_none()))
-        {
-            meeting_jobs::start_review(lib, &id, meeting_jobs::Work::Separating, true, cx);
-        } else {
-            summary_jobs::saved(lib, &id, cx);
-        }
+        meeting_jobs::recorded(lib, &id, cx);
     }
 }
 

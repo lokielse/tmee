@@ -201,7 +201,11 @@ pub(crate) use view::shown_route;
 pub use folder_settings::Speech;
 #[cfg(target_os = "macos")]
 pub use review::default_speaker_name;
+#[cfg(target_os = "macos")]
+pub(crate) use review_models::{first_run_mb as review_download_mb, seems_installed as review_seems_installed};
 pub use view::{CloseWindow, captions_changed, install, open_route, reload, set_finishing, set_live, set_recorder_status, set_services, set_speech, sync_theme};
 
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use meeting_jobs::is_finishing;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use review_models::{files_of as review_files_of, keep_in as keep_review_models_in};

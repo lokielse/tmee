@@ -88,6 +88,16 @@ impl AiSettings {
     }
 }
 
+/// The Whisper that writes a transcript again from the saved audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Whisper {
+    /// Quick, and good with clear speech.
+    Small,
+    /// Large v3 turbo: gets more names, terms and quiet first words right, and takes longer.
+    Turbo,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -102,6 +112,10 @@ pub struct Settings {
     pub hotkey: String,
     /// Meeting reminder notification (Task 11).
     pub reminder_enabled: bool,
+    /// Write the transcript of each new recording again with this model, before its speakers are
+    /// identified and it is summarized. Only a model that is installed does: none is downloaded
+    /// for it.
+    pub refine_after_recording: Option<Whisper>,
     /// Group voices locally before automatic summaries.
     pub identify_speakers: bool,
     /// The one-time permissions explanation was shown.
@@ -135,6 +149,7 @@ impl Default for Settings {
             folder: None,
             hotkey: DEFAULT_HOTKEY.to_owned(),
             reminder_enabled: true,
+            refine_after_recording: None,
             identify_speakers: false,
             permissions_explained: false,
             meeting_language: DEFAULT_MEETING_LANGUAGE.to_owned(),

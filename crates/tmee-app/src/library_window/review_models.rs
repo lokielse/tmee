@@ -15,6 +15,8 @@ use crate::l10n::tr;
 
 /// What cancelled work fails with. Nobody is told: they asked for it.
 pub(super) const CANCELLED: &str = "Cancelled.";
+/// What `prepare` fails with when something is missing that it may not download.
+pub(super) const NOT_INSTALLED: &str = "Not installed.";
 /// Unfinished downloads, kept to be continued.
 const DOWNLOADS: &str = ".downloads";
 /// How often a running program is looked at.
@@ -101,14 +103,7 @@ const EMBEDDING: Asset = Asset {
     members: &[],
 };
 
-/// The Whisper that refines a transcript.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Whisper {
-    /// Quick, and good with clear speech.
-    Small,
-    /// Large v3 turbo: gets more names, terms and quiet first words right, and takes longer.
-    Turbo,
-}
+pub(super) use crate::settings::Whisper;
 
 impl Whisper {
     fn asset(self) -> Asset {
@@ -135,11 +130,12 @@ fn assets(whisper: Option<Whisper>) -> Vec<Asset> {
 }
 
 /// How much a first run of this review downloads, in megabytes.
-pub(super) fn first_run_mb(whisper: Option<Whisper>) -> u64 {
+pub(crate) fn first_run_mb(whisper: Option<Whisper>) -> u64 {
     (assets(whisper).iter().map(|a| a.size).sum::<u64>() + 500_000) / 1_000_000
 }
 
 /// Where the files come from.
+#[derive(Clone)]
 struct Source {
     /// The releases of a repository: a file is at `{base}/{tag}/{name}`.
     base: String,
@@ -155,19 +151,74 @@ impl Source {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Where a test keeps the programs and models instead, and what it downloads them from.
+    static PLACE: std::cell::RefCell<Option<(PathBuf, Source)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// On this thread the programs and models are looked for in `root` from now on, and there is
+/// nowhere to download them from.
+#[cfg(test)]
+pub(crate) fn keep_in(root: &Path) {
+    let nowhere = Source { base: "http://127.0.0.1:9".into(), proto: "=http", retries: 0 };
+    PLACE.with(|p| *p.borrow_mut() = Some((root.to_owned(), nowhere)));
+}
+
+/// The files that a refinement with `whisper` runs with, relative to where they are kept.
+#[cfg(test)]
+pub(crate) fn files_of(whisper: Whisper) -> Vec<String> {
+    let mut files: Vec<String> = RUNTIME.members.iter().map(|(member, _)| format!("{}/{member}", RUNTIME.name)).collect();
+    files.push(VAD.name.into());
+    files.extend(whisper.files());
+    files
+}
+
+/// Where the programs and models are kept, and where they come from.
+fn place() -> Result<(PathBuf, Source), String> {
+    #[cfg(test)]
+    if let Some(place) = PLACE.with(|p| p.borrow().clone()) {
+        return Ok(place);
+    }
+    let home = std::env::var_os("HOME").ok_or(tr("Cannot locate the home directory."))?;
+    Ok((PathBuf::from(home).join("Library/Application Support/Tmee/review-models"), Source::github()))
+}
+
 /// Installs what speaker identification (or, with `whisper`, a refinement with that model) needs
 /// and is not there yet, and returns the folder it is in. `progress` is called while something is
 /// downloaded, and not at all when nothing is missing. Blocks, for minutes on a first run.
-pub(super) fn prepare(whisper: Option<Whisper>, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String> {
+///
+/// Without `download` nothing is fetched: when something is missing or is not what it should be,
+/// this fails with `NOT_INSTALLED` and leaves everything as it is.
+pub(super) fn prepare(whisper: Option<Whisper>, download: bool, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String> {
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return Err(tr("Local review requires Apple silicon.").into());
     }
-    let root = PathBuf::from(std::env::var_os("HOME").ok_or(tr("Cannot locate the home directory."))?).join("Library/Application Support/Tmee/review-models");
-    install(&root, &Source::github(), &assets(whisper), cancel, progress)?;
+    let (root, source) = place()?;
+    install(&root, download.then_some(&source), &assets(whisper), cancel, progress)?;
     Ok(root)
 }
 
-fn install(root: &Path, source: &Source, assets: &[Asset], cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
+/// Whether the files of this review are there. Quick enough to ask while drawing, unlike
+/// `prepare`, which reads all of them to check what is in them.
+pub(crate) fn seems_installed(whisper: Option<Whisper>) -> bool {
+    place().is_ok_and(|(root, _)| assets(whisper).iter().all(|a| a.present(&root)))
+}
+
+/// `source`: where what is missing comes from. `None`: from nowhere, and something missing is
+/// `NOT_INSTALLED`.
+fn install(root: &Path, source: Option<&Source>, assets: &[Asset], cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
+    let Some(source) = source else {
+        // Nothing is made, moved or removed here: not even the folder.
+        let there = assets.iter().all(|a| a.valid(root, cancel));
+        return if cancel.is_cancelled() {
+            Err(CANCELLED.into())
+        } else if there {
+            Ok(())
+        } else {
+            Err(NOT_INSTALLED.into())
+        };
+    };
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
     // A file lock also serializes overlapping app instances and releases on crash.
     let lock = File::options().create(true).append(true).open(root.join(".lock")).map_err(|e| e.to_string())?;
@@ -206,6 +257,12 @@ fn install(root: &Path, source: &Source, assets: &[Asset], cancel: &Cancel, prog
 }
 
 impl Asset {
+    /// The files are there, whatever is in them.
+    fn present(&self, root: &Path) -> bool {
+        let path = root.join(self.name);
+        if self.members.is_empty() { path.is_file() } else { self.members.iter().all(|(member, _)| path.join(member).is_file()) }
+    }
+
     fn valid(&self, root: &Path, cancel: &Cancel) -> bool {
         let path = root.join(self.name);
         if self.members.is_empty() { verify(&path, self.sha256, cancel).is_ok() } else { self.members.iter().all(|(member, hash)| verify(&path.join(member), hash, cancel).is_ok()) }
@@ -345,6 +402,8 @@ mod tests {
         files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
         /// Where in a file each request started.
         asked_from: Arc<Mutex<Vec<u64>>>,
+        /// How many requests there were, also for what it does not have.
+        asked: Arc<AtomicU64>,
         /// No file is sent further than this.
         limit: Arc<AtomicU64>,
         /// At the limit: wait instead of hanging up.
@@ -361,13 +420,16 @@ mod tests {
                 source: Source { base, proto: "=http", retries: 0 },
                 files: Arc::default(),
                 asked_from: Arc::default(),
+                asked: Arc::default(),
                 limit: Arc::new(AtomicU64::new(u64::MAX)),
                 hold: Arc::default(),
                 ranges: Arc::new(AtomicBool::new(true)),
             };
             let (files, asked_from, limit, hold, ranges) = (s.files.clone(), s.asked_from.clone(), s.limit.clone(), s.hold.clone(), s.ranges.clone());
+            let asked = s.asked.clone();
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
+                    asked.fetch_add(1, Ordering::SeqCst);
                     let (files, asked_from, limit, hold, ranges) = (files.clone(), asked_from.clone(), limit.clone(), hold.clone(), ranges.clone());
                     std::thread::spawn(move || {
                         let _ = serve(stream, &files, &asked_from, &limit, &hold, &ranges);
@@ -450,7 +512,7 @@ mod tests {
     /// Installs and returns what was reported on the way.
     fn installed(root: &Path, server: &Server, assets: &[Asset]) -> (Result<(), String>, Vec<Progress>) {
         let mut seen = Vec::new();
-        let result = install(root, &server.source, assets, &Cancel::default(), &mut |p| seen.push(p));
+        let result = install(root, Some(&server.source), assets, &Cancel::default(), &mut |p| seen.push(p));
         (result, seen)
     }
 
@@ -501,7 +563,7 @@ mod tests {
         let cancel = Cancel::default();
         let reached = Arc::new(AtomicU64::new(0));
         let result = std::thread::scope(|s| {
-            let job = s.spawn(|| install(dir.path(), &server.source, &assets, &cancel, &mut |p| reached.store(p.done, Ordering::SeqCst)));
+            let job = s.spawn(|| install(dir.path(), Some(&server.source), &assets, &cancel, &mut |p| reached.store(p.done, Ordering::SeqCst)));
             let started = Instant::now();
             while reached.load(Ordering::SeqCst) < 100_000 {
                 assert!(started.elapsed() < Duration::from_secs(20), "the download never got to where the server stops");
@@ -601,6 +663,76 @@ mod tests {
     }
 
     #[test]
+    fn without_a_download_what_is_missing_stays_missing() {
+        let (server, dir) = (Server::start(), tempfile::tempdir().unwrap());
+        let (small, big) = (bytes(3_000), bytes(20_000));
+        let assets = [server.file("small.onnx", &small), server.file("big.onnx", &big)];
+        let root = dir.path().join("models");
+        let offline = |cancel: &Cancel| {
+            let mut seen = Vec::new();
+            let result = install(&root, None, &assets, cancel, &mut |p| seen.push(p));
+            (result, seen)
+        };
+        assert_eq!(offline(&Cancel::default()), (Err(NOT_INSTALLED.to_owned()), Vec::new()));
+        assert!(!root.exists(), "not even its folder is made");
+        // One of the two is not enough.
+        assert_eq!(installed(&root, &server, &assets[..1]).0, Ok(()));
+        assert_eq!(offline(&Cancel::default()).0, Err(NOT_INSTALLED.to_owned()));
+        assert_eq!(installed(&root, &server, &assets).0, Ok(()));
+        let asked = server.asked_from().len();
+        assert_eq!(offline(&Cancel::default()), (Ok(()), Vec::new()));
+        // A file that is not what it should be is missing as well, and is left alone.
+        fs::write(root.join("big.onnx"), vec![7; 20_000]).unwrap();
+        assert_eq!(offline(&Cancel::default()).0, Err(NOT_INSTALLED.to_owned()));
+        assert_eq!(fs::read(root.join("big.onnx")).unwrap(), vec![7; 20_000]);
+        assert!(!root.join(DOWNLOADS).exists() && !root.join(".install").exists());
+        assert_eq!(server.asked_from().len(), asked, "the server was never asked");
+        // Stopped while it looked: that is what it says.
+        let cancel = Cancel::default();
+        cancel.cancel();
+        assert_eq!(offline(&cancel).0, Err(CANCELLED.to_owned()));
+    }
+
+    #[test]
+    fn a_review_seems_installed_when_all_its_files_are_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("review-models");
+        keep_in(&root);
+        assert!(!seems_installed(Some(Whisper::Small)) && !seems_installed(None));
+        for (i, file) in files_of(Whisper::Small).iter().enumerate() {
+            assert!(!seems_installed(Some(Whisper::Small)), "{file} is still missing");
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            // Whatever is in them: `prepare` is what reads them.
+            fs::write(&path, [i as u8]).unwrap();
+        }
+        assert!(seems_installed(Some(Whisper::Small)));
+        assert!(!seems_installed(Some(Whisper::Turbo)) && !seems_installed(None), "other reviews have other files");
+        // A folder where a file should be is no file.
+        fs::remove_file(root.join(VAD.name)).unwrap();
+        fs::create_dir(root.join(VAD.name)).unwrap();
+        assert!(!seems_installed(Some(Whisper::Small)));
+    }
+
+    /// The whole way from `prepare`: what may not download does not get as far as a server.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn preparing_without_a_download_fetches_nothing() {
+        let (server, dir) = (Server::start(), tempfile::tempdir().unwrap());
+        let root = dir.path().join("review-models");
+        PLACE.with(|p| *p.borrow_mut() = Some((root.clone(), server.source.clone())));
+        for whisper in [Some(Whisper::Small), Some(Whisper::Turbo), None] {
+            let result = prepare(whisper, false, &Cancel::default(), &mut |_| panic!("nothing is downloaded"));
+            assert_eq!(result, Err(NOT_INSTALLED.to_owned()));
+        }
+        assert!(!root.exists() && server.asked.load(Ordering::SeqCst) == 0, "nothing was made and nobody was asked");
+        // With a download it asks this server, which has nothing of it.
+        let error = prepare(Some(Whisper::Small), true, &Cancel::default(), &mut |_| {}).unwrap_err();
+        assert!(error.starts_with(&format!("Could not install {}: ", RUNTIME.name)), "{error}");
+        assert!(server.asked.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
     fn a_first_run_downloads_what_its_review_needs() {
         let names = |whisper| assets(whisper).iter().map(|a| a.name).collect::<Vec<_>>();
         assert_eq!(names(None), [RUNTIME.name, EMBEDDING.name, SEGMENTATION.name]);
@@ -632,7 +764,7 @@ mod tests {
     #[test]
     #[ignore = "downloads ~600 MB from GitHub; run with an isolated HOME"]
     fn installs_whisper_turbo() {
-        let root = prepare(Some(Whisper::Turbo), &Cancel::default(), &mut |_| {}).unwrap();
+        let root = prepare(Some(Whisper::Turbo), true, &Cancel::default(), &mut |_| {}).unwrap();
         for file in Whisper::Turbo.files() {
             assert!(root.join(file).is_file());
         }
@@ -642,7 +774,7 @@ mod tests {
     #[ignore = "downloads ~700 MB from GitHub; run with an isolated HOME"]
     fn installs_both_pipelines_and_reuses_runtime() {
         use std::os::unix::fs::MetadataExt;
-        let quiet = |whisper| prepare(whisper, &Cancel::default(), &mut |_| {});
+        let quiet = |whisper| prepare(whisper, true, &Cancel::default(), &mut |_| {});
         let root = quiet(None).unwrap();
         let runtime = root.join(RUNTIME.name).join(RUNTIME.members[0].0);
         let inode = fs::metadata(&runtime).unwrap().ino();

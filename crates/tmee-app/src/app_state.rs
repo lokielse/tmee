@@ -44,7 +44,7 @@ use tmee_store::{Folder, Library};
 
 use crate::ai::Ai;
 use crate::l10n::tr;
-use crate::settings::{AiSettings, CaptureTargetRef, Settings, StartView};
+use crate::settings::{AiSettings, CaptureTargetRef, Settings, StartView, Whisper};
 use crate::translation;
 
 #[derive(Debug, thiserror::Error)]
@@ -300,6 +300,11 @@ impl AppState {
 
     pub fn set_identify_speakers(&mut self, on: bool) -> Result<()> {
         self.update(|s| s.identify_speakers = on)
+    }
+
+    /// `None`: new recordings keep their live transcript.
+    pub fn set_refine_after_recording(&mut self, model: Option<Whisper>) -> Result<()> {
+        self.update(|s| s.refine_after_recording = model)
     }
 
     pub fn set_reminder_enabled(&mut self, on: bool) -> Result<()> {

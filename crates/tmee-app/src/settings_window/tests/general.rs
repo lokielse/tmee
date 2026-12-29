@@ -6,13 +6,13 @@ use std::rc::Rc;
 use gpui_kit::{KeyBinding, Modifiers, TestAppContext, VisualTestContext, actions};
 use tmee_capture::macos::speech::{LangStatus, LanguageOption};
 
-use super::super::general::app_language_name;
+use super::super::general::{app_language_name, refine_hint};
 use super::super::{Now, Tab, capturing_shortcut, install, open, set_now, set_updates};
-use super::{T, deps, window_at};
+use super::{T, deps, pick, window_at};
 use crate::ai::test_support::FakeAi;
 use crate::l10n::Language;
 use crate::menu_action::MenuAction;
-use crate::settings::{DEFAULT_HOTKEY, Settings, StartView};
+use crate::settings::{DEFAULT_HOTKEY, Settings, StartView, Whisper};
 use crate::shortcut::NEEDS_MODIFIER;
 use crate::updates::{UNREACHABLE, Updates, Version};
 
@@ -50,6 +50,62 @@ fn switches_change_what_the_next_recording_starts_with(cx: &mut TestAppContext) 
 
     view.update(cx, |v, cx| v.set_start_view(StartView::MenuBarOnly, cx));
     assert_eq!(saved(&t, cx).start_view, StartView::MenuBarOnly);
+}
+
+#[gpui_kit::test]
+fn the_model_that_refines_new_recordings_is_picked_from_a_menu(cx: &mut TestAppContext) {
+    let (t, _view, cx) = window_at(cx, FakeAi::default(), Tab::General);
+    assert_eq!(saved(&t, cx).refine_after_recording, None);
+    // Off, then the models, the more accurate one first.
+    pick("refine-after-recording", 2, cx);
+    assert_eq!(saved(&t, cx).refine_after_recording, Some(Whisper::Turbo));
+    pick("refine-after-recording", 3, cx);
+    assert_eq!(saved(&t, cx).refine_after_recording, Some(Whisper::Small));
+    pick("refine-after-recording", 1, cx);
+    assert_eq!(saved(&t, cx).refine_after_recording, None);
+    // Settings written before there was such a choice.
+    let old: Settings = serde_json::from_str(r#"{"identify_speakers":true}"#).unwrap();
+    assert_eq!((old.refine_after_recording, old.identify_speakers), (None, true));
+    let kept: Settings = serde_json::from_str(r#"{"refine_after_recording":"turbo"}"#).unwrap();
+    assert_eq!(kept.refine_after_recording, Some(Whisper::Turbo));
+}
+
+#[gpui_kit::test]
+fn a_chosen_model_that_is_not_on_this_mac_is_pointed_out(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("review-models");
+    crate::library_window::keep_review_models_in(&root);
+    let (t, _view, cx) = window_at(cx, FakeAi::default(), Tab::General);
+    let missing = |cx: &mut VisualTestContext| cx.debug_bounds("refine-model-missing").is_some();
+    assert!(!missing(cx), "nothing is chosen, so nothing is missing");
+    pick("refine-after-recording", 3, cx);
+    assert!(missing(cx));
+    for file in crate::library_window::review_files_of(Whisper::Small) {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+    }
+    // Chosen again, the page is drawn again: it is here now. The other model is not.
+    pick("refine-after-recording", 3, cx);
+    assert!(!missing(cx) && saved(&t, cx).refine_after_recording == Some(Whisper::Small));
+    pick("refine-after-recording", 2, cx);
+    assert!(missing(cx) && saved(&t, cx).refine_after_recording == Some(Whisper::Turbo));
+    pick("refine-after-recording", 1, cx);
+    assert!(!missing(cx));
+}
+
+#[test]
+fn the_refinement_says_what_it_does_and_what_it_still_needs() {
+    assert!(refine_hint(None, true).starts_with("With a model, each new recording is transcribed again on this Mac"));
+    assert_eq!(refine_hint(None, false), refine_hint(None, true));
+    assert_eq!(refine_hint(Some(Whisper::Small), true), "Each new recording is transcribed again on this Mac with Whisper Small. That takes a while, and replaces the live transcript.");
+    // Not there yet: it is not fetched by itself, and this is how to get it.
+    let missing = refine_hint(Some(Whisper::Turbo), false);
+    assert_eq!(
+        missing,
+        "Whisper Turbo is not on this Mac yet, and Tmee does not download it by itself. Choose Refine with Whisper Turbo once in the Review menu of a meeting (595 MB); new recordings are refined from then on."
+    );
+    assert!(refine_hint(Some(Whisper::Small), false).contains("Choose Refine with Whisper Small once") && refine_hint(Some(Whisper::Small), false).contains("(670 MB)"));
 }
 
 #[gpui_kit::test]
