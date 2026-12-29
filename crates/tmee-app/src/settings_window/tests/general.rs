@@ -6,12 +6,13 @@ use std::rc::Rc;
 use gpui_kit::{KeyBinding, Modifiers, TestAppContext, VisualTestContext, actions};
 use tmee_capture::macos::speech::{LangStatus, LanguageOption};
 
-use super::super::{Now, Tab, capturing_shortcut, install, open, set_now};
+use super::super::{Now, Tab, capturing_shortcut, install, open, set_now, set_updates};
 use super::{T, deps, window_at};
 use crate::ai::test_support::FakeAi;
 use crate::menu_action::MenuAction;
 use crate::settings::{DEFAULT_HOTKEY, Settings, StartView};
 use crate::shortcut::NEEDS_MODIFIER;
+use crate::updates::{UNREACHABLE, Updates, Version};
 
 actions!(settings_general_tests, [Bound]);
 
@@ -195,4 +196,34 @@ fn a_shortcut_macos_refused_is_pointed_out(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let (text, warn) = view.read_with(cx, |v, cx| v.shortcut_note(cx)).unwrap();
     assert!(warn && text.contains("⌃⌥⌘R"), "{text}");
+}
+
+#[gpui_kit::test]
+fn updates_are_checked_for_when_asked_and_downloaded_from_their_page(cx: &mut TestAppContext) {
+    let (t, _view, cx) = window_at(cx, FakeAi::default(), Tab::General);
+    assert!(saved(&t, cx).check_for_updates, "until it is turned off");
+    click("check-for-updates", cx);
+    assert!(!saved(&t, cx).check_for_updates);
+    click("check-for-updates", cx);
+    assert!(saved(&t, cx).check_for_updates);
+
+    // The app asks GitHub, also while the daily check is off.
+    assert!(cx.debug_bounds("download-update").is_none(), "nothing is known yet");
+    click("check-updates", cx);
+    assert_eq!(t.actions.try_iter().collect::<Vec<_>>(), [MenuAction::CheckForUpdates]);
+    cx.update(|_, cx| set_updates(&Updates { checking: true, ..Updates::default() }, cx));
+    cx.run_until_parked();
+    click("check-updates", cx);
+    assert!(t.actions.try_recv().is_err(), "one check at a time");
+
+    let new = Version { major: 99, minor: 1, patch: 0 };
+    cx.update(|_, cx| set_updates(&Updates { checking: false, available: Some(new), last: Some(Err(UNREACHABLE.into())) }, cx));
+    cx.run_until_parked();
+    assert_eq!(cx.opened_url(), None, "Tmee opens and installs nothing by itself");
+    click("download-update", cx);
+    assert_eq!(cx.opened_url().as_deref(), Some("https://github.com/lokielse/tmee/releases/tag/v99.1.0"));
+
+    cx.update(|_, cx| set_updates(&Updates { checking: false, available: None, last: Some(Ok(())) }, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("download-update").is_none(), "the window follows what the app finds out");
 }

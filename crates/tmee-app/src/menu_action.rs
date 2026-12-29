@@ -35,6 +35,10 @@ pub enum MenuAction {
     ShowPermissions,
     /// General choices, AI providers and summary templates.
     ShowSettings,
+    /// Ask now whether there is a newer Tmee.
+    CheckForUpdates,
+    /// The page of the newer version that was found, in the browser.
+    ShowUpdate,
     /// The main window as it was last shown.
     OpenLibrary,
     Quit,

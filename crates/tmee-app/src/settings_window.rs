@@ -34,6 +34,7 @@ use crate::library_window::sync_theme;
 use crate::menu_action::MenuAction;
 use crate::menu_model::Lists;
 use crate::settings::AiSettings;
+use crate::updates::Updates;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -111,6 +112,15 @@ impl Now {
 pub fn set_now(now: Now, cx: &mut App) {
     if cx.try_global::<Now>() != Some(&now) {
         cx.set_global(now);
+    }
+}
+
+impl Global for Updates {}
+
+/// What the app knows about updates. Cheap to call on every tick, as `set_now`.
+pub fn set_updates(updates: &Updates, cx: &mut App) {
+    if cx.try_global::<Updates>() != Some(updates) {
+        cx.set_global(updates.clone());
     }
 }
 
@@ -249,6 +259,7 @@ impl SettingsView {
             }),
             cx.observe(&state, |_, _, cx| cx.notify()),
             cx.observe_global::<Now>(|_, cx| cx.notify()),
+            cx.observe_global::<Updates>(|_, cx| cx.notify()),
             // In another app, the keys are not Tmee's to take.
             cx.observe_window_activation(window, |v, window, cx| {
                 if !window.is_window_active() {

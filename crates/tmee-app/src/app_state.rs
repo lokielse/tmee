@@ -275,6 +275,15 @@ impl AppState {
         self.update(|s| s.reminder_enabled = on)
     }
 
+    pub fn set_check_for_updates(&mut self, on: bool) -> Result<()> {
+        self.update(|s| s.check_for_updates = on)
+    }
+
+    /// A notification told about this version: it is not told again.
+    pub fn mark_update_notified(&mut self, version: String) -> Result<()> {
+        self.update(|s| s.update_notified = Some(version))
+    }
+
     pub fn mark_permissions_explained(&mut self) -> Result<()> {
         self.update(|s| s.permissions_explained = true)
     }

@@ -45,7 +45,9 @@ Tmee needs macOS 26 or later on a Mac with Apple Silicon.
    Privacy & Security, scroll down and click "Open Anyway".
 3. Look for the icon in the menu bar; Tmee has no Dock icon while its windows are closed.
 
-To update, quit Tmee and replace it with the new version. Your recordings are kept.
+To update, quit Tmee and replace it with the new version. Your recordings are kept. Tmee tells you
+when there is one: in its menu, in Settings → General and with one notification that opens the
+release's page. It downloads and installs nothing by itself.
 
 ## Usage
 
@@ -164,6 +166,9 @@ summaries unless you choose another one for them. Tmee never switches to another
 A provider you chose for translation gets every sentence of a recording as it is said, with the
 folder's brief and glossary and the four sentences before it with their translations. It gets
 nothing while translation is off, or while macOS translates.
+
+Once a day Tmee asks GitHub which version of Tmee is the newest. The request says nothing about you,
+your Mac or your meetings. Turn it off with **Check for updates automatically** in Settings → General.
 
 API keys are kept in the macOS Keychain. If you build Tmee yourself, macOS may ask for access to them
 again after each build, because the app's signature changes.
