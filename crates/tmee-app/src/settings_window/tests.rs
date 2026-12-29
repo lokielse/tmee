@@ -1,5 +1,8 @@
-use std::sync::Arc;
+mod general;
 
+use std::sync::{Arc, Mutex};
+
+use crossbeam_channel::{Receiver, unbounded};
 use gpui_kit::component::Root;
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use tmee_ai::cli::{AgentId, CliConfig, SignIn};
@@ -14,6 +17,8 @@ use super::{Deps, Page, SettingsView, Tab, install, open};
 use crate::ai::test_support::{FakeAi, ai, installed};
 use crate::app_state::{AppDeps, AppState, MicDevice, SourceFactory};
 use crate::library_window::test_support::Engines;
+use crate::menu_action::MenuAction;
+use crate::menu_model::Lists;
 use crate::settings::{AiSettings, CaptureTargetRef, Settings};
 
 struct NoSources;
@@ -37,6 +42,8 @@ struct T {
     dir: tempfile::TempDir,
     backend: Arc<FakeAi>,
     deps: Deps,
+    /// What the window asked the app to do.
+    actions: Receiver<MenuAction>,
 }
 
 fn deps(cx: &mut TestAppContext, backend: FakeAi) -> T {
@@ -52,17 +59,22 @@ fn deps(cx: &mut TestAppContext, backend: FakeAi) -> T {
             live: Arc::new(Engines::default()),
         })
     });
-    let deps = Deps { state, ai: ai(&backend) };
-    T { dir, backend, deps }
+    let (tx, actions) = unbounded();
+    let deps = Deps { state, ai: ai(&backend), lists: Arc::new(Mutex::new(Lists::default())), actions: tx };
+    T { dir, backend, deps, actions }
 }
 
 fn window(cx: &mut TestAppContext, backend: FakeAi) -> (T, Entity<SettingsView>, &mut VisualTestContext) {
+    window_at(cx, backend, Tab::Ai)
+}
+
+fn window_at(cx: &mut TestAppContext, backend: FakeAi, tab: Tab) -> (T, Entity<SettingsView>, &mut VisualTestContext) {
     cx.update(gpui_kit::init);
     let t = deps(cx, backend);
     let d = t.deps.clone();
     let mut view = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let v = cx.new(|cx| SettingsView::new(d, Tab::Ai, window, cx));
+        let v = cx.new(|cx| SettingsView::new(d, tab, window, cx));
         view = Some(v.clone());
         Root::new(v, window, cx)
     });
@@ -348,7 +360,7 @@ fn opening_twice_keeps_one_window(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let t = deps(cx, FakeAi::default());
     cx.update(|cx| {
-        install(t.deps.state.clone(), t.deps.ai.clone(), cx);
+        install(t.deps.clone(), cx);
         open(Tab::Ai, cx);
         open(Tab::Templates, cx);
     });

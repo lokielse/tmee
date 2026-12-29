@@ -293,6 +293,12 @@ impl AppState {
         self.update(|s| s.start_view = view)
     }
 
+    /// The global start/stop shortcut as `shortcut::from_keystroke` writes it. The app registers
+    /// it once it sees the change.
+    pub fn set_hotkey(&mut self, spec: String) -> Result<()> {
+        self.update(|s| s.hotkey = spec)
+    }
+
     pub fn set_captions_bounds(&mut self, bounds: Option<[f32; 4]>) -> Result<()> {
         self.update(|s| s.captions_bounds = bounds)
     }

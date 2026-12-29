@@ -33,13 +33,14 @@ pub enum MenuAction {
     SetReminder(bool),
     SetIdentifySpeakers(bool),
     ShowPermissions,
-    /// AI providers and summary templates.
+    /// General choices, AI providers and summary templates.
     ShowSettings,
     /// The main window as it was last shown.
     OpenLibrary,
     Quit,
     /// Quit without waiting for finalization (offered while waiting).
     QuitNow,
-    /// The menu is about to open: refresh the device, target and language lists.
+    /// The menu or the settings window is about to open: refresh the device, target and
+    /// language lists.
     Opened,
 }

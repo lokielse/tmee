@@ -32,8 +32,6 @@ pub struct Notice {
 
 pub struct LiveUi {
     state: Entity<AppState>,
-    /// The start/stop shortcut the main window shows, e.g. "⌃⌥⌘R".
-    shortcut: String,
     /// Buttons inside windows send actions: GPUI cannot update a window that is dispatching.
     actions: Sender<MenuAction>,
     /// Of the current recording, or the last one; each recording gets its own.
@@ -46,11 +44,10 @@ pub struct LiveUi {
 }
 
 impl LiveUi {
-    pub fn new(state: Entity<AppState>, shortcut: String, actions: Sender<MenuAction>, cx: &mut App) -> Self {
+    pub fn new(state: Entity<AppState>, actions: Sender<MenuAction>, cx: &mut App) -> Self {
         let preset = state.read(cx).settings().preset;
         LiveUi {
             state,
-            shortcut,
             actions,
             transcript: cx.new(|_| TranscriptModel::new(preset)),
             meeting: None,
@@ -184,7 +181,7 @@ impl LiveUi {
     /// Opens the main window, or brings it to the front; `None`: on its last route.
     pub fn open_main(&self, route: Option<Route>, cx: &mut App) {
         let lib = self.state.read(cx).library().clone();
-        library_window::open_route(lib, self.shortcut.clone(), route, None, cx);
+        library_window::open_route(lib, route, None, cx);
     }
 
     /// The main window, on the live view while recording.
@@ -278,7 +275,7 @@ mod tests {
             let state = cx.new(|_| AppState::new(deps));
             state.update(cx, |s, _| s.set_start_view(view)).unwrap();
             let (tx, actions) = unbounded();
-            let ui = LiveUi::new(state.clone(), String::new(), tx, cx);
+            let ui = LiveUi::new(state.clone(), tx, cx);
             Env { _dir: dir, state, ui, _actions: actions }
         })
     }

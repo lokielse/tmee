@@ -1,15 +1,18 @@
-//! The settings window: AI providers, and summary templates.
+//! The settings window: general choices, AI providers, and summary templates.
 //!
 //! The AI tab keeps the two modes apart: subscriptions (CLI agents signed in with a plan) and API
 //! keys. What an agent reports, model lists and tests run in the background; keys go straight to
 //! the Keychain and are never read back into a field.
 
+mod general;
 mod providers;
 mod templates;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
+use crossbeam_channel::Sender;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -27,19 +30,38 @@ use self::templates::TemplateEditor;
 use crate::ai::Ai;
 use crate::app_state::AppState;
 use crate::library_window::sync_theme;
+use crate::menu_action::MenuAction;
+use crate::menu_model::Lists;
 use crate::settings::AiSettings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
+    General,
     Ai,
     Templates,
 }
 
+impl Tab {
+    const ALL: [Tab; 3] = [Tab::General, Tab::Ai, Tab::Templates];
+
+    fn title(self) -> &'static str {
+        match self {
+            Tab::General => "General",
+            Tab::Ai => "AI",
+            Tab::Templates => "Templates",
+        }
+    }
+}
+
 /// What the window works on; `install` sets it once at launch.
 #[derive(Clone)]
-struct Deps {
-    state: Entity<AppState>,
-    ai: Ai,
+pub struct Deps {
+    pub state: Entity<AppState>,
+    pub ai: Ai,
+    /// The languages macOS offers, as the status item menu lists them.
+    pub lists: Arc<Mutex<Lists>>,
+    /// What the app does for the window: fresh `lists`, and a new language's speech model.
+    pub actions: Sender<MenuAction>,
 }
 
 impl Global for Deps {}
@@ -47,8 +69,41 @@ impl Global for Deps {}
 /// The choice of the provider that answers questions while none is chosen for that.
 const SAME_AS_SUMMARIES: &str = "Same as summaries";
 
-pub fn install(state: Entity<AppState>, ai: Ai, cx: &mut App) {
-    cx.set_global(Deps { state, ai });
+pub fn install(deps: Deps, cx: &mut App) {
+    cx.set_global(deps);
+}
+
+/// What the app tells the settings about this moment.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Now {
+    /// A recording runs: what it started with waits for its end.
+    pub recording: bool,
+    /// macOS did not let Tmee have the saved shortcut.
+    pub shortcut_unavailable: bool,
+}
+
+impl Global for Now {}
+
+impl Now {
+    fn get(cx: &App) -> Now {
+        cx.try_global::<Now>().copied().unwrap_or_default()
+    }
+}
+
+/// Cheap to call on every tick: the window redraws only when something changed.
+pub fn set_now(now: Now, cx: &mut App) {
+    if cx.try_global::<Now>() != Some(&now) {
+        cx.set_global(now);
+    }
+}
+
+/// The open window waits for a key press as the new shortcut. The saved one must be off until
+/// then: pressing it again would start a recording instead of reaching the window.
+pub fn capturing_shortcut(cx: &App) -> bool {
+    WINDOW.with(|w| match &*w.borrow() {
+        Slot::Open(_, view) => view.upgrade().is_some_and(|v| v.read(cx).capturing()),
+        _ => false,
+    })
 }
 
 enum Slot {
@@ -65,6 +120,7 @@ thread_local! {
 /// Opens the settings at `tab`, or brings the open window to the front.
 pub fn open(tab: Tab, cx: &mut App) {
     let Some(deps) = cx.try_global::<Deps>().cloned() else { return };
+    let _ = deps.actions.send(MenuAction::Opened);
     let current = WINDOW.with(|w| match &mut *w.borrow_mut() {
         Slot::Opening(t) => {
             *t = tab;
@@ -133,8 +189,14 @@ pub struct SettingsView {
     state: Entity<AppState>,
     ai: Ai,
     lib: Library,
+    lists: Arc<Mutex<Lists>>,
+    actions: Sender<MenuAction>,
     tab: Tab,
     page: Page,
+    /// Takes every key press of the window while it waits for a new shortcut.
+    capture: Option<Subscription>,
+    /// Why the last key press could not be the shortcut.
+    shortcut_error: Option<&'static str>,
     user_name: Entity<InputState>,
     /// What each agent reported; `None` while it is asked.
     agents: HashMap<AgentId, Option<AgentStatus>>,
@@ -144,7 +206,7 @@ pub struct SettingsView {
 
 impl SettingsView {
     fn new(deps: Deps, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let Deps { state, ai } = deps;
+        let Deps { state, ai, lists, actions } = deps;
         let (lib, name) = {
             let s = state.read(cx);
             (s.library().clone(), s.settings().ai.user_name.clone().unwrap_or_default())
@@ -158,9 +220,30 @@ impl SettingsView {
                 }
             }),
             cx.observe(&state, |_, _, cx| cx.notify()),
+            cx.observe_global::<Now>(|_, cx| cx.notify()),
+            // In another app, the keys are not Tmee's to take.
+            cx.observe_window_activation(window, |v, window, cx| {
+                if !window.is_window_active() {
+                    v.stop_capture(cx);
+                }
+            }),
             window.observe_window_appearance(sync_theme),
         ];
-        let mut v = SettingsView { state, ai, lib, tab, page: Page::List, user_name, agents: HashMap::new(), error: None, _subscriptions: subscriptions };
+        let mut v = SettingsView {
+            state,
+            ai,
+            lib,
+            lists,
+            actions,
+            tab,
+            page: Page::List,
+            capture: None,
+            shortcut_error: None,
+            user_name,
+            agents: HashMap::new(),
+            error: None,
+            _subscriptions: subscriptions,
+        };
         v.check_agents(cx);
         v
     }
@@ -168,9 +251,20 @@ impl SettingsView {
     /// Goes to a tab, unless something is being edited.
     fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if matches!(self.page, Page::List) {
+            self.stop_capture(cx);
             self.tab = tab;
             cx.notify();
         }
+    }
+
+    /// Changes the settings and saves them.
+    fn apply(&mut self, f: impl FnOnce(&mut AppState) -> crate::app_state::Result<()>, cx: &mut Context<Self>) {
+        let saved = self.state.update(cx, |s, cx| {
+            cx.notify();
+            f(s)
+        });
+        self.error = saved.err().map(|e| e.to_string().into());
+        cx.notify();
     }
 
     fn settings<'a>(&self, cx: &'a App) -> &'a AiSettings {
@@ -181,12 +275,7 @@ impl SettingsView {
     fn change(&mut self, f: impl FnOnce(&mut AiSettings), cx: &mut Context<Self>) {
         let mut ai = self.settings(cx).clone();
         f(&mut ai);
-        let saved = self.state.update(cx, |s, cx| {
-            cx.notify();
-            s.set_ai(ai)
-        });
-        self.error = saved.err().map(|e| e.to_string().into());
-        cx.notify();
+        self.apply(|s| s.set_ai(ai), cx);
     }
 
     // ---- agents ----
@@ -515,15 +604,16 @@ impl Render for SettingsView {
             Page::Template { editor, .. } => editor.clone().into_any_element(),
             Page::List => {
                 let list = match self.tab {
+                    Tab::General => self.general_tab(cx),
                     Tab::Ai => self.ai_tab(cx),
                     Tab::Templates => self.templates_tab(cx),
                 };
                 let tabs = TabBar::new("settings-tabs")
                     .segmented()
                     .small()
-                    .selected_index(if self.tab == Tab::Ai { 0 } else { 1 })
-                    .children(["AI", "Templates"])
-                    .on_click(cx.listener(|v, ix: &usize, _, cx| v.show(if *ix == 0 { Tab::Ai } else { Tab::Templates }, cx)));
+                    .selected_index(Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0))
+                    .children(Tab::ALL.map(Tab::title))
+                    .on_click(cx.listener(|v, ix: &usize, _, cx| v.show(Tab::ALL[(*ix).min(Tab::ALL.len() - 1)], cx)));
                 div()
                     .size_full()
                     .flex()

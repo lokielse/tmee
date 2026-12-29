@@ -75,6 +75,9 @@ Languages apply to the next recording:
 - **Live Transcript** turns transcribing while recording off; you can still transcribe a meeting
   later from its page.
 
+The same choices are in Settings (⌘,) → General, with the reminder to record and where the
+recordings are kept. Click the shortcut there and press other keys to change ⌃⌥⌘R.
+
 ## Review a recording
 
 Use **Search** in the sidebar to find words or phrases in the original transcript or translation

@@ -114,6 +114,11 @@ impl Library {
         self.inbox.clone()
     }
 
+    /// The folder the audio and video files of all meetings are in.
+    pub fn media_root(&self) -> &Path {
+        &self.media_root
+    }
+
     fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }

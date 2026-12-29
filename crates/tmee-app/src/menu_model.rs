@@ -3,6 +3,20 @@
 use objc2::AnyThread as _;
 use objc2_foundation::{NSLocale, NSString};
 use tmee_capture::macos::speech::{LangStatus, LanguageOption};
+use tmee_capture::macos::{CaptureTarget, InputDevice};
+
+/// What the menus and the settings list, refreshed off the main thread: listing windows and
+/// languages can block.
+#[derive(Default)]
+pub struct Lists {
+    pub devices: Vec<InputDevice>,
+    pub targets: Vec<CaptureTarget>,
+    /// Speech languages; `None` until loaded.
+    pub speech: Option<Vec<LanguageOption>>,
+    /// The meeting language these translation languages are for, and the languages; `None` until
+    /// loaded.
+    pub translation: Option<(String, Vec<LanguageOption>)>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LangItem {
