@@ -106,6 +106,10 @@ or 670 MB for refinement (Silero VAD and Whisper). Tmee verifies SHA-256 checksu
 files in `~/Library/Application Support/Tmee/review-models`. Processing works offline after setup.
 These downloads are optional. Recordings stay on your Mac.
 
+The meeting's page shows how far a download is. **Cancel** stops it, and the next run continues
+where it stopped instead of starting over. Identification and refinement can be cancelled while they
+run as well; the transcript then stays as it was.
+
 ## Summaries
 
 A meeting's page has a summary next to the transcript: decisions, your tasks, others' tasks and open

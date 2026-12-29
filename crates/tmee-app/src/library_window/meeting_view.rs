@@ -30,8 +30,10 @@ use tmee_store::{Library, Meeting};
 use super::export;
 use super::live_view::{LiveView, line_row};
 use super::meeting_jobs::{
-    About, Finishing, Jobs, Note, Services, Work, clear_translation_note, is_finishing, note, running, start_transcription, start_translation, wants_translation,
+    About, Downloads, Finishing, Jobs, Note, Services, Work, can_cancel, clear_translation_note, downloading, is_finishing, note, running, start_transcription, start_translation,
+    wants_translation,
 };
+use super::review_models::Progress;
 use super::ask_panel::AskPanel;
 use super::cited_text::PlayFrom;
 use super::summary_panel::SummaryPanel;
@@ -203,6 +205,11 @@ fn work_label(work: Work) -> &'static str {
     }
 }
 
+/// "Downloading models… 120 of 670 MB"
+fn download_label(p: Progress) -> String {
+    format!("Downloading models… {} of {} MB", p.done / 1_000_000, (p.total + 500_000) / 1_000_000)
+}
+
 /// The back button was clicked.
 pub(super) struct Back;
 
@@ -258,7 +265,7 @@ pub(super) struct MeetingView {
     /// Missing translations were asked for since the page opened.
     translated: bool,
     /// Jobs, finishing meetings and settings.
-    _globals: [Subscription; 3],
+    _globals: [Subscription; 4],
 }
 
 impl EventEmitter<Back> for MeetingView {}
@@ -317,6 +324,8 @@ impl MeetingView {
                 cx.observe_global::<Jobs>(|v, cx| v.reload(v.folder.clone(), cx)),
                 cx.observe_global::<Finishing>(|v, cx| v.reload(v.folder.clone(), cx)),
                 cx.observe_global::<Services>(|v, cx| v.reload(v.folder.clone(), cx)),
+                // Nothing of the meeting changes while something is downloaded for it.
+                cx.observe_global::<Downloads>(|_, cx| cx.notify()),
             ],
         };
         v.reload(folder, cx);
@@ -431,6 +440,21 @@ impl MeetingView {
         }
         start_translation(&self.lib, &self.id, cx);
         self.translated = running(&self.id, cx).is_some();
+    }
+
+    /// What the job running for this meeting is doing, in words.
+    fn working(&self, cx: &App) -> Option<String> {
+        let work = running(&self.id, cx)?;
+        Some(downloading(&self.id, cx).map_or_else(|| work_label(work).into(), download_label))
+    }
+
+    /// "Cancel" for a job that can be stopped: a download, a review.
+    fn cancel_button(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let id = self.id.clone();
+        can_cancel(&self.id, cx).then(|| {
+            let button = Button::new("cancel-job").ghost().xsmall().label("Cancel").on_click(move |_, _, cx| super::meeting_jobs::cancel(&id, cx));
+            div().flex_none().debug_selector(|| "cancel-job".into()).child(button)
+        })
     }
 
     /// Engines are there, the meeting is saved and no job runs for it.
@@ -759,7 +783,8 @@ impl MeetingView {
         let t = cx.theme();
         let has_lines = !self.model.lines().is_empty();
         // Without lines the page itself says so.
-        let working = running(&self.id, cx).filter(|w| has_lines || *w == Work::Translating).map(work_label);
+        let working = self.working(cx).filter(|_| has_lines || running(&self.id, cx) == Some(Work::Translating));
+        let cancel = self.cancel_button(cx).filter(|_| working.is_some());
         let can_transcribe = self.can_transcribe(cx);
         let (title, meta) = match &self.meeting {
             Some(m) => (m.title.clone(), meta_line(m, language_name)),
@@ -804,12 +829,15 @@ impl MeetingView {
                     }),
             )
             .child(
+                // What the job does goes below the meeting's line when there is no room beside it.
                 h_flex()
-                    .gap_2()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_x_2()
                     .text_xs()
                     .text_color(t.muted_foreground)
                     .child(meta)
-                    .when_some(working, |d, label| d.child(Spinner::new().xsmall()).child(label)),
+                    .when_some(working, |d, label| d.child(h_flex().flex_none().gap_2().child(Spinner::new().xsmall()).child(label).children(cancel))),
             )
     }
 
@@ -832,7 +860,7 @@ impl MeetingView {
     fn render_empty(&self, note: Option<Note>, cx: &mut Context<Self>) -> Div {
         let t = cx.theme();
         let body = v_flex().flex_1().items_center().justify_center().gap_3().px_8().text_sm().text_color(t.muted_foreground);
-        let working = |label: &'static str| h_flex().gap_2().child(Spinner::new().xsmall()).child(label);
+        let working = |label: String| h_flex().gap_2().child(Spinner::new().xsmall()).child(label);
         if self.meeting.is_none() {
             return body.children(self.error.clone());
         }
@@ -840,8 +868,8 @@ impl MeetingView {
         if self.busy(cx) {
             return body.child("Still being saved…");
         }
-        match running(&self.id, cx) {
-            Some(work) => body.child(working(work_label(work))),
+        match self.working(cx) {
+            Some(label) => body.child(working(label).children(self.cancel_button(cx))),
             None => body
                 .child("No transcript yet")
                 .when_some(note, |d, n| d.child(div().max_w(px(360.0)).text_center().text_xs().child(n.text)))
@@ -1255,8 +1283,11 @@ mod tests {
 
     use super::test_support::*;
     use crate::ai::test_support::{FakeAi, ai};
-    use super::super::meeting_jobs::{About, Note, Services, Work, languages, note, running, set_finishing};
-    use super::{MeetingView, PlayerState, language_name, meta_line, skip, started_at_label};
+    use super::super::meeting_jobs::test_support::FakeReview;
+    use super::super::meeting_jobs::{About, Note, Services, Work, languages, note, running, set_finishing, set_reviewer, start_review, stop_all};
+    use super::super::review_models::Progress;
+    use super::super::summary_jobs::test_support::wait;
+    use super::{MeetingView, PlayerState, downloading, language_name, meta_line, skip, started_at_label};
 
     fn a_meeting(language: Option<&str>, translate_to: Option<&str>) -> Meeting {
         Meeting {
@@ -1867,6 +1898,105 @@ mod tests {
             assert_eq!(v.list.list.logical_scroll_top().item_ix, 25);
         });
         assert!(players.is_playing());
+    }
+
+    /// A page whose meeting has two lines, and what reviews it.
+    fn reviewed(cx: &mut TestAppContext, review: FakeReview) -> (tempfile::TempDir, Library, MeetingId, Arc<FakeReview>, Entity<MeetingView>, &mut VisualTestContext) {
+        let (d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        add_lines(&lib, &id, 2);
+        let review = Arc::new(review);
+        cx.update(|cx| {
+            cx.set_global(services(&Arc::default()));
+            set_reviewer(review.clone(), cx);
+        });
+        let (view, cx) = page(cx, &lib, &id, &Arc::default());
+        (d, lib, id, review, view, cx)
+    }
+
+    /// What the page says its job is doing.
+    fn working(view: &Entity<MeetingView>, cx: &mut VisualTestContext) -> Option<String> {
+        view.read_with(cx, |v, cx| v.working(cx))
+    }
+
+    #[gpui_kit::test]
+    fn a_review_says_how_far_its_download_is_and_then_what_it_does(cx: &mut TestAppContext) {
+        let download = Progress { done: 120_400_000, total: 670_113_480 };
+        let (_d, lib, id, review, view, cx) = reviewed(cx, FakeReview { reports: vec![download], ..Default::default() });
+        assert_eq!(working(&view, cx), None);
+        assert!(cx.debug_bounds("cancel-job").is_none(), "nothing runs");
+
+        cx.update(|_, cx| start_review(&lib, &id, Work::Refining, false, cx));
+        wait(cx, "the download says how far it is", |cx| working(&view, cx).as_deref() == Some("Downloading models… 120 of 670 MB"));
+        assert!(cx.debug_bounds("cancel-job").is_some());
+
+        review.allowed.store(1, Ordering::SeqCst);
+        wait(cx, "the review itself starts", |cx| working(&view, cx).as_deref() == Some("Refining with Whisper…"));
+        assert!(cx.debug_bounds("cancel-job").is_some(), "the review can be stopped as well");
+
+        review.allowed.store(2, Ordering::SeqCst);
+        wait(cx, "the review ends", |cx| working(&view, cx).is_none());
+        assert_eq!((review.reviewed.load(Ordering::SeqCst), cx.update(|_, cx| note(&id, cx))), (1, None));
+        assert!(cx.debug_bounds("cancel-job").is_none());
+    }
+
+    /// The meeting is not read again for it, so the page has to be told to draw.
+    #[gpui_kit::test]
+    fn the_page_is_drawn_again_when_a_download_moves_on(cx: &mut TestAppContext) {
+        let download = Progress { done: 1_000_000, total: 63_570_941 };
+        let (_d, lib, id, _review, view, cx) = reviewed(cx, FakeReview { reports: vec![download], ..Default::default() });
+        let drawn = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _counting = cx.update(|_, cx| {
+            let drawn = drawn.clone();
+            cx.observe(&view, move |_, _| drawn.set(drawn.get() + 1))
+        });
+        cx.update(|_, cx| start_review(&lib, &id, Work::Separating, false, cx));
+        cx.run_until_parked();
+        let before = drawn.get();
+        wait(cx, "the download says how far it is", |cx| working(&view, cx).as_deref() == Some("Downloading models… 1 of 64 MB"));
+        assert!(drawn.get() > before, "nothing told the page that the download moved on");
+        cx.update(|_, cx| stop_all(cx));
+        wait(cx, "the job ends", |cx| working(&view, cx).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn a_review_is_cancelled_from_the_page_and_nobody_is_told(cx: &mut TestAppContext) {
+        let download = Progress { done: 0, total: 63_570_941 };
+        let (_d, lib, id, review, view, cx) = reviewed(cx, FakeReview { reports: vec![download], ..Default::default() });
+        // While it downloads, and while it works.
+        for let_through in [0, 1] {
+            review.allowed.store(let_through, Ordering::SeqCst);
+            cx.update(|_, cx| start_review(&lib, &id, Work::Separating, false, cx));
+            let expected = if let_through == 0 { "Downloading models… 0 of 64 MB" } else { "Identifying speakers…" };
+            wait(cx, expected, |cx| working(&view, cx).as_deref() == Some(expected));
+            let cancel = cx.debug_bounds("cancel-job").expect("drawn");
+            cx.simulate_click(cancel.center(), Default::default());
+            wait(cx, "the job ends", |cx| working(&view, cx).is_none());
+            assert_eq!(cx.update(|_, cx| note(&id, cx)), None, "they asked for it");
+            assert_eq!(cx.update(|_, cx| downloading(&id, cx)), None, "the next job does not start with this one's download");
+        }
+        assert_eq!(review.reviewed.load(Ordering::SeqCst), 0);
+        assert_eq!(texts(&view, cx).len(), 2, "the transcript is as it was");
+    }
+
+    #[gpui_kit::test]
+    fn a_review_that_cannot_get_its_models_says_why(cx: &mut TestAppContext) {
+        let why = "Could not install silero_vad.onnx: curl: (6) Could not resolve host: github.com";
+        let (_d, lib, id, review, view, cx) = reviewed(cx, FakeReview { broken: Some(why.into()), allowed: 2.into(), ..Default::default() });
+        cx.update(|_, cx| start_review(&lib, &id, Work::Refining, false, cx));
+        wait(cx, "the job ends", |cx| working(&view, cx).is_none());
+        assert_eq!(cx.update(|_, cx| note(&id, cx)), Some(Note { text: why.into(), about: About::Transcription }));
+        assert_eq!(review.reviewed.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui_kit::test]
+    fn quitting_stops_a_review(cx: &mut TestAppContext) {
+        let (_d, lib, id, review, view, cx) = reviewed(cx, FakeReview { allowed: 1.into(), ..Default::default() });
+        cx.update(|_, cx| start_review(&lib, &id, Work::Refining, false, cx));
+        wait(cx, "the review itself starts", |cx| working(&view, cx).as_deref() == Some("Refining with Whisper…"));
+        cx.update(|_, cx| stop_all(cx));
+        wait(cx, "the job ends", |cx| working(&view, cx).is_none());
+        assert_eq!(review.reviewed.load(Ordering::SeqCst), 0);
     }
 
     #[gpui_kit::test]

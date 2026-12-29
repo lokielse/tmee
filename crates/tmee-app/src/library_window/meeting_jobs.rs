@@ -1,22 +1,29 @@
-//! Transcribing and translating a saved meeting in the background, for its page.
+//! Transcribing, translating and reviewing a saved meeting in the background, for its page.
 //!
 //! The jobs belong to the app, not to the page: they go on when the page is left, at most one runs
 //! per meeting, and pages observe `Jobs` to reload when one changes.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::*;
+use tmee_ai::Cancel;
 use tmee_core::live::translate_missing;
 use tmee_core::transcribe::transcribe_meeting;
 use tmee_model::MeetingId;
 use tmee_model::live::Translator;
 use tmee_store::{Library, Meeting};
 
+use super::review_models::Progress;
 use crate::app_state::{LiveFactory, translation_target};
 use crate::ai::Ai;
 use crate::settings::Settings;
 use crate::translation;
+
+/// How often the page hears how far a download is.
+const POLL: Duration = Duration::from_millis(100);
 
 /// What transcribing and translating need. `library_window::set_services` replaces it; it is read
 /// each time a job starts.
@@ -71,7 +78,8 @@ pub(super) struct Note {
 }
 
 enum Job {
-    Running(Work),
+    /// With what stops it, when it can be stopped.
+    Running(Work, Option<Cancel>),
     Done(Note),
 }
 
@@ -83,14 +91,60 @@ impl Global for Jobs {}
 
 pub(super) fn running(id: &MeetingId, cx: &App) -> Option<Work> {
     match cx.try_global::<Jobs>()?.0.get(id)? {
-        Job::Running(w) => Some(*w),
+        Job::Running(w, _) => Some(*w),
         Job::Done(_) => None,
     }
 }
 
+/// Whether the job running for the meeting can be stopped.
+pub(super) fn can_cancel(id: &MeetingId, cx: &App) -> bool {
+    matches!(cx.try_global::<Jobs>().and_then(|j| j.0.get(id)), Some(Job::Running(_, Some(_))))
+}
+
+/// Stops the job running for the meeting, if it can be stopped. The job ends by itself a moment
+/// later and leaves no note.
+pub(super) fn cancel(id: &MeetingId, cx: &App) {
+    if let Some(Job::Running(_, Some(cancel))) = cx.try_global::<Jobs>().and_then(|j| j.0.get(id)) {
+        cancel.cancel();
+    }
+}
+
+/// Quitting: stops what can be stopped without waiting for it, so that no program of a review
+/// goes on by itself.
+pub fn stop_all(cx: &App) {
+    for job in cx.try_global::<Jobs>().iter().flat_map(|j| j.0.values()) {
+        if let Job::Running(_, Some(cancel)) = job {
+            cancel.cancel();
+        }
+    }
+}
+
+/// How far the downloads of running jobs are. Apart from `Jobs`, because a page reads its meeting
+/// again when that changes, and this changes ten times a second.
+#[derive(Default)]
+pub(super) struct Downloads(HashMap<MeetingId, Progress>);
+
+impl Global for Downloads {}
+
+/// How far the download is that the meeting's job waits for, if it waits for one.
+pub(super) fn downloading(id: &MeetingId, cx: &App) -> Option<Progress> {
+    cx.try_global::<Downloads>()?.0.get(id).copied()
+}
+
+fn set_downloading(id: &MeetingId, progress: Option<Progress>, cx: &mut App) {
+    if downloading(id, cx) == progress {
+        return;
+    }
+    let all = &mut cx.default_global::<Downloads>().0;
+    match progress {
+        Some(p) => all.insert(id.clone(), p),
+        None => all.remove(id),
+    };
+}
+
 pub(super) fn note(id: &MeetingId, cx: &App) -> Option<Note> {
     match cx.try_global::<Jobs>()?.0.get(id)? {
-        Job::Running(_) => None,
+        Job::Running(..) => None,
         Job::Done(n) => Some(n.clone()),
     }
 }
@@ -108,7 +162,7 @@ pub(super) fn wants_translation(m: &Meeting, cx: &App) -> bool {
 }
 
 fn set_working(id: &MeetingId, work: Work, cx: &mut App) {
-    cx.default_global::<Jobs>().0.insert(id.clone(), Job::Running(work));
+    cx.default_global::<Jobs>().0.insert(id.clone(), Job::Running(work, None));
 }
 
 fn finish_job(id: &MeetingId, note: Option<Note>, cx: &mut App) {
@@ -262,6 +316,40 @@ pub(crate) fn is_finishing(id: &MeetingId, cx: &App) -> bool {
     cx.try_global::<Finishing>().is_some_and(|f| f.0.contains(id))
 }
 
+/// The local second pass over a recording. The app's downloads programs and models and runs them;
+/// tests have their own.
+pub(crate) trait Reviewer: Send + Sync {
+    /// Installs what is missing and returns where it is, as `review_models::prepare`.
+    fn prepare(&self, whisper: bool, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String>;
+    /// Rewrites the transcript (`whisper`) or names its speakers, as `review::run`.
+    fn run(&self, lib: &Library, id: &MeetingId, root: &Path, whisper: bool, locale: &str, cancel: &Cancel) -> Result<(), String>;
+}
+
+struct LocalReview;
+
+impl Reviewer for LocalReview {
+    fn prepare(&self, whisper: bool, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String> {
+        super::review_models::prepare(whisper, cancel, progress)
+    }
+    fn run(&self, lib: &Library, id: &MeetingId, root: &Path, whisper: bool, locale: &str, cancel: &Cancel) -> Result<(), String> {
+        super::review::run(lib, id, root, whisper, locale, cancel)
+    }
+}
+
+/// What reviews instead of `LocalReview`.
+struct ReviewWith(Arc<dyn Reviewer>);
+
+impl Global for ReviewWith {}
+
+#[cfg(test)]
+pub(crate) fn set_reviewer(reviewer: Arc<dyn Reviewer>, cx: &mut App) {
+    cx.set_global(ReviewWith(reviewer));
+}
+
+/// Identifies the speakers of a saved meeting, refines its transcript with Whisper or puts the
+/// transcript from before the last review back (`work`). The first two may download a lot first,
+/// and can be stopped with `cancel`. `automatic`: the meeting was just recorded, so it is
+/// summarized afterwards if the user wants that.
 pub(super) fn start_review(lib: &Library, id: &MeetingId, work: Work, automatic: bool, cx: &mut App) {
     if running(id, cx).is_some() || is_finishing(id, cx) {
         return;
@@ -270,41 +358,108 @@ pub(super) fn start_review(lib: &Library, id: &MeetingId, work: Work, automatic:
     let Ok(m) = lib.meeting(id) else { return };
     let (locale, _) = languages(&m, services);
     let (lib, id) = (lib.clone(), id.clone());
-    let restore = work == Work::Restoring;
     let whisper = work == Work::Refining;
-    set_working(&id, if restore { work } else { Work::Preparing }, cx);
-    cx.spawn(async move |cx| {
-        let (db, key) = (lib.clone(), id.clone());
-        let result = if restore {
-            cx.background_spawn(async move { db.restore_previous(&key).map_err(|e| e.to_string()) })
-                .await
-        } else {
-            match cx.background_spawn(async move { super::review_models::prepare(whisper) }).await {
-                Err(e) => Err(e),
-                Ok(root) => {
-                    cx.update(|cx| set_working(&id, work, cx));
-                    cx.background_spawn(async move { super::review::run(&db, &key, &root, whisper, &locale) })
-                        .await
-                }
-            }
-        };
-        cx.update(|cx| {
+    let done = {
+        let (lib, id) = (lib.clone(), id.clone());
+        move |result: Result<(), String>, cancelled: bool, cx: &mut App| {
             let translate = whisper && result.is_ok();
-            finish_job(
-                &id,
-                result.err().map(|text| Note {
-                    text,
-                    about: About::Transcription,
-                }),
-                cx,
-            );
+            set_downloading(&id, None, cx);
+            // Whoever cancelled it knows why it stopped.
+            let note = result.err().filter(|_| !cancelled).map(|text| Note { text, about: About::Transcription });
+            finish_job(&id, note, cx);
             if automatic {
                 super::summary_jobs::saved(&lib, &id, cx);
             }
             if translate {
                 start_translation(&lib, &id, cx);
             }
-        });
+        }
+    };
+    if work == Work::Restoring {
+        set_working(&id, work, cx);
+        let (db, key) = (lib.clone(), id.clone());
+        cx.spawn(async move |cx| {
+            let result = cx.background_spawn(async move { db.restore_previous(&key).map_err(|e| e.to_string()) }).await;
+            cx.update(|cx| done(result, false, cx));
+        })
+        .detach();
+        return;
+    }
+    let reviewer = cx.try_global::<ReviewWith>().map_or_else(|| Arc::new(LocalReview) as Arc<dyn Reviewer>, |r| r.0.clone());
+    let cancel = Cancel::default();
+    cx.default_global::<Jobs>().0.insert(id.clone(), Job::Running(Work::Preparing, Some(cancel.clone())));
+    // What the worker is at: the download, then (`None`) the review itself.
+    let at = Arc::new(Mutex::new(Some(None::<Progress>)));
+    // A thread of its own: a first run downloads for minutes and a review takes as long.
+    let worker = std::thread::spawn({
+        let (lib, id, cancel, at) = (lib.clone(), id.clone(), cancel.clone(), at.clone());
+        move || {
+            let tell = |now| *at.lock().unwrap_or_else(|p| p.into_inner()) = now;
+            let root = reviewer.prepare(whisper, &cancel, &mut |p| tell(Some(Some(p))))?;
+            tell(None);
+            reviewer.run(&lib, &id, &root, whisper, &locale, &cancel)
+        }
+    });
+    cx.spawn(async move |cx| {
+        let mut preparing = true;
+        while !worker.is_finished() {
+            cx.background_executor().timer(POLL).await;
+            let now = *at.lock().unwrap_or_else(|p| p.into_inner());
+            cx.update(|cx| {
+                set_downloading(&id, now.flatten(), cx);
+                if now.is_none() && std::mem::take(&mut preparing) {
+                    cx.default_global::<Jobs>().0.insert(id.clone(), Job::Running(work, Some(cancel.clone())));
+                }
+            });
+        }
+        let result = worker.join().unwrap_or_else(|_| Err("The review stopped unexpectedly.".into()));
+        cx.update(|cx| done(result, cancel.is_cancelled(), cx));
     })
     .detach();
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use super::super::review_models::CANCELLED;
+    use super::*;
+
+    /// A review that downloads and works only as far as a test lets it.
+    #[derive(Default)]
+    pub struct FakeReview {
+        /// What the download reports before it waits.
+        pub reports: Vec<Progress>,
+        /// Why the download fails, when it does.
+        pub broken: Option<String>,
+        /// 1: the download may end. 2: the review itself may end, too.
+        pub allowed: AtomicU8,
+        /// How often a review ran to its end.
+        pub reviewed: AtomicU8,
+    }
+
+    impl FakeReview {
+        fn wait(&self, stage: u8, cancel: &Cancel) -> Result<(), String> {
+            while self.allowed.load(Ordering::SeqCst) < stage {
+                if cancel.is_cancelled() {
+                    return Err(CANCELLED.into());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+    }
+
+    impl Reviewer for FakeReview {
+        fn prepare(&self, _: bool, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String> {
+            self.reports.iter().for_each(|p| progress(*p));
+            self.wait(1, cancel)?;
+            self.broken.clone().map_or(Ok(PathBuf::new()), Err)
+        }
+        fn run(&self, _: &Library, _: &MeetingId, _: &Path, _: bool, _: &str, cancel: &Cancel) -> Result<(), String> {
+            self.wait(2, cancel)?;
+            self.reviewed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
 }
