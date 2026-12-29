@@ -1,4 +1,4 @@
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use tmee_model::live::{Segment, SegmentId};
 use tmee_model::{MeetingId, TrackKind};
@@ -110,8 +110,14 @@ impl Library {
     pub fn save_review(&self, id: &MeetingId, before: &[Segment], after: &[Segment]) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        if query(&tx, id)? != before || after.is_empty() || after.iter().any(|s| &s.meeting != id) {
-            return Err(Error::Forbidden("Transcript changed. Please try again."));
+        if after.is_empty() {
+            return Err(Error::Refused("The new transcript is empty, so the current one was kept."));
+        }
+        if after.iter().any(|s| &s.meeting != id) {
+            return Err(Error::Forbidden("a line belongs to another meeting"));
+        }
+        if query(&tx, id)? != before {
+            return Err(Error::Refused("Transcript changed. Please try again."));
         }
         if !before.is_empty() {
             tx.execute(
@@ -130,9 +136,13 @@ impl Library {
 
     pub fn restore_previous(&self, id: &MeetingId) -> Result<()> {
         let current = self.segments(id)?;
-        let body: String = self
+        let body: Option<String> = self
             .conn()
-            .query_row("SELECT body FROM previous_transcripts WHERE meeting_id=?1", [&id.0], |r| r.get(0))?;
+            .query_row("SELECT body FROM previous_transcripts WHERE meeting_id=?1", [&id.0], |r| r.get(0))
+            .optional()?;
+        let Some(body) = body else {
+            return Err(Error::Refused("There is no earlier transcript to restore."));
+        };
         let previous: Vec<Segment> = serde_json::from_str(&body)?;
         self.save_review(id, &current, &previous)
     }

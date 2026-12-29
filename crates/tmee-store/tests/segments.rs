@@ -173,3 +173,49 @@ fn restore_preserves_renames_and_translation_without_affecting_other_meetings() 
     assert_eq!(l.segments(&a).unwrap(), before);
     assert!(l.search("new").unwrap().is_empty());
 }
+
+#[test]
+fn segments_can_be_added_after_a_meeting_with_segments_was_deleted() {
+    let (d, l) = lib();
+    let a = meeting(&l);
+    for i in 0..3 {
+        l.add_segment(&seg(&a, TrackKind::System, i, "Launch on Monday")).unwrap();
+    }
+    l.delete_meeting(&a).unwrap();
+    let c = Connection::open(d.path().join("tmee.sqlite")).unwrap();
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM transcript_index", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "the index keeps no rows of deleted segments");
+    // New segments reuse the row ids of the deleted ones.
+    let b = meeting(&l);
+    l.add_segment(&seg(&b, TrackKind::Mic, 5, "Ship on Friday")).unwrap();
+    assert!(l.search("Monday").unwrap().is_empty());
+    assert_eq!(l.search("Friday").unwrap().len(), 1);
+}
+
+#[test]
+fn restoring_without_an_earlier_transcript_says_so() {
+    let (_d, l) = lib();
+    let m = meeting(&l);
+    l.add_segment(&seg(&m, TrackKind::System, 1, "only")).unwrap();
+    assert!(!l.has_previous(&m).unwrap());
+    assert_eq!(l.restore_previous(&m).unwrap_err().to_string(), "There is no earlier transcript to restore.");
+    assert_eq!(l.segments(&m).unwrap().len(), 1);
+}
+
+#[test]
+fn a_refused_review_says_why_in_a_sentence_of_its_own() {
+    let (_d, l) = lib();
+    let m = meeting(&l);
+    let mut line = seg(&m, TrackKind::System, 1, "old");
+    line.speaker = Some(tmee_model::live::Speaker { cluster: 1, name: "Speaker 1".into() });
+    l.add_segment(&line).unwrap();
+    let before = l.segments(&m).unwrap();
+
+    // Nothing to replace the transcript with.
+    assert_eq!(l.save_review(&m, &before, &[]).unwrap_err().to_string(), "The new transcript is empty, so the current one was kept.");
+    // The transcript is not the one the work started from.
+    let stale = [seg(&m, TrackKind::System, 1, "something else")];
+    assert_eq!(l.save_review(&m, &stale, &before).unwrap_err().to_string(), "Transcript changed. Please try again.");
+    assert_eq!(l.rename_speaker(&m, 1, " ").unwrap_err().to_string(), "Use a name of 1–60 characters on one line.");
+    assert_eq!(l.segments(&m).unwrap(), before);
+    assert!(!l.has_previous(&m).unwrap());
+}
