@@ -45,6 +45,8 @@ const SCROLL_REST: Duration = Duration::from_secs(3);
 /// Below this width the summary is behind a tab.
 const WIDE: Pixels = px(860.0);
 const SKIP_MS: i64 = 10_000;
+/// The icons of "back" and "forward": a pair among those that come with the UI kit.
+const SKIP_ICONS: [&str; 2] = ["icons/undo.svg", "icons/redo.svg"];
 const RATES: [(f32, &str); 4] = [(1.0, "1×"), (1.25, "1.25×"), (1.5, "1.5×"), (2.0, "2×")];
 
 /// "Dec 18, 10:02 · 48 min · English → Chinese, Simplified"; only the meeting's language when it
@@ -851,7 +853,7 @@ impl MeetingView {
             Button::new("back-10")
                 .ghost()
                 .xsmall()
-                .icon(Icon::empty().path("icons/rotate-ccw.svg"))
+                .icon(Icon::empty().path(SKIP_ICONS[0]))
                 .label("10")
                 .tooltip("Back 10 seconds")
                 .disabled(!ready)
@@ -861,7 +863,7 @@ impl MeetingView {
             Button::new("forward-10")
                 .ghost()
                 .xsmall()
-                .icon(Icon::empty().path("icons/rotate-cw.svg"))
+                .icon(Icon::empty().path(SKIP_ICONS[1]))
                 .label("10")
                 .tooltip("Forward 10 seconds")
                 .disabled(!ready)
@@ -1207,6 +1209,15 @@ mod tests {
         assert_eq!(meta_line(&a_meeting(Some("en-US"), None), name), format!("{when} · 48 min · English"));
         // Recorded before languages existed.
         assert_eq!(meta_line(&a_meeting(None, None), name), format!("{when} · 48 min"));
+    }
+
+    #[test]
+    fn the_icons_of_the_skip_buttons_come_with_the_app() {
+        use gpui_kit::AssetSource as _;
+        for path in super::SKIP_ICONS {
+            // What `main` gives the app to draw icons from.
+            assert!(gpui_kit::assets::Assets.load(path).is_ok_and(|icon| icon.is_some()), "{path} is missing");
+        }
     }
 
     #[test]
