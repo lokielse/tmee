@@ -24,6 +24,8 @@ pub mod shortcut;
 pub mod transcript;
 pub mod translation;
 pub mod updates;
+#[cfg(target_os = "macos")]
+pub mod voiceprints;
 
 /// Makes `language` the one of everything Tmee shows: its own words, and those the components
 /// bring along (the "Cancel" of an alert, the menu of a text field). Before the first window:

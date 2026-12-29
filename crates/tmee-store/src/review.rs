@@ -61,13 +61,15 @@ impl Library {
         if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
             return Err(Error::Refused("Use a name of 1–60 characters on one line."));
         }
-        if self.conn().execute(
-            "UPDATE segments SET speaker=?3 WHERE meeting_id=?1 AND cluster=?2",
-            rusqlite::params![id.0, cluster, name],
-        )? == 0
-        {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if tx.execute("UPDATE segments SET speaker=?3 WHERE meeting_id=?1 AND cluster=?2", rusqlite::params![id.0, cluster, name])? == 0 {
             return Err(Error::NotFound("speaker".into()));
         }
+        // From now on this is what somebody of that name sounds like.
+        tx.execute("UPDATE voiceprints SET name=?3 WHERE meeting_id=?1 AND cluster=?2", rusqlite::params![id.0, cluster, name])?;
+        tx.commit()?;
+        drop(conn);
         self.write_transcript_json(id)
     }
 

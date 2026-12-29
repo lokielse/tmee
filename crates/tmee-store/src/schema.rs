@@ -3,7 +3,7 @@ use tmee_model::FolderId;
 
 use crate::{Error, Result};
 
-const VERSION: i64 = 7;
+const VERSION: i64 = 8;
 
 const V1: &str = "
 CREATE TABLE folders (
@@ -106,6 +106,19 @@ CREATE TABLE folder_answers (
 CREATE INDEX folder_answers_folder ON folder_answers(folder_id, created_at);
 ";
 
+/// What speakers sound like (`voiceprints.rs`), and those of the transcript that a review replaced.
+const V8: &str = "
+CREATE TABLE voiceprints (
+    meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    cluster INTEGER NOT NULL,
+    name TEXT,
+    model TEXT NOT NULL,
+    embedding BLOB NOT NULL,
+    PRIMARY KEY (meeting_id, cluster)
+);
+ALTER TABLE previous_transcripts ADD COLUMN voiceprints TEXT;
+";
+
 /// Configures the connection, migrates the schema, seeds the Inbox and returns its id.
 pub fn init(conn: &mut Connection) -> Result<FolderId> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -175,6 +188,12 @@ pub fn init(conn: &mut Connection) -> Result<FolderId> {
         let tx = conn.transaction()?;
         tx.execute_batch(V7)?;
         tx.pragma_update(None, "user_version", 7)?;
+        tx.commit()?;
+    }
+    if version < 8 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(V8)?;
+        tx.pragma_update(None, "user_version", 8)?;
         tx.commit()?;
     }
     let existing: Option<String> =

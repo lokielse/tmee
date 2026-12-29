@@ -11,6 +11,7 @@ mod review;
 pub use review::Hit;
 mod summaries;
 mod templates;
+mod voiceprints;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -25,6 +26,7 @@ pub use meetings::{Meeting, NewMeeting, TrackRecord};
 pub use paths::{default_db_path, default_media_root};
 pub use summaries::{Citation, Summary};
 pub use templates::Template;
+pub use voiceprints::{KnownVoice, Voiceprint};
 
 #[derive(Debug)]
 pub enum Error {
