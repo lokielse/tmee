@@ -5,6 +5,7 @@
 //! the Keychain and are never read back into a field.
 
 mod general;
+mod mcp;
 mod providers;
 mod templates;
 
@@ -32,6 +33,7 @@ use crate::ai::Ai;
 use crate::app_state::AppState;
 use crate::l10n::{tr, tr_text};
 use crate::library_window::sync_theme;
+use crate::mcp_setup::{self, Program};
 use crate::menu_action::MenuAction;
 use crate::menu_model::Lists;
 use crate::settings::AiSettings;
@@ -43,16 +45,20 @@ pub enum Tab {
     General,
     Ai,
     Templates,
+    /// How agents are told about Tmee's MCP server.
+    Mcp,
 }
 
 impl Tab {
-    const ALL: [Tab; 3] = [Tab::General, Tab::Ai, Tab::Templates];
+    const ALL: [Tab; 4] = [Tab::General, Tab::Ai, Tab::Templates, Tab::Mcp];
 
     fn title(self) -> &'static str {
         match self {
             Tab::General => tr("General"),
             Tab::Ai => tr("AI"),
             Tab::Templates => tr("Templates"),
+            // The name of the protocol, in every language.
+            Tab::Mcp => "MCP",
         }
     }
 }
@@ -239,6 +245,10 @@ pub struct SettingsView {
     capture: Option<(Role, Subscription)>,
     /// Why the last key press could not be the shortcut.
     shortcut_error: Option<&'static str>,
+    /// The Tmee agents are sent to.
+    program: Program,
+    /// The snippet that was just copied, and what makes its button itself again.
+    copied: Option<(mcp::Snippet, Task<()>)>,
     user_name: Entity<InputState>,
     /// What each agent reported; `None` while it is asked.
     agents: HashMap<AgentId, Option<AgentStatus>>,
@@ -282,6 +292,8 @@ impl SettingsView {
             page: Page::List,
             capture: None,
             shortcut_error: None,
+            program: mcp_setup::program(std::env::current_exe().ok().as_deref()),
+            copied: None,
             user_name,
             agents: HashMap::new(),
             error: None,
@@ -684,6 +696,7 @@ impl Render for SettingsView {
                     Tab::General => self.general_tab(cx),
                     Tab::Ai => self.ai_tab(cx),
                     Tab::Templates => self.templates_tab(cx),
+                    Tab::Mcp => self.mcp_tab(cx),
                 };
                 let tabs = TabBar::new("settings-tabs")
                     .segmented()
