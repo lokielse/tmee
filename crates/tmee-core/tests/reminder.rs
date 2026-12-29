@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use tmee_core::reminder::{ReminderPolicy, app_name};
+use tmee_core::reminder::{ReminderPolicy, app_name, meeting_app};
 
 fn s(n: u64) -> Duration {
     Duration::from_secs(n)
@@ -122,4 +122,30 @@ fn app_names() {
     assert_eq!(app_name("us.zoom.xos"), "Zoom");
     assert_eq!(app_name("com.google.Chrome"), "Google Chrome");
     assert_eq!(app_name("com.example.Other"), "com.example.Other");
+}
+
+#[test]
+fn the_meeting_app_is_the_app_for_calls_that_uses_the_microphone() {
+    assert_eq!(meeting_app(&ids(&["us.zoom.xos"])).as_deref(), Some("Zoom"));
+    // Electron and WebView apps record from a helper process.
+    assert_eq!(meeting_app(&ids(&["com.microsoft.teams2.helper"])).as_deref(), Some("Microsoft Teams"));
+    assert_eq!(meeting_app(&ids(&["com.apple.VoiceMemos", "com.apple.FaceTime"])).as_deref(), Some("FaceTime"));
+    // Not every app whose ID starts like a known one is that app.
+    assert_eq!(meeting_app(&ids(&["us.zoom.xosmosis"])), None);
+    assert_eq!(meeting_app(&ids(&["com.apple.VoiceMemos"])), None);
+    assert_eq!(meeting_app(&[]), None);
+}
+
+#[test]
+fn a_browser_does_not_say_which_call_is_in_it() {
+    for browser in ["com.google.Chrome", "com.google.Chrome.helper", "com.apple.Safari", "com.microsoft.edgemac", "company.thebrowser.Browser"] {
+        assert_eq!(meeting_app(&ids(&[browser])), None, "{browser}");
+    }
+    assert_eq!(meeting_app(&ids(&["com.google.Chrome.helper", "com.cisco.webexmeetingsapp"])).as_deref(), Some("Webex"));
+}
+
+#[test]
+fn of_two_meeting_apps_the_one_that_is_known_first_is_named() {
+    assert_eq!(meeting_app(&ids(&["us.zoom.xos", TEAMS])).as_deref(), Some("Microsoft Teams"));
+    assert_eq!(meeting_app(&ids(&[TEAMS, "us.zoom.xos"])).as_deref(), Some("Microsoft Teams"));
 }

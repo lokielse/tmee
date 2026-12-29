@@ -36,6 +36,9 @@ impl SourceFactory for NoSources {
     fn input_devices(&self) -> Vec<MicDevice> {
         Vec::new()
     }
+    fn apps_using_mic(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 struct T {
