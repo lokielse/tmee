@@ -4,6 +4,7 @@ use tmee_model::live::{SttEngine, Translator};
 use tmee_model::{MeetingId, TrackKind};
 use tmee_store::Library;
 
+use crate::live::echo::without_echoes;
 use crate::live::{final_segment, translate_missing};
 
 /// Transcribes every existing audio track (system, mic), replaces those tracks' segments with the
@@ -53,6 +54,8 @@ pub fn transcribe_meeting(lib: &Library, id: &MeetingId, stt: &dyn SttEngine, lo
     }
     segments.extend(old.into_iter().filter(|s| !replaced.contains(&s.track)));
     segments.sort_by_key(|s| s.start_ms);
+    // The microphone's file has what it heard of the speakers.
+    let segments = without_echoes(segments);
     let translate_to = lib.meeting(id).map_err(|e| e.to_string())?.translate_to;
     lib.replace_segments(id, &segments).map_err(|e| e.to_string())?;
     lib.set_meeting_languages(id, locale, translate_to.as_deref()).map_err(|e| e.to_string())?;

@@ -155,6 +155,18 @@ impl TranscriptModel {
                     None => hinted,
                 }
             }
+            LiveEvent::Echo { id: None } => self.remove_partial(TrackKind::Mic),
+            LiveEvent::Echo { id: Some(id) } => {
+                let key = LineKey::Segment(id.clone());
+                match self.lines[..self.finals].iter().rposition(|l| l.key == key) {
+                    Some(i) => {
+                        self.lines.remove(i);
+                        self.finals -= 1;
+                        true
+                    }
+                    None => false,
+                }
+            }
             LiveEvent::SttFailed { track: Some(track), reason } => {
                 if !self.failed_tracks.contains(track) {
                     self.failed_tracks.push(*track);

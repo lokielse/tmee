@@ -155,6 +155,10 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, whisper: bool, loc
             .map_err(|e| e.to_string())?;
     }
     after.sort_by_key(|s| s.start_ms);
+    if whisper {
+        // The microphone's file has what it heard of the speakers.
+        after = tmee_core::live::echo::without_echoes(after);
+    }
     lib.save_review(id, &before, &after).map_err(|e| e.to_string())
 }
 #[cfg(test)]

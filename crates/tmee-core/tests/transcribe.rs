@@ -141,3 +141,18 @@ fn a_track_without_text_keeps_its_old_segments_when_the_other_has_text() {
         assert_eq!(texts(&l, &id), ["old system", "new mic"]);
     }
 }
+
+/// The microphone's file has what it heard of the speakers.
+#[test]
+fn what_the_mic_repeats_of_the_system_track_is_left_out() {
+    let (_d, l, id) = setup();
+    let stt = FakeStt::new()
+        .file_result_for("system.m4a", Ok(vec![upd("So the plan is to ship on Friday.", 1.0, 3.0)]))
+        // The mic track starts 250 ms later.
+        .file_result_for("mic.m4a", Ok(vec![upd("the plan is to ship on Friday", 1.0, 2.6), upd("Sounds good to me.", 3.5, 4.5)]));
+    assert_eq!(transcribe_meeting(&l, &id, &stt, "en-US", None).unwrap(), 3, "what was heard");
+    let texts: Vec<_> = l.segments(&id).unwrap().into_iter().map(|s| (s.track, s.text)).collect();
+    assert_eq!(texts, [(TrackKind::System, "So the plan is to ship on Friday.".to_owned()), (TrackKind::Mic, "Sounds good to me.".to_owned())]);
+    let saved = std::fs::read_to_string(l.meeting_dir(&id).join("transcript.json")).unwrap();
+    assert!(!saved.contains("\"the plan is to ship on Friday\""), "{saved}");
+}

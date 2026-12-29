@@ -37,14 +37,20 @@ fn upd(is_final: bool, text: &str, start_s: f64, end_s: f64) -> SttUpdate {
 
 /// Publishes 100 ms mic frames stamped from `from_s` (inclusive) to `to_s` (exclusive).
 fn publish(bus: &FrameBus, from_s: f64, to_s: f64) {
+    publish_track(bus, TrackKind::Mic, from_s, to_s);
+}
+
+/// The system track has two channels and the microphone one, as in a recording.
+fn publish_track(bus: &FrameBus, track: TrackKind, from_s: f64, to_s: f64) {
+    let channels = if track == TrackKind::System { 2 } else { 1 };
     let mut t = from_s;
     while t < to_s - 1e-9 {
         bus.publish(AudioFrame {
-            track: TrackKind::Mic,
+            track,
             host_time_ns: (t * S as f64).round() as u64,
             sample_rate: RATE,
-            channels: 1,
-            samples: vec![0.0; FRAME].into(),
+            channels,
+            samples: vec![0.0; FRAME * channels as usize].into(),
         });
         t += 0.1;
     }
@@ -406,4 +412,113 @@ fn translate_missing_stops_at_an_unavailable_translator() {
     let tr = DyingTranslator::after(1);
     assert_eq!(translate_missing(&l, &id, &*tr).unwrap(), 1);
     assert_eq!(tr.calls.load(Ordering::SeqCst), 2);
+}
+
+const SENTENCE: &str = "So the plan is to ship on Friday.";
+
+/// A recording of both tracks: the system track says `SENTENCE` from 1 s to 3 s and then
+/// `system`, and the microphone what `mic` scripts.
+fn both_tracks(l: &Library, bus: &FrameBus, id: &MeetingId, system: Vec<SttUpdate>, mic: Vec<SttUpdate>, translator: Arc<dyn Translator>) -> LiveTranscript {
+    let system = std::iter::once(upd(true, SENTENCE, 1.0, 3.0)).chain(system).collect();
+    let stt = Arc::new(FakeStt::new().script_for(2, system).script_for(1, mic));
+    let cfg = LiveConfig { tracks: vec![TrackKind::System, TrackKind::Mic], ..cfg(id) };
+    LiveTranscript::start(l.clone(), bus, MediaClock::new(0), cfg, stt as Arc<dyn SttEngine>, Ok(Some(translator)))
+}
+
+fn texts(l: &Library, id: &MeetingId) -> Vec<(TrackKind, String)> {
+    l.segments(id).unwrap().into_iter().map(|s| (s.track, s.text)).collect()
+}
+
+#[test]
+fn what_the_mic_repeats_of_the_system_track_is_no_line() {
+    let (_d, l, id) = setup();
+    let bus = FrameBus::new();
+    // Heard by the microphone: fainter, a little later. Then the user answers.
+    let mic = vec![upd(false, "the plan", 1.2, 1.6), upd(true, "the plan is to ship on Friday", 1.2, 2.9), upd(true, "Sounds good to me.", 3.5, 4.5)];
+    let live = both_tracks(&l, &bus, &id, Vec::new(), mic, Arc::new(FakeTranslator::new()));
+    let rx = live.events();
+    let mut log = Vec::new();
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Listening));
+    publish_track(&bus, TrackKind::System, 0.0, 0.1);
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Final(s) if s.track == TrackKind::System));
+    publish(&bus, 0.0, 0.2);
+    // The partial ends without a final: nothing is stored, translated or shown as a line.
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Echo { id: None }));
+    publish(&bus, 0.2, 0.3);
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Translated { text, .. } if text == "[zh] Sounds good to me."));
+    let log = finish(live, &rx, log);
+
+    let partial = pos(&log, |e| matches!(e, LiveEvent::Partial { track: TrackKind::Mic, .. }));
+    let echo = pos(&log, |e| matches!(e, LiveEvent::Echo { .. }));
+    assert!(partial < echo, "{log:?}");
+    let finals: Vec<&str> = log.iter().filter_map(|e| if let LiveEvent::Final(s) = e { Some(s.text.as_str()) } else { None }).collect();
+    assert_eq!(finals, [SENTENCE, "Sounds good to me."]);
+    assert!(!log.iter().any(|e| matches!(e, LiveEvent::Translated { text, .. } if text == "[zh] the plan is to ship on Friday")), "{log:?}");
+    assert_eq!(texts(&l, &id), [(TrackKind::System, SENTENCE.to_owned()), (TrackKind::Mic, "Sounds good to me.".to_owned())]);
+}
+
+#[test]
+fn a_mic_line_is_taken_back_when_the_sentence_it_repeats_is_known() {
+    let (_d, l, id) = setup();
+    let bus = FrameBus::new();
+    // The echo of a long sentence is recognized before the sentence has ended.
+    let mic = vec![upd(true, "Wait a second.", 0.2, 0.9), upd(true, "the plan is to ship on Friday", 1.2, 2.9)];
+    let live = both_tracks(&l, &bus, &id, vec![upd(true, "Any questions?", 3.2, 4.0)], mic, Arc::new(FakeTranslator::new()));
+    let rx = live.events();
+    let mut log = Vec::new();
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Listening));
+    publish(&bus, 0.0, 0.2);
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Translated { text, .. } if text == "[zh] the plan is to ship on Friday"));
+    let echoed = l.segments(&id).unwrap().into_iter().find(|s| s.text == "the plan is to ship on Friday").expect("a line until the system track says it").id;
+    assert!(!l.search("ship on Friday").unwrap().is_empty());
+
+    publish_track(&bus, TrackKind::System, 0.0, 0.2);
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Final(s) if s.text == "Any questions?"));
+    let log = finish(live, &rx, log);
+
+    let taken_back: Vec<&LiveEvent> = log.iter().filter(|e| matches!(e, LiveEvent::Echo { .. })).collect();
+    assert_eq!(taken_back, [&LiveEvent::Echo { id: Some(echoed) }], "only the echo, and once: {log:?}");
+    assert!(pos(&log, |e| matches!(e, LiveEvent::Echo { .. })) < pos(&log, |e| matches!(e, LiveEvent::Final(s) if s.track == TrackKind::System)));
+    // What the user said before stays, and the sentence is found once.
+    assert_eq!(
+        texts(&l, &id),
+        [(TrackKind::Mic, "Wait a second.".to_owned()), (TrackKind::System, SENTENCE.to_owned()), (TrackKind::System, "Any questions?".to_owned())]
+    );
+    assert_eq!(l.search("ship on Friday").unwrap().len(), 1);
+    let saved = std::fs::read_to_string(l.meeting_dir(&id).join("transcript.json")).unwrap();
+    assert!(!saved.contains("\"the plan is to ship on Friday\"") && saved.contains(SENTENCE), "{saved}");
+}
+
+/// Translates the echo only when it is told to go on.
+struct Held(Receiver<()>);
+
+impl Translator for Held {
+    fn translate(&self, text: &str) -> Result<String, String> {
+        if text == "the plan is to ship on Friday" {
+            self.0.recv_timeout(Duration::from_secs(5)).map_err(|_| "nobody let the translation go on".to_owned())?;
+        }
+        Ok(format!("[zh] {text}"))
+    }
+}
+
+#[test]
+fn a_translation_that_comes_after_its_line_was_taken_back_is_dropped() {
+    let (_d, l, id) = setup();
+    let bus = FrameBus::new();
+    let (go_on, held) = crossbeam_channel::bounded(1);
+    let live = both_tracks(&l, &bus, &id, Vec::new(), vec![upd(true, "the plan is to ship on Friday", 1.2, 2.9)], Arc::new(Held(held)));
+    let rx = live.events();
+    let mut log = Vec::new();
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Listening));
+    publish(&bus, 0.0, 0.1);
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Final(s) if s.track == TrackKind::Mic));
+    // While it is being translated, the line turns out to be an echo.
+    publish_track(&bus, TrackKind::System, 0.0, 0.1);
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Echo { id: Some(_) }));
+    go_on.send(()).unwrap();
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Translated { text, .. } if text.contains(SENTENCE)));
+    let log = finish(live, &rx, log);
+    let translated: Vec<&str> = log.iter().filter_map(|e| if let LiveEvent::Translated { text, .. } = e { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(translated, [format!("[zh] {SENTENCE}")], "nothing is said about a line that is gone");
+    assert_eq!(texts(&l, &id), [(TrackKind::System, SENTENCE.to_owned())]);
 }

@@ -62,6 +62,12 @@ impl Library {
         Ok(())
     }
 
+    /// Takes a line out of the transcript; nothing happens when it is not there.
+    pub fn remove_segment(&self, id: &SegmentId) -> Result<()> {
+        self.conn().execute("DELETE FROM segments WHERE id = ?1", params![id.0])?;
+        Ok(())
+    }
+
     /// Ordered by start time, then track.
     pub fn segments(&self, id: &MeetingId) -> Result<Vec<Segment>> {
         query(&self.conn(), id)

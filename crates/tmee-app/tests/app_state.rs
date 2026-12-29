@@ -508,7 +508,8 @@ fn live_events(events: &[AppEvent]) -> Vec<&LiveEvent> {
 #[test]
 fn recording_starts_live_pipeline_with_languages() {
     let mut e = env();
-    e.live.stt = Arc::new(FakeStt::new().script(vec![spoken("Hello everyone.", 0.0)]));
+    // The system track has two channels, the microphone one.
+    e.live.stt = Arc::new(FakeStt::new().script(vec![spoken("Hello everyone.", 0.0)]).script_for(1, vec![spoken("Good morning.", 0.0)]));
     let mut app = app(&e);
     assert_eq!(app.user_language(), "zh-Hans", "follows the OS when not set");
     assert_eq!(app.current_meeting(), None);
@@ -519,10 +520,10 @@ fn recording_starts_live_pipeline_with_languages() {
     assert_eq!(m.language.as_deref(), Some("en-US"));
     assert_eq!(m.translate_to.as_deref(), Some("zh-Hans"));
 
-    let events = poll_until(&mut app, |evs| live_events(evs).iter().any(|l| matches!(l, LiveEvent::Translated { .. })));
+    let events = poll_until(&mut app, |evs| live_events(evs).iter().any(|l| matches!(l, LiveEvent::Translated { text, .. } if text == "[zh] Hello everyone.")));
     let live = live_events(&events);
     assert!(live.contains(&&LiveEvent::Listening), "events: {events:?}");
-    let Some(LiveEvent::Final(seg)) = live.iter().find(|l| matches!(l, LiveEvent::Final(_))) else { panic!("no final: {events:?}") };
+    let Some(LiveEvent::Final(seg)) = live.iter().find(|l| matches!(l, LiveEvent::Final(s) if s.track == TrackKind::System)) else { panic!("no final: {events:?}") };
     assert_eq!(seg.meeting, id);
     assert_eq!(seg.text, "Hello everyone.");
     assert!(live.contains(&&LiveEvent::Translated { id: seg.id.clone(), text: "[zh] Hello everyone.".into() }), "events: {events:?}");
@@ -532,7 +533,7 @@ fn recording_starts_live_pipeline_with_languages() {
     assert_eq!(app.current_meeting(), None);
     let events = poll_until_settled(&mut app);
     assert!(events.contains(&AppEvent::TranscriptSaved(id.clone())), "events: {events:?}");
-    // Both tracks' streams run the script.
+    // Both tracks' streams run their script.
     let tracks: Vec<_> = e.lib.segments(&id).unwrap().into_iter().map(|s| s.track).collect();
     assert!(tracks.len() == 2 && tracks.contains(&TrackKind::Mic) && tracks.contains(&TrackKind::System), "tracks: {tracks:?}");
 }

@@ -90,8 +90,10 @@ mod render {
         pub fn update(&mut self, model: &TranscriptModel) -> bool {
             let lines = model.lines();
             let finals = finals_of(lines);
+            // Another transcript does not start with the same line. One that lost a line further
+            // down is the same: an echo was taken back.
             let replaced = match self.keys.first() {
-                Some(first) if self.finals > 0 => finals < self.finals || !lines.iter().any(|l| l.key == *first),
+                Some(first) if self.finals > 0 => !lines.iter().any(|l| l.key == *first),
                 _ => false,
             };
             if replaced {
@@ -393,6 +395,24 @@ mod scroll_tests {
             assert_eq!(top(&model, &sync), before);
             assert_eq!(sync.list.item_count(), model.lines().len());
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_line_that_is_taken_back_keeps_the_same_line_on_top(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (mut model, mut sync) = scrolled(cx, ListAlignment::Top, 200.0, 80.0);
+        let before = top(&model, &sync);
+        assert_eq!(sync.list.logical_scroll_top().item_ix, 15);
+        // An echo far above what is read, and one among the rows that show.
+        for ix in [3, 17] {
+            let LineKey::Segment(id) = model.lines()[ix].key.clone() else { unreachable!() };
+            assert!(model.apply(&LiveEvent::Echo { id: Some(id) }));
+            assert!(!sync.update(&model), "the reader stays where they are");
+            draw(cx, &sync, 200.0);
+            assert_eq!(top(&model, &sync), before);
+            assert_eq!(sync.list.item_count(), model.lines().len());
+        }
+        assert_eq!(sync.list.logical_scroll_top().item_ix, 14);
     }
 
     #[gpui_kit::test]

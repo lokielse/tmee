@@ -5,6 +5,7 @@
 //! bus, never blocking capture), and every engine or translator call runs on a pipeline thread,
 //! never on the caller's. Failures and panics become events; nothing here can fail recording.
 
+pub mod echo;
 pub mod timeline;
 
 use std::any::Any;
@@ -23,6 +24,9 @@ use timeline::StreamTimeline;
 
 /// Frames each track may queue on the bus before the bus drops them for this subscriber.
 const QUEUE_FRAMES: usize = 500;
+/// How long a final is remembered to tell echoes: a line and its echo end about together, but one
+/// of them may be a long sentence that is only then known.
+const ECHO_MEMORY_MS: i64 = 60_000;
 
 #[derive(Debug, Clone)]
 pub struct LiveConfig {
@@ -42,6 +46,10 @@ pub enum LiveEvent {
     Partial { track: TrackKind, text: String, start_ms: i64 },
     Final(Segment),
     Translated { id: SegmentId, text: String },
+    /// The microphone heard the speakers: what the mic track said only repeats the system track
+    /// (`echo`). With an id, that final is no line of the transcript after all; without one, the
+    /// mic track's partial ends without a final.
+    Echo { id: Option<SegmentId> },
     /// `None`: preparing failed, so no track is transcribed.
     SttFailed { track: Option<TrackKind>, reason: String },
     /// Translation has a problem. Sent for the first text that failed, and once more when the
@@ -60,6 +68,9 @@ struct Shared {
     /// nothing can slip in after `Saved`.
     closed: Mutex<bool>,
     translation_reported: AtomicBool,
+    /// The last finals of every track, to tell echoes. Held while a final is stored and sent, so
+    /// the tracks' finals are judged one after the other.
+    recent: Mutex<Vec<Segment>>,
 }
 
 impl Shared {
@@ -129,6 +140,7 @@ impl LiveTranscript {
             events: events_tx,
             closed: Mutex::new(false),
             translation_reported: AtomicBool::new(false),
+            recent: Mutex::new(Vec::new()),
         });
         // Subscribe now so frames published while the engine prepares are queued, not lost.
         let receivers: Vec<_> = cfg.tracks.iter().map(|&t| (t, bus.subscribe_track(QUEUE_FRAMES, t))).collect();
@@ -358,6 +370,24 @@ impl TrackWorker {
         }
         let end_ms = timeline.media_ms(u.end_s);
         let Some(seg) = final_segment(&self.shared.meeting, self.track, &u.text, start_ms, end_ms) else { return };
+        let mut recent = self.shared.recent.lock().unwrap_or_else(|p| p.into_inner());
+        recent.retain(|s| s.end_ms >= seg.start_ms - ECHO_MEMORY_MS);
+        if echo::is_echo(&seg, &recent) {
+            self.shared.emit(LiveEvent::Echo { id: None });
+            return;
+        }
+        recent.push(seg.clone());
+        if seg.track == TrackKind::System {
+            // What the mic said before the sentence it repeats was known.
+            let echoes: Vec<SegmentId> = recent.iter().filter(|s| echo::is_echo(s, &recent)).map(|s| s.id.clone()).collect();
+            recent.retain(|s| !echoes.contains(&s.id));
+            for id in echoes {
+                if let Err(e) = self.shared.lib.remove_segment(&id) {
+                    eprintln!("tmee: live transcript {}: cannot remove an echo: {e}", self.shared.meeting);
+                }
+                self.shared.emit(LiveEvent::Echo { id: Some(id) });
+            }
+        }
         if let Err(e) = self.shared.lib.add_segment(&seg) {
             eprintln!("tmee: live transcript {}: cannot store segment: {e}", self.shared.meeting);
         }
@@ -416,8 +446,11 @@ fn run_translator(jobs: Receiver<Job>, t: &dyn Translator, shared: &Shared) {
 fn translate_one(t: &dyn Translator, shared: &Shared, id: &SegmentId, text: &str) -> Result<(), String> {
     let translated = catch_unwind(AssertUnwindSafe(|| t.translate(text)))
         .unwrap_or_else(|p| Err(format!("translator crashed: {}", panic_message(&*p))))?;
-    if let Err(e) = shared.lib.set_translation(id, &translated) {
-        eprintln!("tmee: live transcript {}: cannot store translation: {e}", shared.meeting);
+    match shared.lib.set_translation(id, &translated) {
+        Ok(()) => {}
+        // The line turned out to be an echo while it was translated.
+        Err(tmee_store::Error::NotFound(_)) => return Ok(()),
+        Err(e) => eprintln!("tmee: live transcript {}: cannot store translation: {e}", shared.meeting),
     }
     shared.emit(LiveEvent::Translated { id: id.clone(), text: translated });
     Ok(())
