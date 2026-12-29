@@ -177,3 +177,33 @@ fn listening_after_every_track_failed_is_ignored() {
     assert!(!m.apply(&LiveEvent::Listening));
     assert_eq!(m.status(), LiveStatus::Failed("died".into()));
 }
+
+/// The microphone heard the speakers: what it repeated is no line.
+#[test]
+fn an_echo_takes_its_line_or_its_partial_away() {
+    let mut m = TranscriptModel::new(AudioPreset::SystemAndMic);
+    let (mine, echo, theirs) = (seg(TrackKind::Mic, 100, "Wait."), seg(TrackKind::Mic, 1200, "the plan is"), seg(TrackKind::System, 1000, "So the plan is to ship."));
+    for s in [&mine, &echo] {
+        m.apply(&LiveEvent::Final(s.clone()));
+    }
+    m.apply(&partial(TrackKind::Mic, 2500, "to ship"));
+    m.apply(&partial(TrackKind::System, 1000, "So the plan"));
+
+    // The final that came before the sentence it repeats. The partials are other speech.
+    assert!(m.apply(&LiveEvent::Echo { id: Some(echo.id.clone()) }));
+    let keys = |m: &TranscriptModel| m.lines().iter().map(|l| l.key.clone()).collect::<Vec<_>>();
+    assert_eq!(keys(&m), [LineKey::Segment(mine.id.clone()), LineKey::Partial(TrackKind::Mic), LineKey::Partial(TrackKind::System)]);
+    assert!(!m.apply(&LiveEvent::Echo { id: Some(echo.id.clone()) }), "nothing to take away twice");
+
+    // Finals still go where they belong, before the partials.
+    assert!(m.apply(&LiveEvent::Final(theirs.clone())));
+    assert_eq!(keys(&m), [LineKey::Segment(mine.id.clone()), LineKey::Segment(theirs.id.clone()), LineKey::Partial(TrackKind::Mic)]);
+    assert_eq!(m.line_at(5_000), Some(1));
+
+    // A partial of the microphone that ends as an echo, without a final.
+    assert!(m.apply(&LiveEvent::Echo { id: None }));
+    assert_eq!(keys(&m), [LineKey::Segment(mine.id.clone()), LineKey::Segment(theirs.id.clone())]);
+    assert!(!m.apply(&LiveEvent::Echo { id: None }));
+    // A translation that is late for a line that is gone changes nothing.
+    assert!(!m.apply(&LiveEvent::Translated { id: echo.id, text: "计划是".into() }));
+}

@@ -66,6 +66,11 @@ time without affecting the recording:
 
 "When Recording Starts" chooses which of them opens by itself (captions by default).
 
+The transcript calls what your microphone hears "Me" and what your Mac plays "Others". Without
+headphones the microphone also hears the others. macOS removes most of that; a line of yours that
+only repeats what the others say at that moment is left out of the transcript, and a caption that
+showed it is taken back.
+
 Languages apply to the next recording:
 
 - **Meeting Language** is what is spoken. Choosing one marked "— download" downloads its speech

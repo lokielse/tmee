@@ -13,6 +13,8 @@ use crate::live::{SttEngine, SttStream, SttUpdate, Translator};
 pub struct FakeStt {
     prepare_error: Option<String>,
     script: Vec<SttUpdate>,
+    /// Scripts of the streams with this many channels, instead of `script`.
+    scripts: Vec<(u16, Vec<SttUpdate>)>,
     file_result: Vec<SttUpdate>,
     /// Per-file overrides of `file_result`, matched on the file name.
     file_results: Vec<(String, Result<Vec<SttUpdate>, String>)>,
@@ -37,6 +39,13 @@ impl FakeStt {
     /// Updates emitted one per pushed 100 ms of audio.
     pub fn script(mut self, updates: Vec<SttUpdate>) -> Self {
         self.script = updates;
+        self
+    }
+
+    /// Like `script`, for the streams that are started with `channels` channels: a way to tell
+    /// the tracks of a recording apart.
+    pub fn script_for(mut self, channels: u16, updates: Vec<SttUpdate>) -> Self {
+        self.scripts.push((channels, updates));
         self
     }
 
@@ -95,7 +104,7 @@ impl SttEngine for FakeStt {
             tx: Some(tx),
             die_after_script: self.die_after_script,
             rx,
-            script: self.script.iter().cloned().collect(),
+            script: self.scripts.iter().find(|(c, _)| *c == channels).map_or(&self.script, |(_, s)| s).iter().cloned().collect(),
             pushed: self.pushed.clone(),
             frames_per_step: (sample_rate as u64 / 10).max(1),
             channels: channels.max(1) as u64,

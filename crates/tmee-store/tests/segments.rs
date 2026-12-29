@@ -219,3 +219,19 @@ fn a_refused_review_says_why_in_a_sentence_of_its_own() {
     assert_eq!(l.segments(&m).unwrap(), before);
     assert!(!l.has_previous(&m).unwrap());
 }
+
+#[test]
+fn a_removed_segment_is_gone_from_the_transcript_and_the_search() {
+    let (_d, l) = lib();
+    let m = meeting(&l);
+    let (kept, echo) = (seg(&m, TrackKind::System, 0, "ship on Friday"), seg(&m, TrackKind::Mic, 100, "ship on Friday"));
+    l.add_segment(&kept).unwrap();
+    l.add_segment(&echo).unwrap();
+    assert_eq!(l.search("Friday").unwrap().len(), 2);
+    l.remove_segment(&echo.id).unwrap();
+    assert_eq!(l.segments(&m).unwrap(), [kept]);
+    assert_eq!(l.search("Friday").unwrap().len(), 1);
+    // Twice is as good as once.
+    l.remove_segment(&echo.id).unwrap();
+    assert_eq!(l.segments(&m).unwrap().len(), 1);
+}
