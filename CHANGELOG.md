@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/lokielse/tmee/compare/v0.6.0...v0.7.0) (2026-12-29)
+
+
+### Features
+
+* speak Simplified Chinese ([#30](https://github.com/lokielse/tmee/issues/30)) ([f5178b0](https://github.com/lokielse/tmee/commit/f5178b01c8696b0f17c4ea5ea6f4143a28942a2e))
+
 ## [0.6.0](https://github.com/lokielse/tmee/compare/v0.5.0...v0.6.0) (2026-12-29)
 
 
