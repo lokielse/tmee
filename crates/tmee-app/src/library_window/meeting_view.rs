@@ -41,6 +41,7 @@ use super::transcript_list::ListSync;
 use super::view::{SIDEBAR_WIDTH, show_error};
 use super::{duration_label, started_at_label};
 use crate::app_state::format_elapsed;
+use crate::l10n::{tr, tr_text};
 use crate::menu_model::language_label;
 use crate::transcript::{TranscriptModel, TranslationHint};
 
@@ -62,8 +63,8 @@ impl Side {
 
     fn name(self) -> &'static str {
         match self {
-            Side::Summary => "Summary",
-            Side::Ask => "Ask",
+            Side::Summary => tr("Summary"),
+            Side::Ask => tr("Ask"),
         }
     }
 }
@@ -112,7 +113,8 @@ pub fn skip(position_ms: i64, delta_ms: i64, duration_ms: i64) -> i64 {
     position_ms.saturating_add(delta_ms).clamp(0, duration_ms.max(0))
 }
 
-/// English name of a BCP 47 language without its region: "English", "Chinese, Simplified".
+/// Name of a BCP 47 language without its region, in the app's language: "English",
+/// "Chinese, Simplified".
 pub(super) fn language_name(id: &str) -> String {
     let mut parts = id.split(['-', '_']);
     let mut short = parts.next().unwrap_or_default().to_owned();
@@ -196,13 +198,13 @@ enum PlayerState {
 
 fn work_label(work: Work) -> &'static str {
     match work {
-        Work::Separating => "Identifying speakers…",
-        Work::Refining(Whisper::Small) => "Refining with Whisper Small…",
-        Work::Refining(Whisper::Turbo) => "Refining with Whisper Turbo…",
-        Work::Restoring => "Restoring…",
-        Work::Preparing => "Preparing the speech model…",
-        Work::Transcribing => "Transcribing…",
-        Work::Translating => "Translating…",
+        Work::Separating => tr("Identifying speakers…"),
+        Work::Refining(Whisper::Small) => tr("Refining with Whisper Small…"),
+        Work::Refining(Whisper::Turbo) => tr("Refining with Whisper Turbo…"),
+        Work::Restoring => tr("Restoring…"),
+        Work::Preparing => tr("Preparing the speech model…"),
+        Work::Transcribing => tr("Transcribing…"),
+        Work::Translating => tr("Translating…"),
     }
 }
 
@@ -218,31 +220,32 @@ fn review_choices() -> Vec<ReviewChoice> {
     let refine = |model, title, how| ReviewChoice {
         work: Work::Refining(model),
         title,
-        description: format!(
-            "Replace recognized speech and refresh translations. {how} The first run downloads up to {} MB from GitHub. Audio stays on your Mac. You can restore the previous transcript.",
-            first_run_mb(Some(model))
+        description: trf!(
+            "Replace recognized speech and refresh translations. {how} The first run downloads up to {size} MB from GitHub. Audio stays on your Mac. You can restore the previous transcript.",
+            how = how,
+            size = first_run_mb(Some(model))
         )
         .into(),
     };
     vec![
         ReviewChoice {
             work: Work::Separating,
-            title: "Identify speakers",
-            description: format!("Group voices on this Mac and reset existing speaker names. The first run downloads up to {} MB from GitHub. Audio stays on your Mac.", first_run_mb(None)).into(),
+            title: tr("Identify speakers"),
+            description: trf!("Group voices on this Mac and reset existing speaker names. The first run downloads up to {size} MB from GitHub. Audio stays on your Mac.", size = first_run_mb(None)).into(),
         },
-        refine(Whisper::Turbo, "Refine with Whisper Turbo", "The more accurate model: two to three times slower than Small, and it needs 2.5 GB of memory."),
-        refine(Whisper::Small, "Refine with Whisper Small", "The quick model, for clear speech."),
+        refine(Whisper::Turbo, tr("Refine with Whisper Turbo"), tr("The more accurate model: two to three times slower than Small, and it needs 2.5 GB of memory.")),
+        refine(Whisper::Small, tr("Refine with Whisper Small"), tr("The quick model, for clear speech.")),
         ReviewChoice {
             work: Work::Restoring,
-            title: "Restore previous transcript",
-            description: "Swap this transcript with the previous version, including speaker names and translations.".into(),
+            title: tr("Restore previous transcript"),
+            description: tr("Swap this transcript with the previous version, including speaker names and translations.").into(),
         },
     ]
 }
 
 /// "Downloading models… 120 of 670 MB"
 fn download_label(p: Progress) -> String {
-    format!("Downloading models… {} of {} MB", p.done / 1_000_000, (p.total + 500_000) / 1_000_000)
+    trf!("Downloading models… {done} of {total} MB", done = p.done / 1_000_000, total = (p.total + 500_000) / 1_000_000)
 }
 
 /// The back button was clicked.
@@ -407,7 +410,7 @@ impl MeetingView {
             return;
         }
         self.folder = folder;
-        self.error = self.load(cx).err().map(|e| format!("Couldn't read this meeting: {e}"));
+        self.error = self.load(cx).err().map(|e| trf!("Couldn't read this meeting: {error}", error = e));
         match running(&self.id, cx) {
             Some(Work::Translating) => self.translated = true,
             Some(_) => {}
@@ -487,7 +490,7 @@ impl MeetingView {
     fn cancel_button(&self, cx: &App) -> Option<impl IntoElement + use<>> {
         let id = self.id.clone();
         can_cancel(&self.id, cx).then(|| {
-            let button = Button::new("cancel-job").ghost().xsmall().label("Cancel").on_click(move |_, _, cx| super::meeting_jobs::cancel(&id, cx));
+            let button = Button::new("cancel-job").ghost().xsmall().label(tr("Cancel")).on_click(move |_, _, cx| super::meeting_jobs::cancel(&id, cx));
             div().flex_none().debug_selector(|| "cancel-job".into()).child(button)
         })
     }
@@ -510,9 +513,9 @@ impl MeetingView {
             let this = this.clone();
             alert
                 .confirm()
-                .title("Transcribe this recording again?")
-                .description("The current transcript and its translation are replaced.")
-                .ok_text("Transcribe again")
+                .title(tr("Transcribe this recording again?"))
+                .description(tr("The current transcript and its translation are replaced."))
+                .ok_text(tr("Transcribe again"))
                 .on_ok(move |_, _, cx| {
                     let _ = this.update(cx, |v, cx| v.transcribe(cx));
                     true
@@ -721,7 +724,7 @@ impl MeetingView {
         Button::new("review")
             .outline()
             .xsmall()
-            .label("Review")
+            .label(tr("Review"))
             .dropdown_caret(true)
             .disabled(blocked)
             .dropdown_menu(move |mut menu, _, _| {
@@ -735,7 +738,7 @@ impl MeetingView {
                         let (this, description) = (this.clone(), description.clone());
                         window.open_alert_dialog(cx, move |alert, _, _| {
                             let this = this.clone();
-                            alert.confirm().title(title).description(description.clone()).ok_text("Continue").on_ok(move |_, _, cx| {
+                            alert.confirm().title(title).description(description.clone()).ok_text(tr("Continue")).on_ok(move |_, _, cx| {
                                 let _ = this.update(cx, |v, cx| {
                                     if v.can_transcribe(cx) {
                                         super::meeting_jobs::start_review(&v.lib, &v.id, work, false, cx);
@@ -752,7 +755,7 @@ impl MeetingView {
                 for (&cluster, name) in &names {
                     let this = this.clone();
                     let name = name.clone();
-                    menu = menu.item(PopupMenuItem::new(format!("Rename {name}…")).on_click(move |_, window, cx| {
+                    menu = menu.item(PopupMenuItem::new(trf!("Rename {name}…", name = tr_text(&name))).on_click(move |_, window, cx| {
                         let _ = this.update(cx, |v, cx| v.rename_voice(cluster, &name, window, cx));
                     }));
                 }
@@ -784,17 +787,17 @@ impl MeetingView {
                         })
                 });
                 body = body
-                    .child(div().text_xs().child("Recent names"))
+                    .child(div().text_xs().child(tr("Recent names")))
                     .child(h_flex().flex_wrap().gap_1().children(buttons));
             }
             let (this, field) = (this.clone(), field.clone());
-            dialog.title("Rename speaker in this meeting").w(px(390.0)).child(body).footer(
+            dialog.title(tr("Rename speaker in this meeting")).w(px(390.0)).child(body).footer(
                 gpui_kit::component::dialog::DialogFooter::new()
-                    .child(Button::new("cancel").label("Cancel").on_click(|_, w, cx| w.close_dialog(cx)))
+                    .child(Button::new("cancel").label(tr("Cancel")).on_click(|_, w, cx| w.close_dialog(cx)))
                     .child(
                         div()
                             .debug_selector(|| "save-speaker".into())
-                            .child(Button::new("save").primary().label("Save").on_click(move |_, w, cx| {
+                            .child(Button::new("save").primary().label(tr("Save")).on_click(move |_, w, cx| {
                                 let name = field.read(cx).value().to_string();
                                 let _ = this.update(cx, |v, cx| {
                                     let result = v.lib.rename_speaker(&v.id, cluster, &name).map_err(|e| e.to_string());
@@ -851,8 +854,8 @@ impl MeetingView {
                                 Button::new("transcribe-again")
                                     .outline()
                                     .xsmall()
-                                    .label("Transcribe again")
-                                    .tooltip("Replace the transcript with a new one made from the recording")
+                                    .label(tr("Transcribe again"))
+                                    .tooltip(tr("Replace the transcript with a new one made from the recording"))
                                     .disabled(!can_transcribe)
                                     .on_click(cx.listener(|v, _, window, cx| v.confirm_transcribe_again(window, cx))),
                             ),
@@ -875,7 +878,7 @@ impl MeetingView {
     fn render_export(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let this = cx.weak_entity();
         let lines = export::Lines { any: true, translated: self.model.lines().iter().any(|l| l.translation.is_some()) };
-        Button::new("export").outline().xsmall().label("Export").dropdown_caret(true).disabled(self.busy(cx)).dropdown_menu(move |menu, _, _| {
+        Button::new("export").outline().xsmall().label(tr("Export")).dropdown_caret(true).disabled(self.busy(cx)).dropdown_menu(move |menu, _, _| {
             let this = this.clone();
             export::menu(menu, lines, move |format, cx| {
                 let _ = this.update(cx, |v, cx| {
@@ -897,18 +900,18 @@ impl MeetingView {
         }
         let body = body.children(self.error.clone());
         if self.busy(cx) {
-            return body.child("Still being saved…");
+            return body.child(tr("Still being saved…"));
         }
         match self.working(cx) {
             Some(label) => body.child(working(label).children(self.cancel_button(cx))),
             None => body
-                .child("No transcript yet")
+                .child(tr("No transcript yet"))
                 .when_some(note, |d, n| d.child(div().max_w(px(360.0)).text_center().text_xs().child(n.text)))
                 .child(
                     Button::new("transcribe")
                         .primary()
                         .small()
-                        .label("Transcribe")
+                        .label(tr("Transcribe"))
                         .disabled(!self.can_transcribe(cx))
                         .on_click(cx.listener(|v, _, _, cx| v.transcribe(cx))),
                 ),
@@ -944,13 +947,13 @@ impl MeetingView {
         let bar = h_flex().flex_none().h(px(52.0)).w_full().gap(px(10.0)).px(px(16.0)).border_t_1().border_color(t.border).bg(t.sidebar);
         let ready = match &self.player {
             PlayerState::Failed(e) => {
-                let text = format!("Can't play this recording: {e}");
+                let text = trf!("Can't play this recording: {error}", error = e);
                 return bar.child(div().flex_1().min_w_0().truncate().text_xs().text_color(t.muted_foreground).child(text)).child(
                     div().flex_none().debug_selector(|| "retry-player".into()).child(
                         Button::new("retry-player")
                             .outline()
                             .xsmall()
-                            .label("Try again")
+                            .label(tr("Try again"))
                             .on_click(cx.listener(|v, _, _, cx| v.retry_player(cx))),
                     ),
                 );
@@ -971,7 +974,7 @@ impl MeetingView {
                 .rounded(ButtonRounded::Size(px(15.0)))
                 .size(px(30.0))
                 .icon(if self.playing { IconName::Pause } else { IconName::Play })
-                .tooltip(if self.playing { "Pause (Space)" } else { "Play (Space)" })
+                .tooltip(if self.playing { tr("Pause (Space)") } else { tr("Play (Space)") })
                 .disabled(!ready)
                 .on_click(cx.listener(|v, _, window, cx| {
                     v.toggle(window, cx);
@@ -983,7 +986,7 @@ impl MeetingView {
                 .xsmall()
                 .icon(Icon::empty().path(SKIP_ICONS[0]))
                 .label("10")
-                .tooltip("Back 10 seconds")
+                .tooltip(tr("Back 10 seconds"))
                 .disabled(!ready)
                 .on_click(cx.listener(|v, _, window, cx| v.skip_by(-SKIP_MS, window, cx))),
         )
@@ -993,20 +996,20 @@ impl MeetingView {
                 .xsmall()
                 .icon(Icon::empty().path(SKIP_ICONS[1]))
                 .label("10")
-                .tooltip("Forward 10 seconds")
+                .tooltip(tr("Forward 10 seconds"))
                 .disabled(!ready)
                 .on_click(cx.listener(|v, _, window, cx| v.skip_by(SKIP_MS, window, cx))),
         )
         .child(time(self.scrubbing.unwrap_or(self.position_ms)))
         .child(
             div().flex_1().min_w_0().debug_selector(|| "playback-slider".into()).child(
-                Slider::new(&self.slider).bg(t.primary).text_color(gpui_kit::white()).disabled(!ready).accessibility_label("Playback position"),
+                Slider::new(&self.slider).bg(t.primary).text_color(gpui_kit::white()).disabled(!ready).accessibility_label(tr("Playback position")),
             ),
         )
         .child(time(self.duration_ms))
         .when(matches!(&self.player, PlayerState::Ready(p) if p.has_video()), |bar| {
             bar.child(div().flex_none().debug_selector(|| "show-video".into()).child(
-                Button::new("show-video").outline().xsmall().label("Show video").on_click(cx.listener(|v, _, _, _| {
+                Button::new("show-video").outline().xsmall().label(tr("Show video")).on_click(cx.listener(|v, _, _, _| {
                     if let PlayerState::Ready(p) = &v.player {
                         p.show_video();
                     }
@@ -1014,7 +1017,7 @@ impl MeetingView {
             ))
         })
         .child(
-            Button::new("rate").outline().xsmall().label(label).tooltip("Playback speed").disabled(!ready).dropdown_menu(move |mut menu, _, _| {
+            Button::new("rate").outline().xsmall().label(label).tooltip(tr("Playback speed")).disabled(!ready).dropdown_menu(move |mut menu, _, _| {
                 for (r, label) in RATES {
                     let this = this.clone();
                     menu = menu.item(PopupMenuItem::new(label).checked(r == rate).on_click(move |_, _, cx| {
@@ -1059,7 +1062,7 @@ impl MeetingView {
                 }
                 cx.notify();
             }))
-            .children(["Transcript", Side::Summary.name(), Side::Ask.name()]);
+            .children([tr("Transcript"), Side::Summary.name(), Side::Ask.name()]);
         h_flex().flex_none().justify_center().py_1p5().border_b_1().border_color(cx.theme().border).child(div().debug_selector(|| "page-tabs".into()).child(tabs))
     }
 }

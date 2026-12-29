@@ -1,0 +1,4 @@
+/* What macOS says when it asks for a permission. The same as in Info.plist. */
+"NSMicrophoneUsageDescription" = "Tmee records your microphone so your own voice is part of the meeting transcript.";
+"NSAudioCaptureUsageDescription" = "Tmee records the sound your Mac plays so the other participants are in the transcript.";
+"NSSpeechRecognitionUsageDescription" = "Tmee transcribes your meetings on this Mac. Audio never leaves your device.";

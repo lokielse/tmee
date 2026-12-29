@@ -24,6 +24,7 @@ use super::meeting_view::{ShowSide, Side, side_title};
 use super::started_at_label;
 use super::summary_jobs::{self, SummaryJobs, SummaryState};
 use crate::ai::destination;
+use crate::l10n::tr;
 use crate::settings_window::{self, Tab};
 
 pub(super) struct SummaryPanel {
@@ -51,9 +52,9 @@ impl EventEmitter<ShowSide> for SummaryPanel {}
 pub(super) fn no_transcript(id: &MeetingId, has_transcript: bool, saving: bool, cx: &App) -> Option<&'static str> {
     let transcribing = matches!(running(id, cx), Some(Work::Preparing | Work::Transcribing | Work::Refining(_) | Work::Separating | Work::Restoring));
     if transcribing || saving || is_finishing(id, cx) {
-        Some("Waiting for the transcript…")
+        Some(tr("Waiting for the transcript…"))
     } else if !has_transcript {
-        Some("Transcribe this recording first.")
+        Some(tr("Transcribe this recording first."))
     } else {
         None
     }
@@ -99,10 +100,10 @@ impl SummaryPanel {
                     self.shown = None;
                 }
                 self.summaries = summaries;
-                self.templates = std::iter::once(built_in_template()).chain(templates).collect();
+                self.templates = std::iter::once(Template { name: tr("Default").into(), ..built_in_template() }).chain(templates).collect();
                 self.error = None;
             }
-            Err(e) => self.error = Some(format!("Couldn't read the summary: {e}")),
+            Err(e) => self.error = Some(trf!("Couldn't read the summary: {e}", e = e)),
         }
     }
 
@@ -155,12 +156,12 @@ impl SummaryPanel {
             .when(writing, |d| {
                 d.child(
                     div().debug_selector(|| "stop-summary".into()).child(
-                        Button::new("stop-summary").outline().xsmall().label("Stop").on_click(cx.listener(|p, _, _, cx| summary_jobs::cancel(&p.id, cx))),
+                        Button::new("stop-summary").outline().xsmall().label(tr("Stop")).on_click(cx.listener(|p, _, _, cx| summary_jobs::cancel(&p.id, cx))),
                     ),
                 )
             })
             .when(!writing && has_menu, |d| {
-                d.child(Button::new("summary-menu").ghost().xsmall().icon(IconName::Ellipsis).tooltip("Summary actions").dropdown_menu(
+                d.child(Button::new("summary-menu").ghost().xsmall().icon(IconName::Ellipsis).tooltip(tr("Summary actions")).dropdown_menu(
                     move |menu, _, cx| match this.upgrade() {
                         Some(p) => p.read(cx).menu(menu, &this, cx),
                         None => menu,
@@ -181,10 +182,10 @@ impl SummaryPanel {
         let mut menu = menu;
         if let Some(s) = shown {
             let template = TemplateId(s.template_id.clone());
-            let label = Self::provider(cx).map_or("Summarize again".into(), |p| format!("Summarize again with {}", p.name));
+            let label = Self::provider(cx).map_or(tr("Summarize again").into(), |p| trf!("Summarize again with {name}", name = p.name));
             menu = menu
                 .item(item(label.into(), Box::new(move |p, cx| p.start(Some(template.clone()), cx))).disabled(!can_start))
-                .item(item("Copy".into(), Box::new(|p, cx| {
+                .item(item(tr("Copy").into(), Box::new(|p, cx| {
                     if let Some(s) = p.summary() {
                         cx.write_to_clipboard(ClipboardItem::new_string(tmee_core::export::plain_citations(&s.body)));
                     }
@@ -201,7 +202,7 @@ impl SummaryPanel {
                 }))
                 .checked(checked)
             } else {
-                item(format!("Summarize as “{}”", t.name).into(), Box::new(move |p, cx| p.start(Some(id.clone()), cx))).disabled(!can_start)
+                item(trf!("Summarize as “{name}”", name = t.name).into(), Box::new(move |p, cx| p.start(Some(id.clone()), cx))).disabled(!can_start)
             });
         }
         menu
@@ -212,9 +213,9 @@ impl SummaryPanel {
         let t = cx.theme();
         let page = centered().text_color(t.muted_foreground);
         let Some(provider) = Self::provider(cx) else {
-            return page.child("Connect an AI service or an agent on this Mac to summarize meetings.").child(
+            return page.child(tr("Connect an AI service or an agent on this Mac to summarize meetings.")).child(
                 div().debug_selector(|| "set-up-ai".into()).child(
-                    Button::new("set-up-ai").primary().small().label("Set up AI").on_click(|_, _, cx| open_settings(cx)),
+                    Button::new("set-up-ai").primary().small().label(tr("Set up AI")).on_click(|_, _, cx| open_settings(cx)),
                 ),
             );
         };
@@ -225,7 +226,7 @@ impl SummaryPanel {
                 Button::new("summarize")
                     .primary()
                     .small()
-                    .label("Summarize")
+                    .label(tr("Summarize"))
                     .disabled(blocked.is_some())
                     .on_click(cx.listener(|p, _, _, cx| p.start(None, cx))),
             ),
@@ -243,14 +244,14 @@ impl SummaryPanel {
                 h_flex()
                     .gap_2()
                     .when(settings, |d| {
-                        d.child(Button::new("open-settings").outline().xsmall().label("Open Settings").on_click(|_, _, cx| open_settings(cx)))
+                        d.child(Button::new("open-settings").outline().xsmall().label(tr("Open Settings")).on_click(|_, _, cx| open_settings(cx)))
                     })
                     .child(
                         div().debug_selector(|| "retry-summary".into()).child(
                             Button::new("retry-summary")
                                 .outline()
                                 .xsmall()
-                                .label("Try again")
+                                .label(tr("Try again"))
                                 .disabled(self.blocked(cx).is_some())
                                 .on_click(cx.listener(|p, _, _, cx| summary_jobs::retry(&p.id, cx))),
                         ),
@@ -290,16 +291,16 @@ impl Render for SummaryPanel {
         let page = v_flex().size_full().min_w_0().child(self.render_header(state.as_ref(), window, cx));
 
         let failure = match &state {
-            Some(SummaryState::Waiting) => return page.child(waiting("Waiting for other summaries…".into())),
+            Some(SummaryState::Waiting) => return page.child(waiting(tr("Waiting for other summaries…").into())),
             Some(SummaryState::Writing(text)) if text.is_empty() => {
-                let name = Self::provider(cx).map_or("The model".into(), |p| p.name.clone());
-                return page.child(waiting(format!("{name} is reading the transcript…").into()));
+                let name = Self::provider(cx).map_or(tr("The model").into(), |p| p.name.clone());
+                return page.child(waiting(trf!("{name} is reading the transcript…", name = name).into()));
             }
             Some(SummaryState::Writing(text)) => {
                 let text = self.render_text("summary-draft".into(), text.clone(), cx).stream_fade(true);
                 return page
                     .child(scroll("summary-writing").child(text))
-                    .child(footer(SharedString::default()).child(h_flex().gap_2().child(Spinner::new().xsmall()).child("Writing…")));
+                    .child(footer(SharedString::default()).child(h_flex().gap_2().child(Spinner::new().xsmall()).child(tr("Writing…"))));
             }
             Some(SummaryState::Failed(e)) => Some(self.render_failure(e, cx)),
             None => None,
@@ -317,7 +318,7 @@ impl Render for SummaryPanel {
         page.when_some(failure, |d, f| d.child(f.flex_none().px_4().py_3().border_b_1().border_color(border)))
             .when(outdated, |d| {
                 d.child(
-                    div().flex_none().px_4().py_2().border_b_1().border_color(border).text_xs().text_color(muted).child("The transcript changed since this summary."),
+                    div().flex_none().px_4().py_2().border_b_1().border_color(border).text_xs().text_color(muted).child(tr("The transcript changed since this summary.")),
                 )
             })
             .child(scroll("summary").child(div().debug_selector(|| "summary-text".into()).child(text)))

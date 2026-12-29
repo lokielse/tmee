@@ -26,6 +26,7 @@ use self::spec::{Skip, arguments};
 pub use self::spec::{AgentSpec, spec, specs};
 use crate::provider::ProviderKind;
 use crate::{AiError, Cancel, Completion, Request, TextModel, normalize_base_url};
+use tmee_l10n::tr;
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(600);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -131,16 +132,16 @@ fn find_program(binary: &str, own: Option<&str>, env: &Env) -> Option<PathBuf> {
 fn command(c: &CliConfig, env: &Env) -> Result<(PathBuf, Vec<String>), AiError> {
     let spec = spec(c.agent);
     if c.agent != AgentId::Custom {
-        let missing = || AiError::NotConfigured(format!("{} isn't installed. Get it at {}, then try again.", spec.label, spec.install_url));
+        let missing = || AiError::NotConfigured(trf!("{name} isn't installed. Get it at {url}, then try again.", name = spec.label, url = spec.install_url));
         return Ok((find_program(spec.binary, c.program.as_deref(), env).ok_or_else(missing)?, Vec::new()));
     }
     let line = c.custom_command.as_deref().unwrap_or_default();
-    let mut words = split_words(line).ok_or_else(|| AiError::NotConfigured("A quote in the custom command is not closed. Fix it in Settings.".into()))?;
+    let mut words = split_words(line).ok_or_else(|| AiError::NotConfigured(tr("A quote in the custom command is not closed. Fix it in Settings.").into()))?;
     if words.is_empty() {
-        return Err(AiError::NotConfigured("Enter the command to run in Settings.".into()));
+        return Err(AiError::NotConfigured(tr("Enter the command to run in Settings.").into()));
     }
     let name = words.remove(0);
-    let program = find_program(&name, None, env).ok_or_else(|| AiError::NotConfigured(format!("There is no program “{name}”. Check the command in Settings.")))?;
+    let program = find_program(&name, None, env).ok_or_else(|| AiError::NotConfigured(trf!("There is no program “{name}”. Check the command in Settings.", name = name)))?;
     Ok((program, words))
 }
 
@@ -204,13 +205,13 @@ impl TextModel for CliAgent {
                 let mut args = spec::CODEX_NO_PLUGINS.to_vec();
                 args.extend(["mcp", "list", "--json"]);
                 servers = models::codex_servers(&probe(&args)?.stdout)
-                    .ok_or_else(|| AiError::Failed("Codex could not be started without its tools. Update it, then try again.".into()))?;
+                    .ok_or_else(|| AiError::Failed(tr("Codex could not be started without its tools. Update it, then try again.").into()))?;
             }
             AgentId::Antigravity => {
                 let help = probe(&["--help"])?;
                 let text = format!("{}\n{}", String::from_utf8_lossy(&help.stdout), help.stderr);
                 if !text.lines().any(|l| l.trim_start().starts_with("--settings")) {
-                    return Err(AiError::Failed("This version of Antigravity cannot run without tools. Update it, then try again.".into()));
+                    return Err(AiError::Failed(tr("This version of Antigravity cannot run without tools. Update it, then try again.").into()));
                 }
             }
             _ => {}
@@ -250,9 +251,9 @@ impl CliAgent {
         let name = self.name();
         match s {
             Stop::Cancelled => AiError::Cancelled,
-            Stop::TimedOut => AiError::Failed(format!("{name} took too long and was stopped. Try again.")),
-            Stop::TooMuch => AiError::Failed(format!("{name} wrote far more than a summary and was stopped.")),
-            Stop::Io(e) => AiError::Failed(format!("{name} could not be started: {e}")),
+            Stop::TimedOut => AiError::Failed(trf!("{name} took too long and was stopped. Try again.", name = name)),
+            Stop::TooMuch => AiError::Failed(trf!("{name} wrote far more than a summary and was stopped.", name = name)),
+            Stop::Io(e) => AiError::Failed(trf!("{name} could not be started: {error}", name = name, error = e)),
         }
     }
 
@@ -261,27 +262,27 @@ impl CliAgent {
         let name = self.name();
         if f.is_limit() && c.agent != AgentId::Custom {
             let next = match f.resets_at {
-                Some(at) => format!("It resets {}.", output::reset_time(at)),
-                None => "Try again later or choose another provider.".into(),
+                Some(at) => trf!("It resets {when}.", when = output::reset_time(at)),
+                None => tr("Try again later or choose another provider.").into(),
             };
-            return AiError::Quota(format!("You've reached your {} plan's limit. {next}", spec.account));
+            return AiError::Quota(trf!("You've reached your {account} plan's limit. {next}", account = spec.account, next = next));
         }
         if f.is_signed_out() || out.code != Some(0) && !spec.sign_in_command.is_empty() && sign_in::check(c.agent, program, env) == SignIn::SignedOut {
             return AiError::Auth(if spec.sign_in_command.is_empty() {
-                format!("{name} isn't signed in.")
+                trf!("{name} isn't signed in.", name = name)
             } else {
-                format!("{name} isn't signed in. Run “{}” in Terminal, then try again.", spec.sign_in_command)
+                trf!("{name} isn't signed in. Run “{command}” in Terminal, then try again.", name = name, command = spec.sign_in_command)
             });
         }
         if f.is_too_long() {
-            return AiError::TooLong(format!("This meeting is too long for {name}. Choose a model with a larger context."));
+            return AiError::TooLong(trf!("This meeting is too long for {name}. Choose a model with a larger context.", name = name));
         }
         if f.is_unknown_model(&c.model) {
-            return AiError::UnknownModel(format!("{name} has no model called “{}”. Choose another one in Settings.", c.model));
+            return AiError::UnknownModel(trf!("{name} has no model called “{model}”. Choose another one in Settings.", name = name, model = c.model));
         }
         AiError::Failed(match f.said() {
-            Some(said) => format!("{name} stopped with an error. It said: {said}"),
-            None => format!("{name} stopped without an answer. Try again."),
+            Some(said) => trf!("{name} stopped with an error. It said: {said}", name = name, said = said),
+            None => trf!("{name} stopped without an answer. Try again.", name = name),
         })
     }
 }

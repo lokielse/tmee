@@ -13,13 +13,14 @@ use tmee_model::MeetingId;
 
 use crate::app_state::{AppEvent, AppState};
 use crate::captions::{self, Ended};
+use crate::l10n::tr_text;
 use crate::library_window::{self, LiveHandle, Route};
 use crate::menu_action::MenuAction;
 use crate::settings::StartView;
 use crate::transcript::TranscriptModel;
 
 /// Why there is no transcript when the setting is off ("Live captions unavailable: ...").
-const LIVE_OFF: &str = "Live Transcript is turned off in the Tmee menu";
+const LIVE_OFF: &str = t!("Live Transcript is turned off in the Tmee menu");
 
 /// Something about the live transcript to notify the user of.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,11 +140,11 @@ impl LiveUi {
             match ev {
                 LiveEvent::SttFailed { reason, .. } if !std::mem::replace(&mut self.stt_failure_told, true) => {
                     let reason = reason.trim_end_matches('.');
-                    let body = format!("The live transcript has a problem; the recording isn't affected. {reason}.");
+                    let body = trf!("The live transcript has a problem; the recording isn't affected. {reason}.", reason = tr_text(reason));
                     notices.push(Notice { id: "live-failed", body, url: None });
                 }
                 LiveEvent::TranslationUnavailable(hint) if !std::mem::replace(&mut self.translation_told, true) => {
-                    let body = format!("Live translation isn't available, so captions show the original only. {hint}");
+                    let body = trf!("Live translation isn't available, so captions show the original only. {hint}", hint = tr_text(hint));
                     // A click opens where a language is downloaded; a provider is fixed in Tmee.
                     let url = (!self.translated_by_provider).then_some(TRANSLATION_SETTINGS_URL);
                     notices.push(Notice { id: "translation-unavailable", body, url });

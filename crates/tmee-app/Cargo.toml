@@ -22,6 +22,7 @@ crossbeam-channel = "0.5"
 # The versions and features that `tmee-ai` uses: the update check asks GitHub with them.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy"] }
 tokio = { version = "1", features = ["rt", "time"] }
+tmee-l10n = { path = "../tmee-l10n" }
 tmee-model = { path = "../tmee-model" }
 tmee-store = { path = "../tmee-store" }
 tmee-capture = { path = "../tmee-capture" }
@@ -38,7 +39,7 @@ security-framework = "3"
 # The captions panel reaches its NSWindow through GPUI's window handle.
 raw-window-handle = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSAttributedString", "NSDictionary", "NSURL", "NSArray", "NSObject", "NSGeometry", "NSLocale"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSAttributedString", "NSDictionary", "NSURL", "NSArray", "NSObject", "NSGeometry", "NSLocale", "NSObjCRuntime", "NSRange"] }
 objc2-app-kit = { version = "0.3.2", features = ["NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSButtonCell", "NSCell", "NSControl", "NSView", "NSResponder", "NSMenu", "NSMenuItem", "NSImage", "NSFont", "NSColor", "NSColorSpace", "NSAttributedString", "NSApplication", "NSFontDescriptor", "NSWorkspace", "NSText", "NSEvent", "NSAccessibilityProtocols", "NSWindow", "NSAppearance"] }
 
 [dev-dependencies]

@@ -107,6 +107,8 @@ pub struct Settings {
     pub start_view: StartView,
     /// Last captions panel frame: x, y, width, height in screen points.
     pub captions_bounds: Option<[f32; 4]>,
+    /// The language of Tmee's own words (`Language::id`). `None`: the one for the user's macOS.
+    pub app_language: Option<String>,
     /// Ask GitHub once a day whether there is a newer Tmee.
     pub check_for_updates: bool,
     /// The newest version a notification told about, so that each is told once.
@@ -131,6 +133,7 @@ impl Default for Settings {
             live_transcript: true,
             start_view: StartView::Captions,
             captions_bounds: None,
+            app_language: None,
             check_for_updates: true,
             update_notified: None,
             ai: AiSettings::default(),

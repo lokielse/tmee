@@ -14,13 +14,14 @@ use tmee_capture::macos::speech::LanguageOption;
 
 use super::{Now, SettingsView, column, field, hint};
 use crate::app_state::translation_target;
+use crate::l10n::{Language, tr};
 use crate::menu_action::MenuAction;
 use crate::menu_model::{LangItem, language_items, language_label, translation_items};
 use crate::settings::{DEFAULT_HOTKEY, StartView};
 use crate::shortcut;
 use crate::updates::{Updates, Version};
 
-const START_VIEWS: [(StartView, &str); 3] = [(StartView::Captions, "Show captions"), (StartView::MainWindow, "Open main window"), (StartView::MenuBarOnly, "Menu bar only")];
+const START_VIEWS: [(StartView, &str); 3] = [(StartView::Captions, t!("Show captions")), (StartView::MainWindow, t!("Open main window")), (StartView::MenuBarOnly, t!("Menu bar only"))];
 
 /// What a language picker lists.
 pub(super) struct Languages {
@@ -31,8 +32,8 @@ pub(super) struct Languages {
 
 fn languages(options: Option<&[LanguageOption]>, items: Vec<LangItem>) -> Languages {
     let note = match options {
-        None => Some("Loading…"),
-        Some([]) => Some("Languages couldn't be loaded"),
+        None => Some(tr("Loading…")),
+        Some([]) => Some(tr("Languages couldn't be loaded")),
         Some(_) => None,
     };
     Languages { items, note }
@@ -41,7 +42,13 @@ fn languages(options: Option<&[LanguageOption]>, items: Vec<LangItem>) -> Langua
 /// What tells that the next recording is not in the language chosen here: it goes to a folder
 /// with its own.
 pub(super) fn folder_language_hint(folder: &str, language: &str) -> String {
-    format!("Recordings saved to “{folder}” are in {}: the folder has its own language.", language_label(language))
+    trf!("Recordings saved to “{folder}” are in {language}: the folder has its own language.", folder = folder, language = language_label(language))
+}
+
+/// A choice of Tmee's own language: each language by its own name, so that it is found by who
+/// cannot read the others. `None`: the language for the user's macOS.
+pub(super) fn app_language_name(language: Option<Language>) -> &'static str {
+    language.map_or(tr("System default"), Language::name)
 }
 
 /// `list`'s items in `menu`; `pick` gets the id of the chosen one.
@@ -109,10 +116,16 @@ impl SettingsView {
     /// What is wrong with the shortcut, if anything, and whether it is a warning.
     pub(super) fn shortcut_note(&self, cx: &App) -> Option<(String, bool)> {
         if self.capturing() {
-            return Some(self.shortcut_error.map_or_else(|| ("Press the keys to use, or Esc to keep the old ones.".into(), false), |why| (why.into(), true)));
+            return Some(self.shortcut_error.map_or_else(|| (tr("Press the keys to use, or Esc to keep the old ones.").into(), false), |why| (tr(why).into(), true)));
         }
         let saved = shortcut::symbols(&self.state.read(cx).settings().hotkey);
-        Now::get(cx).shortcut_unavailable.then(|| (format!("macOS didn't let Tmee have {saved}. Another app may use it: try another one."), true))
+        Now::get(cx).shortcut_unavailable.then(|| (trf!("macOS didn't let Tmee have {shortcut}. Another app may use it: try another one.", shortcut = saved), true))
+    }
+
+    /// `None`: the language for the user's macOS. The words on screen stay as they are: Tmee
+    /// speaks one language from its launch to its end.
+    pub(super) fn set_app_language(&mut self, language: Option<Language>, cx: &mut Context<Self>) {
+        self.apply(|s| s.set_app_language(language.map(|l| l.id().to_owned())), cx);
     }
 
     // ---- what a recording starts with ----
@@ -190,26 +203,26 @@ impl SettingsView {
         let capturing = self.capturing();
         let keys = Button::new("shortcut-keys")
             .small()
-            .map(|b| if capturing { b.primary().label("Type the shortcut…") } else { b.outline().label(shortcut::symbols(&s.hotkey)) })
+            .map(|b| if capturing { b.primary().label(tr("Type the shortcut…")) } else { b.outline().label(shortcut::symbols(&s.hotkey)) })
             .on_click(cx.listener(|v, _, window, cx| v.toggle_capture(window, cx)));
         let reset = (!capturing && s.hotkey != DEFAULT_HOTKEY).then(|| {
-            let reset = Button::new("shortcut-reset").ghost().small().label("Reset").on_click(cx.listener(|v, _, _, cx| v.apply(|s| s.set_hotkey(DEFAULT_HOTKEY.into()), cx)));
+            let reset = Button::new("shortcut-reset").ghost().small().label(tr("Reset")).on_click(cx.listener(|v, _, _, cx| v.apply(|s| s.set_hotkey(DEFAULT_HOTKEY.into()), cx)));
             div().debug_selector(|| "reset-shortcut".into()).child(reset)
         });
         let muted = cx.theme().muted_foreground;
         let warning = cx.theme().warning;
         let note = match self.shortcut_note(cx) {
             Some((text, warn)) => div().text_xs().text_color(if warn { warning } else { muted }).child(text),
-            None => hint("Starts and stops a recording from any app.", cx),
+            None => hint(tr("Starts and stops a recording from any app."), cx),
         };
 
-        let start_view = START_VIEWS.iter().find(|(v, _)| *v == s.start_view).map_or("", |(_, title)| *title);
+        let start_view = START_VIEWS.iter().find(|(v, _)| *v == s.start_view).map_or("", |(_, title)| tr(title));
         let start = Button::new("start-view").outline().small().label(start_view).dropdown_caret(true).dropdown_menu({
             let (this, current) = (this.clone(), s.start_view);
             move |mut menu, _, _| {
                 for (view, title) in START_VIEWS {
                     let this = this.clone();
-                    menu = menu.item(PopupMenuItem::new(title).checked(view == current).on_click(move |_, _, cx| {
+                    menu = menu.item(PopupMenuItem::new(tr(title)).checked(view == current).on_click(move |_, _, cx| {
                         let _ = this.update(cx, |v, cx| v.set_start_view(view, cx));
                     }));
                 }
@@ -227,7 +240,7 @@ impl SettingsView {
         let translate = Button::new("translate-to")
             .outline()
             .small()
-            .label(if s.translation_enabled { language_label(&user_language) } else { "Off".into() })
+            .label(if s.translation_enabled { language_label(&user_language) } else { tr("Off").into() })
             .dropdown_caret(true)
             .disabled(locked)
             .dropdown_menu({
@@ -235,7 +248,7 @@ impl SettingsView {
                 move |menu, _, cx| {
                     let Some(list) = this.upgrade().map(|v| v.read(cx).translation_languages(cx)) else { return menu };
                     let off = this.clone();
-                    let menu = menu.scrollable(true).max_h(px(320.0)).item(PopupMenuItem::new("Off").checked(!on).on_click(move |_, _, cx| {
+                    let menu = menu.scrollable(true).max_h(px(320.0)).item(PopupMenuItem::new(tr("Off")).checked(!on).on_click(move |_, _, cx| {
                         let _ = off.update(cx, |v, cx| v.set_translation(None, cx));
                     }));
                     language_menu(menu.separator(), list, &this, |v, id, cx| v.set_translation(Some(id), cx))
@@ -243,20 +256,20 @@ impl SettingsView {
             });
         let of_folder = state.folder_language();
         let translation = if !s.translation_enabled {
-            "Captions and transcripts stay in the meeting language."
+            tr("Captions and transcripts stay in the meeting language.")
         } else if translation_target(&s, None, &*state.live_factory(), &state.meeting_language()).is_none() {
-            "The same as the meeting language: nothing is translated."
+            tr("The same as the meeting language: nothing is translated.")
         } else {
-            "Captions and transcripts show both languages."
+            tr("Captions and transcripts show both languages.")
         };
 
         let updates = cx.try_global::<Updates>().cloned().unwrap_or_default();
-        let check = Button::new("check-updates").outline().small().label("Check Now").disabled(updates.checking).on_click(cx.listener(|v, _, _, _| {
+        let check = Button::new("check-updates").outline().small().label(tr("Check Now")).disabled(updates.checking).on_click(cx.listener(|v, _, _, _| {
             let _ = v.actions.send(MenuAction::CheckForUpdates);
         }));
         // Tmee installs nothing itself: the page of the release has the download.
         let download = updates.available.map(|new| {
-            let page = Button::new("download-update").primary().small().label("Download…").on_click(move |_, _, cx| cx.open_url(&new.page()));
+            let page = Button::new("download-update").primary().small().label(tr("Download…")).on_click(move |_, _, cx| cx.open_url(&new.page()));
             div().debug_selector(|| "download-update".into()).child(page)
         });
         let found = div()
@@ -267,6 +280,20 @@ impl SettingsView {
             .child(div().flex_none().debug_selector(|| "check-updates".into()).child(check))
             .children(download);
 
+        let chosen = s.app_language.as_deref().and_then(Language::from_id);
+        let app_language = Button::new("app-language").outline().small().label(app_language_name(chosen)).dropdown_caret(true).dropdown_menu({
+            let this = this.clone();
+            move |mut menu, _, _| {
+                for language in std::iter::once(None).chain(Language::ALL.map(Some)) {
+                    let this = this.clone();
+                    menu = menu.item(PopupMenuItem::new(app_language_name(language)).checked(language == chosen).on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |v, cx| v.set_app_language(language, cx));
+                    }));
+                }
+                menu
+            }
+        });
+
         let folder = state.library().media_root().to_owned();
         let shown = home_relative(&folder);
 
@@ -274,29 +301,29 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap_4()
-            .when(locked, |d| d.child(div().text_sm().text_color(muted).child("Recording now. What it started with can be changed when it has ended.")))
-            .child(field("Shortcut", cx).child(column().child(div().flex().items_center().gap_2().child(div().debug_selector(|| "shortcut".into()).child(keys)).children(reset)).child(note)))
-            .child(field("When starting", cx).child(div().flex().child(start)))
-            .child(field("Live transcript", cx).child(toggle(
+            .when(locked, |d| d.child(div().text_sm().text_color(muted).child(tr("Recording now. What it started with can be changed when it has ended."))))
+            .child(field(tr("Shortcut"), cx).child(column().child(div().flex().items_center().gap_2().child(div().debug_selector(|| "shortcut".into()).child(keys)).children(reset)).child(note)))
+            .child(field(tr("When starting"), cx).child(div().flex().child(start)))
+            .child(field(tr("Live transcript"), cx).child(toggle(
                 "live-transcript",
-                "Transcribe while recording",
-                "Captions need it. Without it, transcribe a meeting afterwards on its page.",
+                tr("Transcribe while recording"),
+                tr("Captions need it. Without it, transcribe a meeting afterwards on its page."),
                 s.live_transcript,
                 locked,
                 cx.listener(|v, on: &bool, _, cx| v.set_live_transcript(*on, cx)),
                 cx,
             )))
-            .child(field("Language", cx).child(
+            .child(field(tr("Language"), cx).child(
                 column()
                     .child(div().flex().child(meeting))
-                    .child(hint("What is spoken in your meetings. A new language downloads its speech model first.", cx))
+                    .child(hint(tr("What is spoken in your meetings. A new language downloads its speech model first."), cx))
                     .when_some(of_folder, |d, (folder, language)| d.child(div().debug_selector(|| "folder-language-note".into()).child(hint(folder_language_hint(&folder, &language), cx)))),
             ))
-            .child(field("Translate to", cx).child(column().child(div().flex().child(translate)).child(hint(translation, cx))))
-            .child(field("Reminder", cx).child(toggle(
+            .child(field(tr("Translate to"), cx).child(column().child(div().flex().child(translate)).child(hint(translation, cx))))
+            .child(field(tr("Reminder"), cx).child(toggle(
                 "reminder",
-                "Remind me to record",
-                "Asks when another app starts to use the microphone.",
+                tr("Remind me to record"),
+                tr("Asks when another app starts to use the microphone."),
                 s.reminder_enabled,
                 false,
                 cx.listener(|v, on: &bool, _, cx| {
@@ -305,10 +332,10 @@ impl SettingsView {
                 }),
                 cx,
             )))
-            .child(field("Speakers", cx).child(toggle(
+            .child(field(tr("Speakers"), cx).child(toggle(
                 "identify-speakers",
-                "Identify speakers after recording",
-                "Tells the voices apart on this Mac. Downloads 64 MB on first use.",
+                tr("Identify speakers after recording"),
+                tr("Tells the voices apart on this Mac. Downloads 64 MB on first use."),
                 s.identify_speakers,
                 false,
                 cx.listener(|v, on: &bool, _, cx| {
@@ -317,12 +344,15 @@ impl SettingsView {
                 }),
                 cx,
             )))
+            .child(field(tr("App language"), cx).child(
+                column().child(div().flex().child(div().debug_selector(|| "app-language".into()).child(app_language))).child(hint(tr("The language of Tmee itself. A change applies when Tmee is opened again."), cx)),
+            ))
             .child(
-                field("Updates", cx).child(
+                field(tr("Updates"), cx).child(
                     toggle(
                         "check-for-updates",
-                        "Check for updates automatically",
-                        "Asks GitHub once a day. Nothing about you or your meetings is sent.",
+                        tr("Check for updates automatically"),
+                        tr("Asks GitHub once a day. Nothing about you or your meetings is sent."),
                         s.check_for_updates,
                         false,
                         cx.listener(|v, on: &bool, _, cx| {
@@ -335,7 +365,7 @@ impl SettingsView {
                 ),
             )
             .child(
-                field("Recordings", cx).child(
+                field(tr("Recordings"), cx).child(
                     column()
                         .child(
                             div()
@@ -343,9 +373,9 @@ impl SettingsView {
                                 .items_center()
                                 .gap_2()
                                 .child(div().min_w_0().text_sm().truncate().child(shown))
-                                .child(Button::new("show-recordings").outline().small().flex_none().label("Show in Finder").on_click(move |_, _, cx| cx.reveal_path(&folder))),
+                                .child(Button::new("show-recordings").outline().small().flex_none().label(tr("Show in Finder")).on_click(move |_, _, cx| cx.reveal_path(&folder))),
                         )
-                        .child(hint("Audio and video stay in this folder on your Mac.", cx)),
+                        .child(hint(tr("Audio and video stay in this folder on your Mac."), cx)),
                 ),
             )
             .into_any_element()

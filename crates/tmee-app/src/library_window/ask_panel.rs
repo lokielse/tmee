@@ -21,9 +21,10 @@ use super::meeting_view::{ShowSide, Side, side_title};
 use super::started_at_label;
 use super::summary_panel::{centered, no_transcript, open_settings};
 use crate::ai::destination;
+use crate::l10n::tr;
 
 /// Offered while nothing was asked yet.
-const SUGGESTIONS: [&str; 3] = ["What were the main points?", "What do I have to do?", "What was left open?"];
+const SUGGESTIONS: [&str; 3] = [t!("What were the main points?"), t!("What do I have to do?"), t!("What was left open?")];
 /// Scrolled back this close to the end, the end is followed again.
 const FOLLOW: Pixels = px(32.0);
 
@@ -73,7 +74,7 @@ impl AskPanel {
                 self.answers = answers;
                 self.error = None;
             }
-            Err(e) => self.error = Some(format!("Couldn't read the answers: {e}")),
+            Err(e) => self.error = Some(trf!("Couldn't read the answers: {e}", e = e)),
         }
     }
 
@@ -119,7 +120,7 @@ impl AskPanel {
     /// Forgets what was asked about this meeting, also what is being answered.
     fn clear(&mut self, cx: &mut Context<Self>) {
         ask_jobs::cancel(&self.id, cx);
-        self.error = self.lib.clear_answers(&self.id).err().map(|e| format!("Couldn't clear the answers: {e}"));
+        self.error = self.lib.clear_answers(&self.id).err().map(|e| trf!("Couldn't clear the answers: {e}", e = e));
         if self.error.is_none() {
             self.answers.clear();
         }
@@ -136,7 +137,7 @@ impl AskPanel {
         if let Some((input, _)) = &self.input {
             return input.clone();
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Ask about this meeting"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Ask about this meeting")));
         let entered = cx.subscribe_in(&input, window, |p, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 p.submit(window, cx);
@@ -166,16 +167,16 @@ impl AskPanel {
                 d.child(
                     div()
                         .debug_selector(|| "stop-answer".into())
-                        .child(Button::new("stop-answer").outline().xsmall().label("Stop").on_click(cx.listener(|p, _, _, cx| ask_jobs::cancel(&p.id, cx)))),
+                        .child(Button::new("stop-answer").outline().xsmall().label(tr("Stop")).on_click(cx.listener(|p, _, _, cx| ask_jobs::cancel(&p.id, cx)))),
                 )
             })
             .when(!writing && has_menu, |d| {
-                d.child(Button::new("ask-menu").ghost().xsmall().icon(IconName::Ellipsis).tooltip("Question actions").dropdown_menu(move |menu, _, _| {
+                d.child(Button::new("ask-menu").ghost().xsmall().icon(IconName::Ellipsis).tooltip(tr("Question actions")).dropdown_menu(move |menu, _, _| {
                     let (copy, clear) = (this.clone(), this.clone());
-                    menu.item(PopupMenuItem::new("Copy").disabled(!has_answers).on_click(move |_, _, cx| {
+                    menu.item(PopupMenuItem::new(tr("Copy")).disabled(!has_answers).on_click(move |_, _, cx| {
                         let _ = copy.update(cx, |p, cx| p.copy(cx));
                     }))
-                    .item(PopupMenuItem::new("Clear").on_click(move |_, _, cx| {
+                    .item(PopupMenuItem::new(tr("Clear")).on_click(move |_, _, cx| {
                         let _ = clear.update(cx, |p, cx| p.clear(cx));
                     }))
                 }))
@@ -186,22 +187,23 @@ impl AskPanel {
     fn render_start(&self, cx: &mut Context<Self>) -> Div {
         let page = centered().text_color(cx.theme().muted_foreground);
         let Some(provider) = Self::provider(cx) else {
-            return page.child("Connect an AI service or an agent on this Mac to ask about meetings.").child(
+            return page.child(tr("Connect an AI service or an agent on this Mac to ask about meetings.")).child(
                 div().debug_selector(|| "set-up-ai-to-ask".into()).child(
-                    Button::new("set-up-ai-to-ask").primary().small().label("Set up AI").on_click(|_, _, cx| open_settings(cx)),
+                    Button::new("set-up-ai-to-ask").primary().small().label(tr("Set up AI")).on_click(|_, _, cx| open_settings(cx)),
                 ),
             );
         };
         let blocked = self.blocked(cx);
         let hint: SharedString = blocked.map_or_else(|| destination(provider).into(), Into::into);
         let suggestions = SUGGESTIONS.iter().enumerate().map(|(ix, question)| {
+            let question = tr(question);
             div().debug_selector(move || format!("suggestion-{ix}")).child(
-                Button::new(("suggestion", ix)).outline().small().label(*question).disabled(blocked.is_some()).on_click(cx.listener(|p, _, _, cx| {
+                Button::new(("suggestion", ix)).outline().small().label(question).disabled(blocked.is_some()).on_click(cx.listener(|p, _, _, cx| {
                     p.ask(question, cx);
                 })),
             )
         });
-        page.child("Ask anything about this meeting.").child(v_flex().gap_1p5().items_center().children(suggestions)).child(div().text_xs().child(hint))
+        page.child(tr("Ask anything about this meeting.")).child(v_flex().gap_1p5().items_center().children(suggestions)).child(div().text_xs().child(hint))
     }
 
     fn render_question(&self, question: SharedString, cx: &App) -> Div {
@@ -232,8 +234,8 @@ impl AskPanel {
         let page = v_flex().gap_2().child(self.render_question(asked.question.clone(), cx));
         match &asked.state {
             AskState::Writing(text) if text.is_empty() => {
-                let name = Self::provider(cx).map_or("The model".into(), |p| p.name.clone());
-                page.child(h_flex().px_1().gap_2().text_sm().text_color(muted).child(Spinner::new().xsmall()).child(format!("{name} is reading the transcript…")))
+                let name = Self::provider(cx).map_or(tr("The model").into(), |p| p.name.clone());
+                page.child(h_flex().px_1().gap_2().text_sm().text_color(muted).child(Spinner::new().xsmall()).child(trf!("{name} is reading the transcript…", name = name)))
             }
             // Its citations are still line numbers: nothing to look up or to play.
             AskState::Writing(text) => page.child(div().px_1().child(cited_text("answer-draft".into(), text.clone(), |_, _| None, |_, _| {}).stream_fade(true))),
@@ -246,13 +248,13 @@ impl AskPanel {
         v_flex().px_1().gap_2().text_sm().child(div().text_color(cx.theme().danger).child(e.to_string())).child(
             h_flex()
                 .gap_2()
-                .when(settings, |d| d.child(Button::new("open-settings-to-ask").outline().xsmall().label("Open Settings").on_click(|_, _, cx| open_settings(cx))))
+                .when(settings, |d| d.child(Button::new("open-settings-to-ask").outline().xsmall().label(tr("Open Settings")).on_click(|_, _, cx| open_settings(cx))))
                 .child(
                     div().debug_selector(|| "retry-answer".into()).child(
                         Button::new("retry-answer")
                             .outline()
                             .xsmall()
-                            .label("Try again")
+                            .label(tr("Try again"))
                             .disabled(!self.can_ask(cx))
                             .on_click(cx.listener(|p, _, _, cx| ask_jobs::retry(&p.id, cx))),
                     ),
@@ -277,7 +279,7 @@ impl AskPanel {
                         .primary()
                         .small()
                         .icon(IconName::ArrowUp)
-                        .tooltip("Ask")
+                        .tooltip(tr("Ask"))
                         .disabled(!can_ask || writing)
                         .on_click(cx.listener(|p, _, window, cx| p.submit(window, cx))),
                 ),

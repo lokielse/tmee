@@ -5,6 +5,7 @@ use serde_json::Value;
 use super::AgentId;
 use super::runner::Output;
 use crate::local_time::local_time;
+use tmee_l10n::tr;
 
 /// Why a run gave no answer.
 #[derive(Debug, Default)]
@@ -122,7 +123,7 @@ impl Reader {
                     return Err(last_words(failure));
                 }
                 if r["stop_reason"] == "max_tokens" {
-                    failure.message = "The answer reached the length limit.".into();
+                    failure.message = tr("The answer reached the length limit.").into();
                     return Err(failure);
                 }
                 if text.is_empty() {
@@ -223,10 +224,10 @@ fn redact(line: &str) -> String {
 pub(crate) fn reset_time(at: i64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let (t, today) = (local_time(at), local_time(now));
-    let time = format!("at {:02}:{:02}", t.tm_hour, t.tm_min);
+    let time = trf!("at {time}", time = format!("{:02}:{:02}", t.tm_hour, t.tm_min));
     if (t.tm_year, t.tm_yday) == (today.tm_year, today.tm_yday) {
         return time;
     }
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    format!("on {} {} {time}", MONTHS[t.tm_mon.clamp(0, 11) as usize], t.tm_mday)
+    const MONTHS: [&str; 12] = [t!("Jan"), t!("Feb"), t!("Mar"), t!("Apr"), t!("May"), t!("Jun"), t!("Jul"), t!("Aug"), t!("Sep"), t!("Oct"), t!("Nov"), t!("Dec")];
+    trf!("on {month} {day} {time}", month = tr(MONTHS[t.tm_mon.clamp(0, 11) as usize]), day = t.tm_mday, time = time)
 }

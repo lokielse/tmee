@@ -30,6 +30,7 @@ use self::providers::{EditorEvent, Line, ProviderEditor, agent_line, api_line, c
 use self::templates::TemplateEditor;
 use crate::ai::Ai;
 use crate::app_state::AppState;
+use crate::l10n::{tr, tr_text};
 use crate::library_window::sync_theme;
 use crate::menu_action::MenuAction;
 use crate::menu_model::Lists;
@@ -48,9 +49,9 @@ impl Tab {
 
     fn title(self) -> &'static str {
         match self {
-            Tab::General => "General",
-            Tab::Ai => "AI",
-            Tab::Templates => "Templates",
+            Tab::General => tr("General"),
+            Tab::Ai => tr("AI"),
+            Tab::Templates => tr("Templates"),
         }
     }
 }
@@ -69,9 +70,9 @@ pub struct Deps {
 impl Global for Deps {}
 
 /// The choice of the provider that answers questions while none is chosen for that.
-const SAME_AS_SUMMARIES: &str = "Same as summaries";
+const SAME_AS_SUMMARIES: &str = t!("Same as summaries");
 /// What translates until a provider is chosen for it.
-const TRANSLATION_BY_MAC: &str = "macOS · on this Mac";
+const TRANSLATION_BY_MAC: &str = t!("macOS · on this Mac");
 
 /// The providers that are quick enough to translate what is being said: an agent starts a
 /// program for every answer.
@@ -82,8 +83,8 @@ fn translators(ai: &AiSettings) -> Vec<&ProviderConfig> {
 /// Where the sentences of a meeting go to be translated.
 fn translation_note(ai: &AiSettings) -> String {
     match ai.translation_provider() {
-        Some(p) => format!("Sends each sentence to {} as it is said, with the folder's brief and glossary.", p.name),
-        None => "Translates on this Mac, with the languages downloaded in System Settings.".into(),
+        Some(p) => trf!("Sends each sentence to {name} as it is said, with the folder's brief and glossary.", name = p.name),
+        None => tr("Translates on this Mac, with the languages downloaded in System Settings.").into(),
     }
 }
 
@@ -172,9 +173,9 @@ pub fn open(tab: Tab, cx: &mut App) {
     }
     WINDOW.with(|w| *w.borrow_mut() = Slot::Opening(tab));
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(640.0), px(640.0)), cx))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(640.0), px(720.0)), cx))),
         window_min_size: Some(size(px(560.0), px(420.0))),
-        titlebar: Some(TitlebarOptions { title: Some("Tmee Settings".into()), ..Default::default() }),
+        titlebar: Some(TitlebarOptions { title: Some(tr("Tmee Settings").into()), ..Default::default() }),
         focus: true,
         ..Default::default()
     };
@@ -249,7 +250,7 @@ impl SettingsView {
             let s = state.read(cx);
             (s.library().clone(), s.settings().ai.user_name.clone().unwrap_or_default())
         };
-        let user_name = cx.new(|cx| InputState::new(window, cx).default_value(name).placeholder("As others call you in meetings"));
+        let user_name = cx.new(|cx| InputState::new(window, cx).default_value(name).placeholder(tr("As others call you in meetings")));
         let subscriptions = vec![
             cx.subscribe(&user_name, |v, input, ev: &InputEvent, cx| {
                 if let InputEvent::Change = ev {
@@ -370,7 +371,7 @@ impl SettingsView {
     fn add_agent(&mut self, agent: AgentId, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.free_id(if agent == AgentId::Custom { "command" } else { spec(agent).binary }, cx);
         let cli = Some(CliConfig::new(agent));
-        let c = ProviderConfig { id, kind: ProviderKind::Cli, name: spec(agent).label.into(), base_url: String::new(), model: String::new(), cli };
+        let c = ProviderConfig { id, kind: ProviderKind::Cli, name: tr_text(spec(agent).label), base_url: String::new(), model: String::new(), cli };
         self.edit(c, true, window, cx);
     }
 
@@ -473,7 +474,7 @@ impl SettingsView {
     fn ai_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let ai = self.settings(cx).clone();
         let chosen = ai.summary_provider().cloned();
-        let label = chosen.as_ref().map_or_else(|| if ai.providers.is_empty() { "Add a provider below".into() } else { "Choose a provider".into() }, choice_label);
+        let label = chosen.as_ref().map_or_else(|| if ai.providers.is_empty() { tr("Add a provider below").into() } else { tr("Choose a provider").into() }, choice_label);
         let this = cx.entity().downgrade();
         let choices = ai.providers.clone();
         let current = ai.summary_provider.clone();
@@ -488,7 +489,7 @@ impl SettingsView {
             menu
         });
         let (this, choices, asking) = (cx.entity().downgrade(), ai.providers.clone(), ai.ask_provider.clone());
-        let asking_label = ai.ask_provider.as_ref().and_then(|id| ai.providers.iter().find(|p| p.id == *id)).map_or_else(|| SAME_AS_SUMMARIES.into(), choice_label);
+        let asking_label = ai.ask_provider.as_ref().and_then(|id| ai.providers.iter().find(|p| p.id == *id)).map_or_else(|| tr(SAME_AS_SUMMARIES).into(), choice_label);
         let ask_picker = Button::new("ask-provider").outline().small().label(asking_label).dropdown_caret(true).disabled(choices.is_empty()).dropdown_menu(move |mut menu, _, _| {
             let choose = |id: Option<String>| {
                 let this = this.clone();
@@ -497,7 +498,7 @@ impl SettingsView {
                     let _ = this.update(cx, |v, cx| v.change(|ai| ai.ask_provider = id, cx));
                 }
             };
-            menu = menu.item(PopupMenuItem::new(SAME_AS_SUMMARIES).checked(asking.is_none()).on_click(choose(None))).separator();
+            menu = menu.item(PopupMenuItem::new(tr(SAME_AS_SUMMARIES)).checked(asking.is_none()).on_click(choose(None))).separator();
             for p in &choices {
                 menu = menu.item(PopupMenuItem::new(choice_label(p)).checked(asking.as_ref() == Some(&p.id)).on_click(choose(Some(p.id.clone()))));
             }
@@ -506,7 +507,7 @@ impl SettingsView {
         let this = cx.entity().downgrade();
         let choices: Vec<ProviderConfig> = translators(&ai).into_iter().cloned().collect();
         let translating = ai.translation_provider().map(|p| p.id.clone());
-        let translating_label = ai.translation_provider().map_or_else(|| TRANSLATION_BY_MAC.into(), choice_label);
+        let translating_label = ai.translation_provider().map_or_else(|| tr(TRANSLATION_BY_MAC).into(), choice_label);
         let translation_picker =
             Button::new("translation-provider").outline().small().label(translating_label).dropdown_caret(true).disabled(choices.is_empty()).dropdown_menu(move |mut menu, _, _| {
                 let choose = |id: Option<String>| {
@@ -516,32 +517,32 @@ impl SettingsView {
                         let _ = this.update(cx, |v, cx| v.change(|ai| ai.translation_provider = id, cx));
                     }
                 };
-                menu = menu.item(PopupMenuItem::new(TRANSLATION_BY_MAC).checked(translating.is_none()).on_click(choose(None))).separator();
+                menu = menu.item(PopupMenuItem::new(tr(TRANSLATION_BY_MAC)).checked(translating.is_none()).on_click(choose(None))).separator();
                 for p in &choices {
                     menu = menu.item(PopupMenuItem::new(choice_label(p)).checked(translating.as_ref() == Some(&p.id)).on_click(choose(Some(p.id.clone()))));
                 }
                 menu
             });
         let automatic = match &chosen {
-            Some(p) => format!("Sends each transcript to {}.", p.name),
-            None => "Choose a provider first.".into(),
+            Some(p) => trf!("Sends each transcript to {name}.", name = p.name),
+            None => tr("Choose a provider first.").into(),
         };
         div()
             .flex()
             .flex_col()
             .gap_4()
-            .child(field("Your name", cx).child(column().child(Input::new(&self.user_name).small()).child(hint("Used to find your tasks.", cx))))
-            .child(field("Summaries use", cx).child(div().flex().child(picker)))
-            .child(field("Questions use", cx).child(div().flex().child(ask_picker)))
-            .child(field("Translation uses", cx).child(column().child(div().flex().child(translation_picker)).child(hint(translation_note(&ai), cx))))
+            .child(field(tr("Your name"), cx).child(column().child(Input::new(&self.user_name).small()).child(hint(tr("Used to find your tasks."), cx))))
+            .child(field(tr("Summaries use"), cx).child(div().flex().child(picker)))
+            .child(field(tr("Questions use"), cx).child(div().flex().child(ask_picker)))
+            .child(field(tr("Translation uses"), cx).child(column().child(div().flex().child(translation_picker)).child(hint(translation_note(&ai), cx))))
             .child(
-                field("Automatic", cx).child(
+                field(tr("Automatic"), cx).child(
                     column()
                         .child(
                             div().h_6().flex().items_center().child(Switch::new("auto-summarize")
                                 .small()
                                 .checked(ai.auto_summarize)
-                                .label("Summarize after each meeting")
+                                .label(tr("Summarize after each meeting"))
                                 .on_click(cx.listener(|v, on: &bool, _, cx| {
                                     let on = *on;
                                     v.change(|ai| ai.auto_summarize = on, cx);
@@ -550,7 +551,7 @@ impl SettingsView {
                         .child(hint(automatic, cx)),
                 ),
             )
-            .child(field("Providers", cx).child(self.provider_list(&ai, cx)))
+            .child(field(tr("Providers"), cx).child(self.provider_list(&ai, cx)))
             .into_any_element()
     }
 
@@ -558,7 +559,7 @@ impl SettingsView {
         let t = cx.theme();
         let (border, bar) = (t.border, t.muted.opacity(0.5));
         let mut rows: Vec<AnyElement> = Vec::new();
-        for (title, agents) in [("Subscription", true), ("API key", false)] {
+        for (title, agents) in [(tr("Subscription"), true), (tr("API key"), false)] {
             let group: Vec<_> = ai.providers.iter().filter(|p| p.cli.is_some() == agents).collect();
             if group.is_empty() {
                 continue;
@@ -604,16 +605,16 @@ impl SettingsView {
                     .child(div().text_xs().text_color(if line.warn { t.warning } else { t.muted_foreground }).child(line.text)),
             )
             .when_some(line.install, |d, url| {
-                d.child(Button::new(SharedString::from(format!("install-{}", p.id))).outline().small().label("Install…").on_click(move |_, _, cx| cx.open_url(url)))
+                d.child(Button::new(SharedString::from(format!("install-{}", p.id))).outline().small().label(tr("Install…")).on_click(move |_, _, cx| cx.open_url(url)))
             })
             .when(line.recheck, |d| {
-                d.child(Button::new(SharedString::from(format!("check-{}", p.id))).outline().small().label("Check again").on_click(cx.listener(|v, _, _, cx| v.check_agents(cx))))
+                d.child(Button::new(SharedString::from(format!("check-{}", p.id))).outline().small().label(tr("Check again")).on_click(cx.listener(|v, _, _, cx| v.check_agents(cx))))
             })
             .child(
                 Button::new(SharedString::from(format!("edit-{}", p.id)))
                     .outline()
                     .small()
-                    .label("Edit")
+                    .label(tr("Edit"))
                     .on_click(cx.listener(move |v, _, window, cx| v.edit(config.clone(), false, window, cx))),
             )
     }
@@ -629,25 +630,25 @@ impl SettingsView {
                 (s, added, missing)
             })
             .collect();
-        Button::new("add-provider").outline().small().icon(IconName::Plus).label("Add").dropdown_caret(true).dropdown_menu(move |mut menu, _, _| {
-            menu = menu.label("Subscription");
+        Button::new("add-provider").outline().small().icon(IconName::Plus).label(tr("Add")).dropdown_caret(true).dropdown_menu(move |mut menu, _, _| {
+            menu = menu.label(tr("Subscription"));
             for (s, added, missing) in &agents {
                 let (this, id) = (this.clone(), s.id);
                 menu = if *missing && !*added {
-                    menu.item(PopupMenuItem::link(format!("Install {}…", s.label), s.install_url))
+                    menu.item(PopupMenuItem::link(trf!("Install {name}…", name = s.label), s.install_url))
                 } else {
-                    let label = if s.id == AgentId::Custom { "Custom command…" } else { s.label };
+                    let label = if s.id == AgentId::Custom { tr("Custom command…") } else { s.label };
                     menu.item(PopupMenuItem::new(label).disabled(*added).on_click(move |_, window, cx| {
                         let _ = this.update(cx, |v, cx| v.add_agent(id, window, cx));
                     }))
                 };
             }
             let is_local = |p: &ProviderConfig| matches!(p.id.as_str(), "ollama" | "lmstudio");
-            for (title, local) in [("API key", false), ("On this Mac", true)] {
+            for (title, local) in [(tr("API key"), false), (tr("On this Mac"), true)] {
                 menu = menu.separator().label(title);
                 for p in presets().into_iter().filter(|p| is_local(p) == local) {
                     let this = this.clone();
-                    let label = if p.id == "custom" { "OpenAI-compatible…".into() } else { p.name.clone() };
+                    let label = if p.id == "custom" { tr("OpenAI-compatible…").into() } else { p.name.clone() };
                     menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                         let _ = this.update(cx, |v, cx| v.add_preset(&p, window, cx));
                     }));

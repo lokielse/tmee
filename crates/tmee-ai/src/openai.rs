@@ -11,6 +11,7 @@ use crate::failure::{CONNECT_TIMEOUT, READ_TIMEOUT, Reported, run};
 use crate::provider::{Endpoint, ProviderKind, is_loopback};
 use crate::sse::Decoder;
 use crate::{AiError, Cancel, Completion, Request, TextModel};
+use tmee_l10n::tr;
 
 pub(crate) struct OpenAi(pub Endpoint);
 
@@ -36,7 +37,7 @@ pub(crate) fn models(e: &Endpoint) -> Result<Vec<String>, AiError> {
     run(&Cancel::default(), async {
         let r = e.send(e.client()?.get(format!("{}/models", e.base_url))).await?.map_err(|r| e.reported(&r))?;
         let body = tokio::time::timeout(READ_TIMEOUT, r.bytes()).await.map_err(|_| e.timed_out())?.map_err(|_| e.broken_off())?;
-        let list: List = serde_json::from_slice(&body).map_err(|_| AiError::Failed(format!("{} did not send a list of models. Type the model's name.", e.name)))?;
+        let list: List = serde_json::from_slice(&body).map_err(|_| AiError::Failed(trf!("{name} did not send a list of models. Type the model's name.", name = e.name)))?;
         // Gemini lists "models/gemini-…" and accepts the short name.
         Ok(list.data.into_iter().map(|m| m.id.strip_prefix("models/").map(String::from).unwrap_or(m.id)).collect())
     })
@@ -82,7 +83,7 @@ impl Endpoint {
         if is_loopback(&self.base_url) {
             b = b.no_proxy();
         }
-        b.build().map_err(|e| AiError::Failed(format!("Could not start the request: {e}")))
+        b.build().map_err(|e| AiError::Failed(trf!("Could not start the request: {error}", error = e)))
     }
 
     /// Sends it. The inner error is what the server had to say against it.
@@ -92,7 +93,7 @@ impl Endpoint {
         }
         let r = tokio::time::timeout(self.first_byte_timeout(), r.send()).await.map_err(|_| self.timed_out())?;
         let r = r.map_err(|e| match e {
-            e if e.is_builder() => AiError::Auth(format!("The API key of {} has characters that cannot be sent. Enter it again in Settings.", self.name)),
+            e if e.is_builder() => AiError::Auth(trf!("The API key of {name} has characters that cannot be sent. Enter it again in Settings.", name = self.name)),
             e if e.is_connect() || e.is_timeout() => self.unreachable(),
             _ => self.broken_off(),
         })?;
@@ -197,7 +198,7 @@ fn fewest_tokens(text: &str) -> u64 {
 }
 
 fn read_in_part() -> AiError {
-    AiError::TooLong("The model read only part of this meeting. Choose a model with a larger context, or raise the context length in Ollama or LM Studio.".into())
+    AiError::TooLong(tr("The model read only part of this meeting. Choose a model with a larger context, or raise the context length in Ollama or LM Studio.").into())
 }
 
 #[derive(Default)]

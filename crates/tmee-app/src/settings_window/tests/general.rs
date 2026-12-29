@@ -6,9 +6,11 @@ use std::rc::Rc;
 use gpui_kit::{KeyBinding, Modifiers, TestAppContext, VisualTestContext, actions};
 use tmee_capture::macos::speech::{LangStatus, LanguageOption};
 
+use super::super::general::app_language_name;
 use super::super::{Now, Tab, capturing_shortcut, install, open, set_now, set_updates};
 use super::{T, deps, window_at};
 use crate::ai::test_support::FakeAi;
+use crate::l10n::Language;
 use crate::menu_action::MenuAction;
 use crate::settings::{DEFAULT_HOTKEY, Settings, StartView};
 use crate::shortcut::NEEDS_MODIFIER;
@@ -253,4 +255,19 @@ fn updates_are_checked_for_when_asked_and_downloaded_from_their_page(cx: &mut Te
     cx.update(|_, cx| set_updates(&Updates { checking: false, available: None, last: Some(Ok(())) }, cx));
     cx.run_until_parked();
     assert!(cx.debug_bounds("download-update").is_none(), "the window follows what the app finds out");
+}
+
+#[gpui_kit::test]
+fn the_language_of_the_app_is_chosen_for_its_next_launch(cx: &mut TestAppContext) {
+    let (t, view, cx) = window_at(cx, FakeAi::default(), Tab::General);
+    assert_eq!(saved(&t, cx).app_language, None, "the language for the user's macOS");
+    assert!(cx.debug_bounds("app-language").is_some());
+    assert_eq!([None, Some(Language::English), Some(Language::ChineseSimplified)].map(app_language_name), ["System default", "English", "简体中文"]);
+
+    view.update(cx, |v, cx| v.set_app_language(Some(Language::ChineseSimplified), cx));
+    assert_eq!(saved(&t, cx).app_language.as_deref(), Some("zh-Hans"));
+    // Only a launch changes what Tmee speaks: half of a window in another language helps nobody.
+    assert_eq!(crate::l10n::language(), Language::English);
+    view.update(cx, |v, cx| v.set_app_language(None, cx));
+    assert_eq!(saved(&t, cx).app_language, None);
 }

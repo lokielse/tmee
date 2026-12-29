@@ -10,17 +10,17 @@ use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
 use gpui_kit::*;
-use tmee_ai::built_in_template;
 use tmee_model::{FolderId, TemplateId};
 use tmee_store::{FolderContext, Library, Template};
 
+use crate::l10n::tr;
 use crate::menu_action::MenuAction;
 use crate::menu_model::{LangItem, Lists, language_items, language_label};
 
 /// Characters per text. They go into every summary, where room is for the transcript.
 const MAX_CHARS: usize = 4000;
 /// The choice of a folder without a language of its own.
-const SAME_LANGUAGE: &str = "Same as other recordings";
+const SAME_LANGUAGE: &str = t!("Same as other recordings");
 
 /// What the folder settings take from the app: the speech languages as the menu lists them, and
 /// where to say that a folder has another language (the app downloads its speech model).
@@ -56,9 +56,9 @@ pub(super) fn open(lib: &Library, folder: &FolderId, name: &str, window: &mut Wi
 
 fn open_form(lib: &Library, folder: &FolderId, name: &str, window: &mut Window, cx: &mut App) -> Result<Entity<FolderSettings>, String> {
     let read = lib.folder_context(folder).and_then(|c| Ok((c, lib.folder_language(folder)?, lib.templates()?)));
-    let (context, language, templates) = read.map_err(|e| format!("Couldn't read the folder's settings: {e}"))?;
+    let (context, language, templates) = read.map_err(|e| trf!("Couldn't read the folder's settings: {error}", error = e))?;
     let form = cx.new(|cx| FolderSettings::new(lib.clone(), folder.clone(), context, language, templates, window, cx));
-    let title: SharedString = format!("{name} settings").into();
+    let title: SharedString = trf!("{name} settings", name = name).into();
     let brief = form.read(cx).brief.clone();
     let focused = std::cell::Cell::new(false);
     let shown = form.clone();
@@ -73,8 +73,8 @@ fn open_form(lib: &Library, folder: &FolderId, name: &str, window: &mut Window, 
 
 impl FolderSettings {
     fn new(lib: Library, folder: FolderId, c: FolderContext, language: Option<String>, templates: Vec<Template>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let brief = cx.new(|cx| TextareaState::new(window, cx).default_value(c.brief).placeholder("What the project is about and who is in it"));
-        let glossary = cx.new(|cx| TextareaState::new(window, cx).default_value(c.glossary).placeholder("Priya — data team lead"));
+        let brief = cx.new(|cx| TextareaState::new(window, cx).default_value(c.brief).placeholder(tr("What the project is about and who is in it")));
+        let glossary = cx.new(|cx| TextareaState::new(window, cx).default_value(c.glossary).placeholder(tr("Priya — data team lead")));
         // The counters follow the typing.
         let _changes = [&brief, &glossary].map(|t| cx.observe(t, |_, _, cx| cx.notify()));
         FolderSettings { lib, folder, brief, glossary, template: c.template, templates, saved_language: language.clone(), language, error: None, _changes }
@@ -85,8 +85,8 @@ impl FolderSettings {
     fn languages(&self, cx: &App) -> (Vec<LangItem>, Option<&'static str>) {
         let speech = cx.try_global::<Speech>().and_then(|s| s.lists.lock().unwrap_or_else(|p| p.into_inner()).speech.clone());
         let note = match speech.as_deref() {
-            None => Some("Loading…"),
-            Some([]) => Some("Languages couldn't be loaded"),
+            None => Some(tr("Loading…")),
+            Some([]) => Some(tr("Languages couldn't be loaded")),
             Some(_) => None,
         };
         (language_items(speech.as_deref().unwrap_or_default(), self.language.as_deref().unwrap_or_default()), note)
@@ -119,7 +119,7 @@ impl FolderSettings {
                 window.close_dialog(cx)
             }
             Err(e) => {
-                self.error = Some(format!("Couldn't save the settings: {e}").into());
+                self.error = Some(trf!("Couldn't save the settings: {error}", error = e).into());
                 cx.notify();
             }
         }
@@ -144,12 +144,12 @@ impl FolderSettings {
     }
 
     fn language_picker(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let label = self.language.as_deref().map_or_else(|| SAME_LANGUAGE.to_owned(), language_label);
+        let label = self.language.as_deref().map_or_else(|| tr(SAME_LANGUAGE).to_owned(), language_label);
         let this = cx.weak_entity();
         Button::new("folder-language").outline().small().label(label).dropdown_caret(true).dropdown_menu(move |menu, _, cx| {
             let Some((own, (items, note))) = this.upgrade().map(|v| (v.read(cx).language.is_some(), v.read(cx).languages(cx))) else { return menu };
             let none = this.clone();
-            let mut menu = menu.scrollable(true).max_h(px(320.0)).item(PopupMenuItem::new(SAME_LANGUAGE).checked(!own).on_click(move |_, _, cx| {
+            let mut menu = menu.scrollable(true).max_h(px(320.0)).item(PopupMenuItem::new(tr(SAME_LANGUAGE)).checked(!own).on_click(move |_, _, cx| {
                 let _ = none.update(cx, |v, cx| v.pick_language(None, cx));
             }));
             menu = menu.separator();
@@ -167,7 +167,7 @@ impl FolderSettings {
     }
 
     fn template_picker(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let default = built_in_template().name;
+        let default = tr("Default").to_owned();
         let current = self.templates.iter().find(|t| Some(&t.id) == self.template.as_ref());
         let label = current.map_or(default.clone(), |t| t.name.clone());
         let choices: Vec<(Option<TemplateId>, String)> =
@@ -199,18 +199,18 @@ impl Render for FolderSettings {
         let button = |id: &'static str, b: Button| div().debug_selector(move || id.into()).child(b);
         v_flex()
             .gap_4()
-            .child(self.text_field("About this project", "A few sentences. Added to every summary in this folder.", &self.brief, px(104.0), cx))
-            .child(self.text_field("Names and terms", "One per line. Helps with names the transcript got wrong.", &self.glossary, px(104.0), cx))
+            .child(self.text_field(tr("About this project"), tr("A few sentences. Added to every summary in this folder."), &self.brief, px(104.0), cx))
+            .child(self.text_field(tr("Names and terms"), tr("One per line. Helps with names the transcript got wrong."), &self.glossary, px(104.0), cx))
             .child(
                 v_flex()
                     .gap_1()
                     .child(
                         h_flex()
                             .justify_between()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Meeting language"))
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(tr("Meeting language")))
                             .child(div().debug_selector(|| "folder-language".into()).child(self.language_picker(cx))),
                     )
-                    .child(div().text_xs().text_color(muted).child("What is spoken in this folder's meetings. Recordings saved here are transcribed in it.")),
+                    .child(div().text_xs().text_color(muted).child(tr("What is spoken in this folder's meetings. Recordings saved here are transcribed in it."))),
             )
             .child(
                 v_flex()
@@ -218,20 +218,20 @@ impl Render for FolderSettings {
                     .child(
                         h_flex()
                             .justify_between()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Summary template"))
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(tr("Summary template")))
                             .child(self.template_picker(cx)),
                     )
-                    .child(div().text_xs().text_color(muted).child("Used from the next summary on.")),
+                    .child(div().text_xs().text_color(muted).child(tr("Used from the next summary on."))),
             )
             .when_some(self.error.clone(), |d, e| d.child(div().text_sm().text_color(danger).child(e)))
             .child(
                 h_flex()
                     .justify_end()
                     .gap_2()
-                    .child(button("cancel-folder", Button::new("cancel").outline().small().label("Cancel").on_click(|_, window, cx| window.close_dialog(cx))))
+                    .child(button("cancel-folder", Button::new("cancel").outline().small().label(tr("Cancel")).on_click(|_, window, cx| window.close_dialog(cx))))
                     .child(button(
                         "save-folder",
-                        Button::new("save").primary().small().label("Save").disabled(self.too_long(cx)).on_click(cx.listener(|v, _, window, cx| v.save(window, cx))),
+                        Button::new("save").primary().small().label(tr("Save")).disabled(self.too_long(cx)).on_click(cx.listener(|v, _, window, cx| v.save(window, cx))),
                     )),
             )
     }

@@ -34,9 +34,10 @@ pub fn line_text(line: &Line) -> LineText<'_> {
 /// A live speaker's color as `0xRRGGBB`: Me orange, Room purple, anyone else (Others) cyan.
 pub fn speaker_rgb(speaker: &str) -> u32 {
     match speaker {
-        "Me" => 0xFF9F0A,
-        "Room" => 0xBF5AF2,
-        "Others" => 0x64D2FF,
+        // Named in the app's language where they are shown.
+        t!("Me") => 0xFF9F0A,
+        t!("Room") => 0xBF5AF2,
+        t!("Others") => 0x64D2FF,
         name => {
             let colors = [0x5AC8FA, 0x30D158, 0xFF6482, 0xAC8EFD, 0x40C8B5];
             colors[name.bytes().fold(0usize, |n, b| (n * 31 + b as usize) % colors.len())]
@@ -179,7 +180,7 @@ mod render {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(speaker_text_color(&line.speaker, dark))
             .child(div().flex_none().size(px(6.0)).rounded_full().bg(speaker_color(&line.speaker)))
-            .child(line.speaker.clone())
+            .child(crate::l10n::tr_text(&line.speaker))
     }
 
     /// The line's text in the bilingual hierarchy (without the speaker label).

@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use tmee_ai::Cancel;
 
+use crate::l10n::tr;
+
 /// What cancelled work fails with. Nobody is told: they asked for it.
 pub(super) const CANCELLED: &str = "Cancelled.";
 /// Unfinished downloads, kept to be continued.
@@ -150,9 +152,9 @@ impl Source {
 /// downloaded, and not at all when nothing is missing. Blocks, for minutes on a first run.
 pub(super) fn prepare(whisper: Option<Whisper>, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String> {
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return Err("Local review requires Apple silicon.".into());
+        return Err(tr("Local review requires Apple silicon.").into());
     }
-    let root = PathBuf::from(std::env::var_os("HOME").ok_or("Cannot locate the home directory.")?).join("Library/Application Support/Tmee/review-models");
+    let root = PathBuf::from(std::env::var_os("HOME").ok_or(tr("Cannot locate the home directory."))?).join("Library/Application Support/Tmee/review-models");
     install(&root, &Source::github(), &assets(whisper), cancel, progress)?;
     Ok(root)
 }
@@ -185,7 +187,7 @@ fn install(root: &Path, source: &Source, assets: &[Asset], cancel: &Cancel, prog
         match result {
             Ok(()) => {}
             Err(_) if cancel.is_cancelled() => return Err(CANCELLED.into()),
-            Err(e) => return Err(format!("Could not install {}: {e}", asset.name)),
+            Err(e) => return Err(trf!("Could not install {name}: {error}", name = asset.name, error = e)),
         }
         before += asset.size;
         progress(Progress { done: before, total });
@@ -232,7 +234,7 @@ impl Asset {
         let members = self.members.iter().map(|(member, _)| format!("{}/{member}", self.name));
         run(Command::new("/usr/bin/tar").current_dir(stage).arg("-xf").arg(&download).args(members), cancel, || {})?;
         if !self.valid(stage, cancel) {
-            return Err("Extracted files failed verification.".into());
+            return Err(tr("Extracted files failed verification.").into());
         }
         if target.exists() {
             fs::rename(&target, stage.join("invalid")).map_err(|e| e.to_string())?;
@@ -308,11 +310,11 @@ pub(super) fn run(command: &mut Command, cancel: &Cancel, mut tick: impl FnMut()
 
 fn verify(path: &Path, expected: &str, cancel: &Cancel) -> Result<(), String> {
     if !path.is_file() {
-        return Err("Missing model file.".into());
+        return Err(tr("Missing model file.").into());
     }
     let digest = run(Command::new("/usr/bin/openssl").args(["dgst", "-sha256"]).arg(path), cancel, || {})?;
     if digest.split_whitespace().last() != Some(expected) {
-        return Err("SHA-256 mismatch.".into());
+        return Err(tr("SHA-256 mismatch.").into());
     }
     Ok(())
 }

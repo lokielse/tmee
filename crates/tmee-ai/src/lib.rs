@@ -3,6 +3,10 @@
 //! Everything here blocks: call it on background threads only. Only text leaves the machine, and
 //! only to the provider passed in.
 
+// The language of what is said to the user, with `trf!` and `t!` in every module.
+#[macro_use]
+extern crate tmee_l10n;
+
 mod anthropic_api;
 mod ask;
 mod citations;

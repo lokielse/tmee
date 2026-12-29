@@ -34,6 +34,7 @@ use super::summary_jobs;
 use super::{FolderSection, LibraryModel, MeetingRow, Route, route_for_row};
 use crate::app_state::RecorderStatus;
 use crate::captions;
+use crate::l10n::tr;
 use crate::settings::DEFAULT_HOTKEY;
 use crate::shortcut;
 
@@ -165,7 +166,7 @@ pub fn open_route(lib: Library, route: Option<Route>, live: Option<LiveHandle>, 
         let (slot, view) = match task.await {
             Ok((handle, view)) => (Slot::Open(handle, view.downgrade()), Some(view)),
             Err(e) => {
-                notify("library-failed", "Tmee couldn't open the library", &e.to_string(), None, None);
+                notify("library-failed", tr("Tmee couldn't open the library"), &e.to_string(), None, None);
                 (Slot::Closed, None)
             }
         };
@@ -323,12 +324,12 @@ fn system_accent() -> Option<Hsla> {
 /// What a library without recordings says: how to start one, with the shortcut as it is now.
 fn empty_copy(cx: &App) -> SharedString {
     let hotkey = cx.try_global::<Services>().map_or(DEFAULT_HOTKEY, |s| s.settings.hotkey.as_str());
-    format!("No recordings yet. Start one from the menu bar or press {}.", shortcut::symbols(hotkey)).into()
+    trf!("No recordings yet. Start one from the menu bar or press {shortcut}.", shortcut = shortcut::symbols(hotkey)).into()
 }
 
 fn reveal_in_finder(dir: &Path) -> Result<(), String> {
     if !dir.is_dir() {
-        return Err("Its folder is missing on disk.".into());
+        return Err(tr("Its folder is missing on disk.").into());
     }
     let url = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
     NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
@@ -373,7 +374,7 @@ struct SearchDialog {
 impl SearchDialog {
     fn open(lib: Library, window: &mut Window, cx: &mut Context<LibraryView>) {
         let library = cx.weak_entity();
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search transcripts and translations"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Search transcripts and translations")));
         let search = cx.new(|cx: &mut Context<Self>| {
             let events = cx.subscribe_in(&input, window, move |s, input, event, window, cx| match event {
                 InputEvent::Change => s.query(lib.clone(), input.read(cx).value().trim().to_owned(), cx),
@@ -384,7 +385,7 @@ impl SearchDialog {
                 library,
                 input: input.clone(),
                 hits: Vec::new(),
-                message: "Search across all meetings.".into(),
+                message: tr("Search across all meetings.").into(),
                 pending: None,
                 _events: events,
             }
@@ -394,7 +395,7 @@ impl SearchDialog {
             if first.replace(false) {
                 input.focus_handle(cx).focus(window, cx);
             }
-            dialog.title("Search").w(px(480.0)).child(search.clone())
+            dialog.title(tr("Search")).w(px(480.0)).child(search.clone())
         });
     }
 
@@ -404,10 +405,10 @@ impl SearchDialog {
         self.hits.clear();
         cx.notify();
         if query.is_empty() {
-            self.message = "Search across all meetings.".into();
+            self.message = tr("Search across all meetings.").into();
             return;
         }
-        self.message = "Searching…".into();
+        self.message = tr("Searching…").into();
         self.pending = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
             let result = cx.background_spawn(async move { lib.search(&query) }).await;
@@ -415,9 +416,9 @@ impl SearchDialog {
                 match result {
                     Ok(hits) => {
                         s.hits = hits;
-                        s.message = "No matches.".into();
+                        s.message = tr("No matches.").into();
                     }
-                    Err(e) => s.message = format!("Couldn’t search the library: {e}").into(),
+                    Err(e) => s.message = trf!("Couldn’t search the library: {error}", error = e).into(),
                 }
                 cx.notify();
             });
@@ -549,7 +550,7 @@ impl LibraryView {
                 self.model = m;
                 self.load_error = None;
             }
-            Err(e) => self.load_error = Some(format!("Couldn't read the library: {e}").into()),
+            Err(e) => self.load_error = Some(trf!("Couldn't read the library: {error}", error = e).into()),
         }
         self.settle_route(ended);
         self.sync_page(true, cx);
@@ -580,7 +581,7 @@ impl LibraryView {
             page.update(cx, |p, _| p.stop());
         }
         let Some(id) = wanted else { return };
-        let folder: SharedString = self.section().map_or_else(|| "Back".into(), |s| s.folder.name.clone().into());
+        let folder: SharedString = self.section().map_or_else(|| tr("Back").into(), |s| s.folder.name.clone().into());
         match &self.page {
             Some((page, _)) if reload => page.update(cx, |p, cx| p.reload(folder, cx)),
             Some(_) => {}
@@ -625,9 +626,9 @@ impl LibraryView {
     }
 
     /// Reloads after a library change; returns the change's error as user-facing text.
-    fn changed(&mut self, what: &str, r: tmee_store::Result<()>, cx: &mut Context<Self>) -> Result<(), String> {
+    fn changed(&mut self, problem: &'static str, r: tmee_store::Result<()>, cx: &mut Context<Self>) -> Result<(), String> {
         self.reload(cx);
-        r.map_err(|e| format!("Couldn't {what}: {e}"))
+        r.map_err(|e| trf!("{problem}: {error}", problem = tr(problem), error = e))
     }
 
     /// Shows the outcome of a change in the window's banner.
@@ -665,7 +666,7 @@ impl LibraryView {
             let this = this.clone();
             dialog.title(title).w(px(360.0)).child(field.clone()).footer(
                 DialogFooter::new()
-                    .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                    .child(Button::new("cancel").label(tr("Cancel")).on_click(|_, window, cx| window.close_dialog(cx)))
                     .child(Button::new("ok").primary().label(ok).on_click(move |_, window, cx| {
                         let _ = this.update(cx, |v, cx| v.submit_name(window, cx));
                     })),
@@ -705,7 +706,7 @@ impl LibraryView {
                 .confirm()
                 .title(title.clone())
                 .description(description)
-                .ok_text("Delete")
+                .ok_text(tr("Delete"))
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, _, cx| {
                     let on_ok = on_ok.clone();
@@ -721,13 +722,13 @@ impl LibraryView {
         let submit: Submit = Rc::new(|v, name, cx| {
             let r = v.lib.create_folder(&name);
             let id = r.as_ref().ok().cloned();
-            v.changed("create the folder", r.map(|_| ()), cx)?;
+            v.changed(t!("Couldn't create the folder"), r.map(|_| ()), cx)?;
             if let Some(id) = id {
                 v.select(id, cx);
             }
             Ok(())
         });
-        self.open_name_dialog("New folder", "Create", String::new(), submit, window, cx);
+        self.open_name_dialog(tr("New folder"), tr("Create"), String::new(), submit, window, cx);
     }
 
     fn folder_settings(&mut self, id: &FolderId, name: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -738,18 +739,18 @@ impl LibraryView {
     fn rename_folder(&mut self, id: FolderId, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let submit: Submit = Rc::new(move |v, name, cx| {
             let r = v.lib.rename_folder(&id, &name);
-            v.changed("rename the folder", r, cx)
+            v.changed(t!("Couldn't rename the folder"), r, cx)
         });
-        self.open_name_dialog("Rename folder", "Rename", name, submit, window, cx);
+        self.open_name_dialog(tr("Rename folder"), tr("Rename"), name, submit, window, cx);
     }
 
     fn delete_folder(&mut self, id: FolderId, name: String, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_delete(
-            format!("Delete “{name}”?"),
-            "Its meetings move to Inbox.",
+            trf!("Delete “{name}”?", name = name),
+            tr("Its meetings move to Inbox."),
             move |v, cx| {
                 let r = v.lib.delete_folder(&id);
-                let r = v.changed("delete the folder", r, cx);
+                let r = v.changed(t!("Couldn't delete the folder"), r, cx);
                 v.report(r, cx);
             },
             window,
@@ -760,26 +761,26 @@ impl LibraryView {
     fn rename_meeting(&mut self, id: MeetingId, title: String, window: &mut Window, cx: &mut Context<Self>) {
         let submit: Submit = Rc::new(move |v, title, cx| {
             let r = v.lib.rename_meeting(&id, &title);
-            v.changed("rename the meeting", r, cx)
+            v.changed(t!("Couldn't rename the meeting"), r, cx)
         });
-        self.open_name_dialog("Rename meeting", "Rename", title, submit, window, cx);
+        self.open_name_dialog(tr("Rename meeting"), tr("Rename"), title, submit, window, cx);
     }
 
     fn move_meeting(&mut self, id: MeetingId, folder: FolderId, cx: &mut Context<Self>) {
         let r = self.lib.move_meeting(&id, &folder);
-        let r = self.changed("move the meeting", r, cx);
+        let r = self.changed(t!("Couldn't move the meeting"), r, cx);
         self.report(r, cx);
     }
 
     fn delete_meeting(&mut self, id: MeetingId, title: String, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_delete(
-            format!("Delete “{title}”?"),
-            "Its recordings are removed from this Mac.",
+            trf!("Delete “{name}”?", name = title),
+            tr("Its recordings are removed from this Mac."),
             move |v, cx| {
                 summary_jobs::cancel(&id, cx);
                 ask_jobs::cancel(&id, cx);
                 let r = v.lib.delete_meeting(&id);
-                let r = v.changed("delete the meeting", r, cx);
+                let r = v.changed(t!("Couldn't delete the meeting"), r, cx);
                 v.report(r, cx);
             },
             window,
@@ -794,7 +795,7 @@ impl LibraryView {
     }
 
     fn reveal(&mut self, id: MeetingId, cx: &mut Context<Self>) {
-        let r = reveal_in_finder(&self.lib.meeting_dir(&id)).map_err(|e| format!("Couldn't show the meeting in Finder. {e}"));
+        let r = reveal_in_finder(&self.lib.meeting_dir(&id)).map_err(|e| trf!("Couldn't show the meeting in Finder. {reason}", reason = e));
         self.report(r, cx);
     }
 
@@ -846,7 +847,7 @@ impl LibraryView {
                     .text_sm()
                     .hover(|d| d.bg(t.list_hover))
                     .child(Icon::new(IconName::Search).small().text_color(t.muted_foreground))
-                    .child("Search")
+                    .child(tr("Search"))
                     .on_click(cx.listener(|v, _, window, cx| SearchDialog::open(v.lib.clone(), window, cx))),
             )
             .when_some(recording, |d, row| d.child(div().px_1p5().pt_2().child(row)))
@@ -857,13 +858,13 @@ impl LibraryView {
                     .pr_1p5()
                     .pt_2()
                     .pb_1()
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(t.muted_foreground).child("Folders"))
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(t.muted_foreground).child(tr("Folders")))
                     .child(
                         Button::new("new-folder")
                             .ghost()
                             .xsmall()
                             .icon(IconName::Plus)
-                            .tooltip("New folder")
+                            .tooltip(tr("New folder"))
                             .on_click(cx.listener(|v, _, window, cx| v.new_folder(window, cx))),
                     ),
             )
@@ -909,16 +910,16 @@ impl LibraryView {
                 .collect(),
         });
         let badge = match m.status {
-            MeetingStatus::Recovered => Some(("Recovered", t.warning)),
-            MeetingStatus::Failed => Some(("Failed", t.danger)),
+            MeetingStatus::Recovered => Some((tr("Recovered"), t.warning)),
+            MeetingStatus::Failed => Some((tr("Failed"), t.danger)),
             _ => None,
         };
         let trailing = match m.status {
-            MeetingStatus::Recording => "Recording…".to_owned(),
-            MeetingStatus::Finalizing => "Saving…".to_owned(),
+            MeetingStatus::Recording => tr("Recording…").to_owned(),
+            MeetingStatus::Finalizing => tr("Saving…").to_owned(),
             _ => m.duration_label.clone(),
         };
-        let meta = if m.has_video { format!("{} · Video", m.started_at_label) } else { m.started_at_label.clone() };
+        let meta = if m.has_video { trf!("{date} · Video", date = m.started_at_label) } else { m.started_at_label.clone() };
         let (menu_ctx, button_ctx) = (ctx.clone(), ctx);
         let route = route_for_row(m, self.live_meeting(cx).as_ref());
         h_flex()
@@ -962,7 +963,7 @@ impl LibraryView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Ellipsis)
-                        .tooltip("Actions")
+                        .tooltip(tr("Actions"))
                         .dropdown_menu(move |menu, window, cx| meeting_menu(menu, &button_ctx, window, cx)),
                 ),
             )
@@ -991,12 +992,12 @@ impl LibraryView {
                 .text_sm()
                 .child(div().flex_1().child(e))
                 .child(if dismiss {
-                    Button::new(id).ghost().xsmall().icon(IconName::Close).tooltip("Dismiss").on_click(cx.listener(|v, _, _, cx| {
+                    Button::new(id).ghost().xsmall().icon(IconName::Close).tooltip(tr("Dismiss")).on_click(cx.listener(|v, _, _, cx| {
                         v.error = None;
                         cx.notify();
                     }))
                 } else {
-                    Button::new(id).ghost().xsmall().label("Try again").on_click(cx.listener(|v, _, _, cx| v.reload(cx)))
+                    Button::new(id).ghost().xsmall().label(tr("Try again")).on_click(cx.listener(|v, _, _, cx| v.reload(cx)))
                 })
         };
         let mut banners = Vec::new();
@@ -1030,7 +1031,7 @@ impl LibraryView {
         let t = cx.theme().clone();
         let Some(section) = self.section().cloned() else {
             // Nothing could be read yet (e.g. the database is locked or damaged).
-            let msg = self.load_error.clone().unwrap_or_else(|| "The library is empty.".into());
+            let msg = self.load_error.clone().unwrap_or_else(|| tr("The library is empty.").into());
             return v_flex()
                 .flex_1()
                 .h_full()
@@ -1039,13 +1040,13 @@ impl LibraryView {
                 .gap_3()
                 .px_8()
                 .child(div().max_w(px(360.0)).text_center().text_sm().text_color(t.muted_foreground).child(msg))
-                .child(Button::new("retry").outline().small().label("Try again").on_click(cx.listener(|v, _, _, cx| v.reload(cx))))
+                .child(Button::new("retry").outline().small().label(tr("Try again")).on_click(cx.listener(|v, _, _, cx| v.reload(cx))))
                 .into_any_element();
         };
         let is_inbox = section.folder.id == self.lib.inbox();
         let count = match section.meetings.len() {
-            1 => "1 meeting".to_owned(),
-            n => format!("{n} meetings"),
+            1 => tr("1 meeting").to_owned(),
+            n => trf!("{n} meetings", n = n),
         };
         let this = cx.entity().downgrade();
         let (fid, fname) = (section.folder.id.clone(), section.folder.name.clone());
@@ -1062,11 +1063,11 @@ impl LibraryView {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Ellipsis)
-                    .tooltip("Folder actions")
+                    .tooltip(tr("Folder actions"))
                     .dropdown_menu(move |menu, _, _| folder_menu(menu, &this, &fid, &fname, is_inbox)),
             );
         let body = if section.meetings.is_empty() {
-            let copy: SharedString = if self.model.is_empty() { empty_copy(cx) } else { "No meetings in this folder.".into() };
+            let copy: SharedString = if self.model.is_empty() { empty_copy(cx) } else { tr("No meetings in this folder.").into() };
             div()
                 .flex_1()
                 .flex()
@@ -1103,11 +1104,11 @@ fn meeting_menu(menu: PopupMenu, m: &Rc<MeetingMenu>, window: &mut Window, cx: &
         })
     };
     let targets = m.clone();
-    let menu = menu.item(item("Rename", |v, m, w, cx| v.rename_meeting(m.id.clone(), m.title.clone(), w, cx)));
+    let menu = menu.item(item(tr("Rename"), |v, m, w, cx| v.rename_meeting(m.id.clone(), m.title.clone(), w, cx)));
     let menu = if m.folders.is_empty() {
         menu
     } else {
-        menu.submenu("Move to", window, cx, move |mut sub, _, _| {
+        menu.submenu(tr("Move to"), window, cx, move |mut sub, _, _| {
             for (fid, name) in &targets.folders {
                 let (m, fid) = (targets.clone(), fid.clone());
                 sub = sub.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| {
@@ -1118,16 +1119,16 @@ fn meeting_menu(menu: PopupMenu, m: &Rc<MeetingMenu>, window: &mut Window, cx: &
         })
     };
     let exported = m.clone();
-    let menu = menu.submenu("Export", window, cx, move |sub, _, cx| {
+    let menu = menu.submenu(tr("Export"), window, cx, move |sub, _, cx| {
         let m = exported.clone();
         let lines = m.view.upgrade().map_or_else(Default::default, |v| export::lines(&v.read(cx).lib, &m.id));
         export::menu(sub, lines, move |format, cx| {
             let _ = m.view.update(cx, |v, cx| v.export(&m.id, format, cx));
         })
     });
-    menu.item(item("Reveal in Finder", |v, m, _, cx| v.reveal(m.id.clone(), cx)))
+    menu.item(item(tr("Reveal in Finder"), |v, m, _, cx| v.reveal(m.id.clone(), cx)))
         .separator()
-        .item(item("Delete", |v, m, w, cx| v.delete_meeting(m.id.clone(), m.title.clone(), w, cx)).danger().disabled(m.busy))
+        .item(item(tr("Delete"), |v, m, w, cx| v.delete_meeting(m.id.clone(), m.title.clone(), w, cx)).danger().disabled(m.busy))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1147,11 +1148,11 @@ fn folder_menu(mut menu: PopupMenu, view: &WeakEntity<LibraryView>, id: &FolderI
     for &action in folder_actions(is_inbox) {
         let (view, id, name) = (view.clone(), id.clone(), name.to_owned());
         let item = match action {
-            FolderAction::Settings => PopupMenuItem::new("Folder Settings…"),
-            FolderAction::Rename => PopupMenuItem::new("Rename"),
+            FolderAction::Settings => PopupMenuItem::new(tr("Folder Settings…")),
+            FolderAction::Rename => PopupMenuItem::new(tr("Rename")),
             FolderAction::Delete => {
                 menu = menu.separator();
-                PopupMenuItem::new("Delete").danger()
+                PopupMenuItem::new(tr("Delete")).danger()
             }
         };
         menu = menu.item(item.on_click(move |_, window, cx| {

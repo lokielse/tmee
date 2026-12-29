@@ -7,6 +7,7 @@ use reqwest::Url;
 
 use crate::provider::{Endpoint, ProviderKind, is_loopback};
 use crate::{AiError, Cancel};
+use tmee_l10n::tr;
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest silence of a server that is answering.
@@ -19,7 +20,7 @@ pub(crate) fn run<T>(cancel: &Cancel, work: impl Future<Output = Result<T, AiErr
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| AiError::Failed(format!("Could not start the request: {e}")))?;
+        .map_err(|e| AiError::Failed(trf!("Could not start the request: {error}", error = e)))?;
     let r = rt.block_on(async {
         tokio::select! {
             biased;
@@ -79,30 +80,30 @@ impl Endpoint {
         if said.chars().count() > 300 {
             said = said.chars().take(300).chain(['…']).collect();
         }
-        let said = if said.is_empty() { String::new() } else { format!(" It said: {said}") };
+        let said = if said.is_empty() { String::new() } else { trf!(" It said: {said}", said = said) };
 
         if status == 401 || has(&["api key not valid", "invalid_api_key"]) {
-            AiError::Auth(format!("{name} did not accept the API key. Check it in Settings."))
+            AiError::Auth(trf!("{name} did not accept the API key. Check it in Settings.", name = name))
         } else if status == 402 || has(&["insufficient_quota", "credit balance is too low"]) {
-            AiError::Quota(format!("Your {name} account has no credit left."))
+            AiError::Quota(trf!("Your {name} account has no credit left.", name = name))
         } else if has(&["context_length_exceeded", "context length", "context window", "maximum context", "prompt is too long", "request_too_large"]) || status == 413 {
-            AiError::TooLong(format!("This meeting is too long for {}. Choose a model with a larger context.", self.model))
+            AiError::TooLong(trf!("This meeting is too long for {name}. Choose a model with a larger context.", name = self.model))
         } else if status == 429 {
-            AiError::Quota(format!("{name} is limiting your requests. Wait a minute, then try again.{said}"))
+            AiError::Quota(trf!("{name} is limiting your requests. Wait a minute, then try again.{said}", name = name, said = said))
         } else if has(&["model_not_found", "deploymentnotfound", "not a valid model"])
             || status == 404 && !self.model.is_empty() && (r.message.contains(&self.model) || lower.starts_with("model"))
         {
-            AiError::UnknownModel(format!("{name} has no model called “{}”. Choose another one in Settings.", self.model))
+            AiError::UnknownModel(trf!("{name} has no model called “{model}”. Choose another one in Settings.", name = name, model = self.model))
         } else if status == 403 {
-            AiError::Auth(format!("{name} refused this API key.{said}"))
+            AiError::Auth(trf!("{name} refused this API key.{said}", name = name, said = said))
         } else if status == 404 {
-            AiError::Failed(format!("Nothing answers at {}. Check the base URL.", self.base_url))
+            AiError::Failed(trf!("Nothing answers at {url}. Check the base URL.", url = self.base_url))
         } else if status >= 500 {
-            AiError::Failed(format!("{name} has a problem ({status}). Try again later.{said}"))
+            AiError::Failed(trf!("{name} has a problem ({status}). Try again later.{said}", name = name, status = status, said = said))
         } else if status >= 400 {
-            AiError::Failed(format!("{name} did not accept the request ({status}).{said}"))
+            AiError::Failed(trf!("{name} did not accept the request ({status}).{said}", name = name, status = status, said = said))
         } else {
-            AiError::Failed(format!("{name} stopped with an error.{said}"))
+            AiError::Failed(trf!("{name} stopped with an error.{said}", name = name, said = said))
         }
     }
 
@@ -110,36 +111,36 @@ impl Endpoint {
     pub fn redirected(&self, location: Option<&str>) -> AiError {
         let to = location.and_then(|l| Url::parse(&self.base_url).ok()?.join(l).ok()).and_then(|u| u.host_str().map(String::from));
         AiError::Failed(match to {
-            Some(host) => format!("{} redirects to {host}. If that is right, use its address as the base URL.", self.base_url),
-            None => format!("{} redirects somewhere else. Check the base URL.", self.base_url),
+            Some(host) => trf!("{url} redirects to {host}. If that is right, use its address as the base URL.", url = self.base_url, host = host),
+            None => trf!("{url} redirects somewhere else. Check the base URL.", url = self.base_url),
         })
     }
 
     pub fn unreachable(&self) -> AiError {
-        let start = if is_loopback(&self.base_url) { "Is it running?" } else { "Check your connection and the base URL." };
-        AiError::Network(format!("Could not reach {} at {}. {start}", self.name, self.base_url))
+        let start = if is_loopback(&self.base_url) { tr("Is it running?") } else { tr("Check your connection and the base URL.") };
+        AiError::Network(trf!("Could not reach {name} at {url}. {advice}", name = self.name, url = self.base_url, advice = start))
     }
 
     pub fn timed_out(&self) -> AiError {
-        AiError::Network(format!("{} took too long to answer. Try again.", self.name))
+        AiError::Network(trf!("{name} took too long to answer. Try again.", name = self.name))
     }
 
     pub fn broken_off(&self) -> AiError {
-        AiError::Network(format!("The connection to {} ended before the answer was complete. Try again.", self.name))
+        AiError::Network(trf!("The connection to {name} ended before the answer was complete. Try again.", name = self.name))
     }
 
     pub fn cut(&self) -> AiError {
-        AiError::Cut(format!("{} reached the length limit before the summary was complete.", self.model))
+        AiError::Cut(trf!("{name} reached the length limit before the summary was complete.", name = self.model))
     }
 
     pub fn refused(&self) -> AiError {
-        AiError::Refused(format!("{} declined to summarize this meeting. Try another model.", self.model))
+        AiError::Refused(trf!("{name} declined to summarize this meeting. Try another model.", name = self.model))
     }
 
     /// The answer, unless there is nothing in it.
     pub fn completed(&self, text: String, model: String) -> Result<crate::Completion, AiError> {
         if text.trim().is_empty() {
-            return Err(AiError::Failed(format!("{} sent an empty answer. Try again or choose another model.", self.model)));
+            return Err(AiError::Failed(trf!("{name} sent an empty answer. Try again or choose another model.", name = self.model)));
         }
         Ok(crate::Completion { text, model: if model.is_empty() { self.model.clone() } else { model } })
     }

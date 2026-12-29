@@ -12,7 +12,8 @@ use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSImage, NSMenu, NSMenuDelegate, NSMenuItem};
 use objc2_foundation::NSString;
-use tmee_app::app_state::{RecorderStatus, folder_language, target_folder};
+use tmee_app::app_state::{RecorderStatus, folder_language, folder_name, target_folder};
+use tmee_app::l10n::tr;
 pub use tmee_app::menu_action::MenuAction;
 pub use tmee_app::menu_model::Lists;
 use tmee_app::menu_model::{LangItem, folder_language_items, folder_language_note, language_items, translation_items};
@@ -24,7 +25,7 @@ use tmee_capture::macos::{CaptureTarget, InputDevice};
 use tmee_model::{AudioPreset, VideoTargetKind};
 use tmee_store::Library;
 
-pub const BLUETOOTH_NOTE: &str = "Using a Bluetooth headset mic lowers its audio quality";
+pub const BLUETOOTH_NOTE: &str = t!("Using a Bluetooth headset mic lowers its audio quality");
 
 pub struct MenuModel {
     pub status: RecorderStatus,
@@ -158,9 +159,9 @@ impl MenuTarget {
         let idle = m.status == RecorderStatus::Idle;
 
         if m.quitting {
-            menu.addItem(&self.note("Finishing recording…", Some("hourglass")));
+            menu.addItem(&self.note(tr("Finishing recording…"), Some("hourglass")));
             menu.addItem(&sep());
-            menu.addItem(&self.item("Quit Now", MenuAction::QuitNow, true, false));
+            menu.addItem(&self.item(tr("Quit Now"), MenuAction::QuitNow, true, false));
             return;
         }
         if !idle {
@@ -172,18 +173,18 @@ impl MenuTarget {
             }
         }
         if !idle {
-            menu.addItem(&self.item("Show Captions", MenuAction::ToggleCaptions, true, m.captions_open));
-            menu.addItem(&self.item("Show Main Window", MenuAction::ShowMainWindow, true, false));
+            menu.addItem(&self.item(tr("Show Captions"), MenuAction::ToggleCaptions, true, m.captions_open));
+            menu.addItem(&self.item(tr("Show Main Window"), MenuAction::ShowMainWindow, true, false));
             menu.addItem(&sep());
         }
         match m.status {
-            RecorderStatus::Idle => menu.addItem(&self.item("Start recording", MenuAction::Start, true, false)),
-            RecorderStatus::Recording { .. } => menu.addItem(&self.item("Pause", MenuAction::Pause, true, false)),
-            RecorderStatus::Paused { .. } => menu.addItem(&self.item("Resume", MenuAction::Resume, true, false)),
+            RecorderStatus::Idle => menu.addItem(&self.item(tr("Start recording"), MenuAction::Start, true, false)),
+            RecorderStatus::Recording { .. } => menu.addItem(&self.item(tr("Pause"), MenuAction::Pause, true, false)),
+            RecorderStatus::Paused { .. } => menu.addItem(&self.item(tr("Resume"), MenuAction::Resume, true, false)),
         }
-        menu.addItem(&self.item("Stop", MenuAction::Stop, !idle, false));
+        menu.addItem(&self.item(tr("Stop"), MenuAction::Stop, !idle, false));
         if m.hotkey_unavailable {
-            menu.addItem(&self.note(&format!("Shortcut {} unavailable", shortcut::symbols(&m.settings.hotkey)), None));
+            menu.addItem(&self.note(&trf!("Shortcut {shortcut} unavailable", shortcut = shortcut::symbols(&m.settings.hotkey)), None));
         }
         menu.addItem(&sep());
 
@@ -199,29 +200,29 @@ impl MenuTarget {
                 self.translate_to_items(&m, &lists, of_folder.as_ref().map_or(m.settings.meeting_language.as_str(), |(_, language)| language)),
             )
         };
-        menu.addItem(&self.submenu("Audio", idle, audio));
-        menu.addItem(&self.submenu("Video", idle, video));
-        menu.addItem(&self.submenu("Save to", idle, self.folder_items(&m)));
+        menu.addItem(&self.submenu(tr("Audio"), idle, audio));
+        menu.addItem(&self.submenu(tr("Video"), idle, video));
+        menu.addItem(&self.submenu(tr("Save to"), idle, self.folder_items(&m)));
         menu.addItem(&sep());
 
         let live = m.settings.live_transcript;
-        menu.addItem(&self.submenu("Meeting Language", idle, meeting_language));
-        menu.addItem(&self.submenu("Translate To", idle, translate_to));
-        menu.addItem(&self.item("Live Transcript", MenuAction::SetLiveTranscript(!live), idle, live));
-        menu.addItem(&self.submenu("When Recording Starts", true, self.start_view_items(&m)));
+        menu.addItem(&self.submenu(tr("Meeting Language"), idle, meeting_language));
+        menu.addItem(&self.submenu(tr("Translate To"), idle, translate_to));
+        menu.addItem(&self.item(tr("Live Transcript"), MenuAction::SetLiveTranscript(!live), idle, live));
+        menu.addItem(&self.submenu(tr("When Recording Starts"), true, self.start_view_items(&m)));
         menu.addItem(&sep());
 
-        menu.addItem(&self.item("Open Tmee Window", MenuAction::OpenLibrary, true, false));
+        menu.addItem(&self.item(tr("Open Tmee Window"), MenuAction::OpenLibrary, true, false));
         let identify = m.settings.identify_speakers;
-        menu.addItem(&self.item("Identify speakers after recording (64 MB on first use)", MenuAction::SetIdentifySpeakers(!identify), true, identify));
-        menu.addItem(&self.item("Remind me to record", MenuAction::SetReminder(!m.settings.reminder_enabled), true, m.settings.reminder_enabled));
-        menu.addItem(&self.item("Settings…", MenuAction::ShowSettings, true, false));
-        menu.addItem(&self.item("Permissions…", MenuAction::ShowPermissions, true, false));
+        menu.addItem(&self.item(tr("Identify speakers after recording (64 MB on first use)"), MenuAction::SetIdentifySpeakers(!identify), true, identify));
+        menu.addItem(&self.item(tr("Remind me to record"), MenuAction::SetReminder(!m.settings.reminder_enabled), true, m.settings.reminder_enabled));
+        menu.addItem(&self.item(tr("Settings…"), MenuAction::ShowSettings, true, false));
+        menu.addItem(&self.item(tr("Permissions…"), MenuAction::ShowPermissions, true, false));
         menu.addItem(&sep());
         if let Some(new) = m.update {
-            menu.addItem(&self.item(&format!("Tmee {new} is available…"), MenuAction::ShowUpdate, true, false));
+            menu.addItem(&self.item(&trf!("Tmee {new} is available…", new = new), MenuAction::ShowUpdate, true, false));
         }
-        let quit = self.item("Quit Tmee", MenuAction::Quit, true, false);
+        let quit = self.item(tr("Quit Tmee"), MenuAction::Quit, true, false);
         quit.setKeyEquivalent(&NSString::from_str("q"));
         quit.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
         menu.addItem(&quit);
@@ -230,24 +231,24 @@ impl MenuTarget {
     fn audio_items(&self, m: &MenuModel, devices: &[InputDevice]) -> Vec<Retained<NSMenuItem>> {
         let s = &m.settings;
         let mut v = vec![
-            self.item("System + mic", MenuAction::SetPreset(AudioPreset::SystemAndMic), true, s.preset == AudioPreset::SystemAndMic),
-            self.item("Mic only", MenuAction::SetPreset(AudioPreset::MicOnly), true, s.preset == AudioPreset::MicOnly),
+            self.item(tr("System + mic"), MenuAction::SetPreset(AudioPreset::SystemAndMic), true, s.preset == AudioPreset::SystemAndMic),
+            self.item(tr("Mic only"), MenuAction::SetPreset(AudioPreset::MicOnly), true, s.preset == AudioPreset::MicOnly),
             NSMenuItem::separatorItem(self.mtm()),
-            self.header("Microphone"),
-            self.item("System default", MenuAction::SetMic(None), true, s.mic_device_uid.is_none()),
+            self.header(tr("Microphone")),
+            self.item(tr("System default"), MenuAction::SetMic(None), true, s.mic_device_uid.is_none()),
         ];
         for d in devices {
-            let title = if d.is_bluetooth { format!("{} (Bluetooth)", d.name) } else { d.name.clone() };
+            let title = if d.is_bluetooth { trf!("{name} (Bluetooth)", name = d.name) } else { d.name.clone() };
             v.push(self.item(&title, MenuAction::SetMic(Some(d.uid.clone())), true, s.mic_device_uid.as_deref() == Some(d.uid.as_str())));
         }
         if let Some(uid) = &s.mic_device_uid
             && !devices.iter().any(|d| &d.uid == uid)
         {
-            let missing = self.item("Chosen microphone (not connected)", MenuAction::SetMic(Some(uid.clone())), false, true);
+            let missing = self.item(tr("Chosen microphone (not connected)"), MenuAction::SetMic(Some(uid.clone())), false, true);
             v.push(missing);
         }
         if devices.iter().any(|d| d.is_bluetooth) {
-            v.push(self.note(BLUETOOTH_NOTE, None));
+            v.push(self.note(tr(BLUETOOTH_NOTE), None));
         }
         v
     }
@@ -258,12 +259,12 @@ impl MenuTarget {
             chosen.is_some_and(|c| c.kind == t.kind && (c.id == t.id || (t.kind == VideoTargetKind::Window && c.app == t.app && c.title == t.title)))
         };
         let to_ref = |t: &CaptureTarget| CaptureTargetRef { kind: t.kind, id: t.id, title: t.title.clone(), app: t.app.clone() };
-        let mut v = vec![self.item("Off", MenuAction::SetVideo(None), true, chosen.is_none()), NSMenuItem::separatorItem(self.mtm())];
-        v.push(self.header("Displays"));
+        let mut v = vec![self.item(tr("Off"), MenuAction::SetVideo(None), true, chosen.is_none()), NSMenuItem::separatorItem(self.mtm())];
+        v.push(self.header(tr("Displays")));
         for t in targets.iter().filter(|t| t.kind == VideoTargetKind::Display) {
             v.push(self.item(&t.title, MenuAction::SetVideo(Some(to_ref(t))), true, is_chosen(t)));
         }
-        v.push(self.header("Windows"));
+        v.push(self.header(tr("Windows")));
         let windows: Vec<_> = targets.iter().filter(|t| t.kind == VideoTargetKind::Window).collect();
         for t in &windows {
             v.push(self.item(&window_label(&t.app, &t.title), MenuAction::SetVideo(Some(to_ref(t))), true, is_chosen(t)));
@@ -273,13 +274,13 @@ impl MenuTarget {
             && !targets.iter().any(is_chosen)
         {
             let label = match c.kind {
-                VideoTargetKind::Display => format!("{} (not connected)", c.title),
-                VideoTargetKind::Window => format!("{} (not open)", window_label(&c.app, &c.title)),
+                VideoTargetKind::Display => trf!("{name} (not connected)", name = c.title),
+                VideoTargetKind::Window => trf!("{name} (not open)", name = window_label(&c.app, &c.title)),
             };
             v.push(self.item(&label, MenuAction::SetVideo(Some(c.clone())), false, true));
         }
         if windows.is_empty() {
-            let hint = if m.screen_granted { "No windows to record" } else { "Allow Screen Recording to choose a window" };
+            let hint = if m.screen_granted { tr("No windows to record") } else { tr("Allow Screen Recording to choose a window") };
             v.push(self.note(hint, None));
         }
         v
@@ -300,7 +301,7 @@ impl MenuTarget {
     /// `meeting_language`: what the next recording is in.
     fn translate_to_items(&self, m: &MenuModel, lists: &Lists, meeting_language: &str) -> Vec<Retained<NSMenuItem>> {
         let on = m.settings.translation_enabled;
-        let mut v = vec![self.item("Off", MenuAction::SetTranslation(false), true, !on), NSMenuItem::separatorItem(self.mtm())];
+        let mut v = vec![self.item(tr("Off"), MenuAction::SetTranslation(false), true, !on), NSMenuItem::separatorItem(self.mtm())];
         // Which languages are available depends on the meeting language.
         let languages = lists.translation.as_ref().filter(|(from, _)| from == meeting_language).map(|(_, l)| l.as_slice());
         let by_provider = m.settings.ai.translation_provider().is_some();
@@ -313,15 +314,15 @@ impl MenuTarget {
     fn language_menu(&self, items: Vec<LangItem>, loaded: Option<&[LanguageOption]>, action: impl Fn(String) -> MenuAction) -> Vec<Retained<NSMenuItem>> {
         let mut v: Vec<_> = items.into_iter().map(|i| self.item(&i.title, action(i.id), i.enabled, i.checked)).collect();
         match loaded {
-            None => v.push(self.note("Loading…", None)),
-            Some([]) => v.push(self.note("Languages couldn't be loaded", None)),
+            None => v.push(self.note(tr("Loading…"), None)),
+            Some([]) => v.push(self.note(tr("Languages couldn't be loaded"), None)),
             Some(_) => {}
         }
         v
     }
 
     fn start_view_items(&self, m: &MenuModel) -> Vec<Retained<NSMenuItem>> {
-        [(StartView::MenuBarOnly, "Menu bar only"), (StartView::MainWindow, "Open main window"), (StartView::Captions, "Show captions")]
+        [(StartView::MenuBarOnly, tr("Menu bar only")), (StartView::MainWindow, tr("Open main window")), (StartView::Captions, tr("Show captions"))]
             .into_iter()
             .map(|(view, title)| self.item(title, MenuAction::SetStartView(view), true, m.settings.start_view == view))
             .collect()
@@ -335,7 +336,7 @@ impl MenuTarget {
             .into_iter()
             .map(|f| {
                 let action = MenuAction::SetFolder((f.id != inbox).then(|| f.id.clone()));
-                self.item(&f.name, action, true, f.id == target)
+                self.item(&folder_name(&m.lib, &f), action, true, f.id == target)
             })
             .collect()
     }

@@ -12,6 +12,8 @@ use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use reqwest::redirect::Policy;
 use serde::Deserialize;
 
+use crate::l10n::{tr, tr_text};
+
 const LATEST: &str = "https://api.github.com/repos/lokielse/tmee/releases/latest";
 const RELEASES: &str = "https://github.com/lokielse/tmee/releases";
 
@@ -28,8 +30,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_ANSWER: usize = 1 << 20;
 
 /// Short: the settings say them next to a button.
-pub const UNREACHABLE: &str = "GitHub couldn't be reached. Are you online?";
-pub const UNCLEAR: &str = "GitHub gave no clear answer. Try again later.";
+pub const UNREACHABLE: &str = t!("GitHub couldn't be reached. Are you online?");
+pub const UNCLEAR: &str = t!("GitHub gave no clear answer. Try again later.");
 
 /// A released version: `0.4.0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -131,11 +133,11 @@ impl Updates {
     /// What the settings say about it, for a build of version `current`.
     pub fn sentence(&self, current: Version) -> String {
         match (self.checking, self.available, &self.last) {
-            (true, ..) => "Checking…".into(),
-            (_, Some(new), _) => format!("Tmee {new} is available. You have {current}."),
-            (_, _, Some(Ok(()))) => format!("Tmee {current} is the newest version."),
-            (_, _, Some(Err(why))) => why.clone(),
-            (_, _, None) => format!("You have Tmee {current}."),
+            (true, ..) => tr("Checking…").into(),
+            (_, Some(new), _) => trf!("Tmee {new} is available. You have {current}.", new = new, current = current),
+            (_, _, Some(Ok(()))) => trf!("Tmee {current} is the newest version.", current = current),
+            (_, _, Some(Err(why))) => tr_text(why),
+            (_, _, None) => trf!("You have Tmee {current}.", current = current),
         }
     }
 }

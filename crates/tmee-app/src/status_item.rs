@@ -15,6 +15,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSAttributedString, NSDictionary, NSMutableAttributedString, NSString};
 use tmee_app::app_state::format_elapsed;
+use tmee_app::l10n::tr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Look {
@@ -83,15 +84,15 @@ impl StatusItem {
                 let dot = NSFont::systemFontOfSize(size * 0.75);
                 title.appendAttributedString(&run("●", &dot, &NSColor::systemRedColor()));
                 title.appendAttributedString(&run(&format!("\u{2009}{}", format_elapsed(d)), &digits, &label));
-                (None, format!("Tmee: recording, {}", format_elapsed(d)))
+                (None, trf!("Tmee: recording, {time}", time = format_elapsed(d)))
             }
             Look::Paused(d) => {
                 title.appendAttributedString(&run(&format!("\u{2009}{}", format_elapsed(d)), &digits, &label));
-                (symbol("pause.fill", "Paused"), format!("Tmee: paused at {}", format_elapsed(d)))
+                (symbol("pause.fill", tr("Paused")), trf!("Tmee: paused at {time}", time = format_elapsed(d)))
             }
             Look::Finishing => {
-                title.appendAttributedString(&run("Finishing recording…", &NSFont::menuBarFontOfSize(0.0), &label));
-                (None, "Tmee is saving the recording and will quit when it is done".to_owned())
+                title.appendAttributedString(&run(tr("Finishing recording…"), &NSFont::menuBarFontOfSize(0.0), &label));
+                (None, tr("Tmee is saving the recording and will quit when it is done").to_owned())
             }
         };
         button.setImage(image.as_deref());

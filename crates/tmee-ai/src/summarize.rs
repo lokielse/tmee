@@ -9,6 +9,7 @@ use crate::citations::unwrapped;
 use crate::local_time::date_time;
 use crate::prompt::SECTIONS;
 use crate::{AiError, Cancel, PROMPT_VERSION, SummaryInput, TextModel, resolve, summary_request};
+use tmee_l10n::tr;
 
 /// The template id of summaries made with the built-in sections.
 pub const BUILT_IN_TEMPLATE: &str = "default";
@@ -37,11 +38,11 @@ pub fn summarize(
     cancel: &Cancel,
     on_text: &mut dyn FnMut(&str),
 ) -> Result<Summary, AiError> {
-    let read = |e: tmee_store::Error| AiError::Failed(format!("Couldn't read this meeting: {e}"));
+    let read = |e: tmee_store::Error| AiError::Failed(trf!("Couldn't read this meeting: {error}", error = e));
     let meeting = lib.meeting(id).map_err(read)?;
     let segments = lib.segments(id).map_err(read)?;
     if segments.is_empty() {
-        return Err(AiError::Failed("This meeting has no transcript yet.".into()));
+        return Err(AiError::Failed(tr("This meeting has no transcript yet.").into()));
     }
     let context = lib.folder_context(&meeting.folder).map_err(read)?;
     let wanted = o.template.as_ref().or(context.template.as_ref());
@@ -64,7 +65,7 @@ pub fn summarize(
     }
     let text = unwrapped(&answer.text);
     if text.is_empty() {
-        return Err(AiError::Failed("The model returned an empty answer.".into()));
+        return Err(AiError::Failed(tr("The model returned an empty answer.").into()));
     }
     let (body, citations) = resolve(text, &segments, meeting.audio_preset);
     let template = template.unwrap_or_else(built_in_template);
@@ -81,6 +82,6 @@ pub fn summarize(
         body,
         citations,
     };
-    lib.save_summary(&summary).map_err(|e| AiError::Failed(format!("Couldn't save the summary: {e}")))?;
+    lib.save_summary(&summary).map_err(|e| AiError::Failed(trf!("Couldn't save the summary: {error}", error = e)))?;
     Ok(summary)
 }

@@ -32,6 +32,9 @@ cp macos/bundle/Info.plist "$app/Contents/Info.plist"
 cp "$out/tmee-app" "$app/Contents/MacOS/Tmee"
 cp LICENSE "$app/Contents/Resources/LICENSE"
 cp macos/bundle/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+# The languages Tmee speaks, as macOS finds them: it asks for permissions in the user's one and
+# offers them under Language & Region.
+cp -R macos/bundle/*.lproj "$app/Contents/Resources/"
 
 # The build number is the commit count, so it always increases.
 version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml)"

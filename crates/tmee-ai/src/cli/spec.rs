@@ -67,7 +67,7 @@ static SPECS: [AgentSpec; 5] = [
         sign_in_command: "cursor-agent login",
         default_model: "auto",
     },
-    AgentSpec { id: AgentId::Custom, label: "Custom command", binary: "", plan: "", account: "", install_url: "", sign_in_command: "", default_model: "" },
+    AgentSpec { id: AgentId::Custom, label: t!("Custom command"), binary: "", plan: "", account: "", install_url: "", sign_in_command: "", default_model: "" },
 ];
 
 pub fn specs() -> &'static [AgentSpec] {

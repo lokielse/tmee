@@ -19,6 +19,7 @@ use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use tmee_capture::macos::notify::notify;
 use tmee_model::MeetingId;
 
+use crate::l10n::{tr, tr_text};
 use crate::library_window::captions_changed;
 use crate::library_window::transcript_list::{LineStyle, ListSync, caption_lines, line_turn, speaker_color};
 use crate::settings_window;
@@ -62,7 +63,7 @@ pub struct Ended {
 
 impl Ended {
     fn copy(&self) -> &'static str {
-        if self.ok { "Recording saved" } else { "Recording stopped with an error" }
+        if self.ok { tr("Recording saved") } else { tr("Recording stopped with an error") }
     }
 }
 
@@ -171,7 +172,7 @@ pub fn open(
         Err(e) => {
             PANEL.with(|p| *p.borrow_mut() = Slot::Closed);
             cx.update(captions_changed);
-            notify("captions-failed", "Tmee couldn't show live captions", &e.to_string(), None, None);
+            notify("captions-failed", tr("Tmee couldn't show live captions"), &e.to_string(), None, None);
         }
     })
     .detach();
@@ -402,10 +403,10 @@ impl CaptionsView {
     fn render_status(&self, status: &LiveStatus) -> Div {
         let row = div().flex().items_center().gap(px(8.0)).text_size(px(13.0)).text_color(WHITE.opacity(0.75));
         match status {
-            LiveStatus::Preparing => row.child(Spinner::new().xsmall().color(WHITE)).child("Downloading speech model…"),
-            LiveStatus::Listening => row.child(div().flex_none().size(px(6.0)).rounded_full().bg(speaker_color("Others"))).child("Listening…"),
+            LiveStatus::Preparing => row.child(Spinner::new().xsmall().color(WHITE)).child(tr("Downloading speech model…")),
+            LiveStatus::Listening => row.child(div().flex_none().size(px(6.0)).rounded_full().bg(speaker_color("Others"))).child(tr("Listening…")),
             LiveStatus::Failed(reason) => row.child(unavailable_copy(reason, self.ended.is_none())),
-            LiveStatus::Idle => row.child("Starting live captions…"),
+            LiveStatus::Idle => row.child(tr("Starting live captions…")),
         }
     }
 
@@ -455,13 +456,12 @@ impl CaptionsView {
 
 /// "Live captions unavailable: <reason>", plus "Recording continues." while recording.
 fn unavailable_copy(reason: &str, recording: bool) -> String {
-    let reason = reason.trim();
-    let mut s = format!("Live captions unavailable: {reason}");
+    let mut s = trf!("Live captions unavailable: {reason}", reason = tr_text(reason.trim()));
     if recording {
-        if !reason.ends_with(['.', '!', '?']) {
-            s.push('.');
+        if !s.ends_with(['.', '!', '?', '。', '！', '？']) {
+            s.push_str(tr("."));
         }
-        s.push_str(" Recording continues.");
+        s.push_str(tr(" Recording continues."));
     }
     s
 }
@@ -502,8 +502,8 @@ impl Render for CaptionsView {
                 d.child(
                     Self::note()
                         .text_color(WHITE.opacity(0.62))
-                        .child(div().min_w_0().child(hint.text))
-                        .child(Self::link("translation-settings", "Open Settings", move |cx| settings_window::fix_translation(hint.by_provider, cx))),
+                        .child(div().min_w_0().child(tr_text(&hint.text)))
+                        .child(Self::link("translation-settings", tr("Open Settings"), move |cx| settings_window::fix_translation(hint.by_provider, cx))),
                 )
             })
             .when_some(self.ended.clone(), |d, ended| {
@@ -514,7 +514,7 @@ impl Render for CaptionsView {
                         .justify_between()
                         .text_color(WHITE.opacity(0.7))
                         .child(ended.copy())
-                        .child(Self::link("open-transcript", "Open transcript", move |cx| on_open_meeting(ended.meeting.clone(), cx))),
+                        .child(Self::link("open-transcript", tr("Open transcript"), move |cx| on_open_meeting(ended.meeting.clone(), cx))),
                 )
             })
             .when(self.hovered, |d| {
