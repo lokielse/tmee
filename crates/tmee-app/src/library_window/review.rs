@@ -478,7 +478,7 @@ fn voices_are_recognised_in_a_later_meeting() {
     use tmee_store::{NewMeeting, TrackRecord};
     let helper = std::path::PathBuf::from(std::env::var_os("TMEE_APP").expect("TMEE_APP: where the built tmee-app is"));
     let cancel = Cancel::default();
-    let root = super::review_models::prepare(None, &cancel, &mut |_| {}).unwrap();
+    let root = super::review_models::prepare(None, true, &cancel, &mut |_| {}).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let lib = Library::open(&tmp.path().join("db"), &tmp.path().join("Library")).unwrap();
     // 16 kHz, one channel, 16 bits: what `voice` says, without the file's head.

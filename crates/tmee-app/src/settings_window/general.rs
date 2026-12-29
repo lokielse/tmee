@@ -17,11 +17,39 @@ use crate::app_state::translation_target;
 use crate::l10n::{Language, tr};
 use crate::menu_action::MenuAction;
 use crate::menu_model::{LangItem, language_items, language_label, translation_items};
-use crate::settings::{DEFAULT_HOTKEY, StartView};
+use crate::settings::{DEFAULT_HOTKEY, StartView, Whisper};
 use crate::shortcut;
 use crate::updates::{Updates, Version};
 
 const START_VIEWS: [(StartView, &str); 3] = [(StartView::Captions, t!("Show captions")), (StartView::MainWindow, t!("Open main window")), (StartView::MenuBarOnly, t!("Menu bar only"))];
+/// What can write the transcript of a new recording again; `None`: nothing does.
+const REFINERS: [Option<Whisper>; 3] = [None, Some(Whisper::Turbo), Some(Whisper::Small)];
+
+fn refiner_name(model: Option<Whisper>) -> SharedString {
+    match model {
+        None => tr("Off").into(),
+        Some(Whisper::Turbo) => "Whisper Turbo".into(),
+        Some(Whisper::Small) => "Whisper Small".into(),
+    }
+}
+
+/// What the picker of the refinement after a recording says below it. `installed`: the files of
+/// the chosen model are on this Mac.
+pub(super) fn refine_hint(model: Option<Whisper>, installed: bool) -> String {
+    let Some(model) = model else {
+        return tr("With a model, each new recording is transcribed again on this Mac, before its speakers are identified and it is summarized.").into();
+    };
+    let name = refiner_name(Some(model));
+    if installed {
+        return trf!("Each new recording is transcribed again on this Mac with {model}. That takes a while, and replaces the live transcript.", model = name);
+    }
+    let item = match model {
+        Whisper::Turbo => tr("Refine with Whisper Turbo"),
+        Whisper::Small => tr("Refine with Whisper Small"),
+    };
+    let size = crate::library_window::review_download_mb(Some(model));
+    trf!("{model} is not on this Mac yet, and Tmee does not download it by itself. Choose {item} once in the Review menu of a meeting ({size} MB); new recordings are refined from then on.", model = name, item = item, size = size)
+}
 
 /// What a language picker lists.
 pub(super) struct Languages {
@@ -128,6 +156,10 @@ impl SettingsView {
         self.apply(|s| s.set_app_language(language.map(|l| l.id().to_owned())), cx);
     }
 
+    pub(super) fn set_refine_after_recording(&mut self, model: Option<Whisper>, cx: &mut Context<Self>) {
+        self.apply(|s| s.set_refine_after_recording(model), cx);
+    }
+
     // ---- what a recording starts with ----
 
     pub(super) fn set_start_view(&mut self, view: StartView, cx: &mut Context<Self>) {
@@ -229,6 +261,26 @@ impl SettingsView {
                 menu
             }
         });
+
+        let refine = Button::new("refine-after-recording").outline().small().label(refiner_name(s.refine_after_recording)).dropdown_caret(true).dropdown_menu({
+            let (this, current) = (this.clone(), s.refine_after_recording);
+            move |mut menu, _, _| {
+                for model in REFINERS {
+                    let this = this.clone();
+                    menu = menu.item(PopupMenuItem::new(refiner_name(model)).checked(model == current).on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |v, cx| v.set_refine_after_recording(model, cx));
+                    }));
+                }
+                menu
+            }
+        });
+        // A model that is chosen and not here does nothing: that is worth more than grey.
+        let refining = s.refine_after_recording.is_none_or(|model| crate::library_window::review_seems_installed(Some(model)));
+        let refine_note = div()
+            .text_xs()
+            .text_color(if refining { muted } else { warning })
+            .when(!refining, |d| d.debug_selector(|| "refine-model-missing".into()))
+            .child(refine_hint(s.refine_after_recording, refining));
 
         let meeting = Button::new("meeting-language").outline().small().label(language_label(&s.meeting_language)).dropdown_caret(true).disabled(locked).dropdown_menu({
             let this = this.clone();
@@ -332,6 +384,7 @@ impl SettingsView {
                 }),
                 cx,
             )))
+            .child(field(tr("Refinement"), cx).child(column().child(div().flex().child(div().debug_selector(|| "refine-after-recording".into()).child(refine))).child(refine_note)))
             .child(field(tr("Speakers"), cx).child(toggle(
                 "identify-speakers",
                 tr("Identify speakers after recording"),

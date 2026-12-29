@@ -137,6 +137,13 @@ Open **Review** on a saved meeting to process it on your Mac.
 - **Restore previous transcript** swaps the current transcript with the last version saved before
   identification or refinement. Regenerate an existing summary to reflect edits.
 
+To refine every new recording by itself, choose a model under **Settings → General → Refinement**.
+When a recording ends, Tmee then transcribes it again with that model, identifies the speakers if
+that is turned on, and writes the summary if that is turned on, in this order. This also gives a
+transcript to recordings made with **Live Transcript** off. Tmee never downloads a Whisper model
+for this by itself: until you have refined one meeting with the model from its **Review** menu,
+which downloads it, new recordings are left as they are, and Settings says so.
+
 The first use downloads [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4)
 and the selected models from GitHub, up to 64 MB for speaker identification (pyannote and WeSpeaker),
 595 MB for refinement with Whisper Turbo or 670 MB with Whisper Small (each with Silero VAD). Turbo

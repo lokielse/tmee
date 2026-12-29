@@ -775,7 +775,7 @@ impl MeetingView {
                             alert.confirm().title(title).description(description.clone()).ok_text(tr("Continue")).on_ok(move |_, _, cx| {
                                 let _ = this.update(cx, |v, cx| {
                                     if v.can_transcribe(cx) {
-                                        super::meeting_jobs::start_review(&v.lib, &v.id, work, false, cx);
+                                        super::meeting_jobs::start_review(&v.lib, &v.id, work, cx);
                                     }
                                 });
                                 true
@@ -2105,7 +2105,7 @@ mod tests {
         assert_eq!(working(&view, cx), None);
         assert!(cx.debug_bounds("cancel-job").is_none(), "nothing runs");
 
-        cx.update(|_, cx| start_review(&lib, &id, Work::Refining(Whisper::Small), false, cx));
+        cx.update(|_, cx| start_review(&lib, &id, Work::Refining(Whisper::Small), cx));
         wait(cx, "the download says how far it is", |cx| working(&view, cx).as_deref() == Some("Downloading models… 120 of 670 MB"));
         assert!(cx.debug_bounds("cancel-job").is_some());
 
@@ -2128,7 +2128,7 @@ mod tests {
             (Work::Separating, "Identifying speakers…", None),
         ] {
             review.allowed.store(1, Ordering::SeqCst);
-            cx.update(|_, cx| start_review(&lib, &id, work, false, cx));
+            cx.update(|_, cx| start_review(&lib, &id, work, cx));
             wait(cx, label, |cx| working(&view, cx).as_deref() == Some(label));
             review.allowed.store(2, Ordering::SeqCst);
             wait(cx, "the review ends", |cx| working(&view, cx).is_none());
@@ -2165,7 +2165,7 @@ mod tests {
             let drawn = drawn.clone();
             cx.observe(&view, move |_, _| drawn.set(drawn.get() + 1))
         });
-        cx.update(|_, cx| start_review(&lib, &id, Work::Separating, false, cx));
+        cx.update(|_, cx| start_review(&lib, &id, Work::Separating, cx));
         cx.run_until_parked();
         let before = drawn.get();
         wait(cx, "the download says how far it is", |cx| working(&view, cx).as_deref() == Some("Downloading models… 1 of 64 MB"));
@@ -2181,7 +2181,7 @@ mod tests {
         // While it downloads, and while it works.
         for let_through in [0, 1] {
             review.allowed.store(let_through, Ordering::SeqCst);
-            cx.update(|_, cx| start_review(&lib, &id, Work::Separating, false, cx));
+            cx.update(|_, cx| start_review(&lib, &id, Work::Separating, cx));
             let expected = if let_through == 0 { "Downloading models… 0 of 64 MB" } else { "Identifying speakers…" };
             wait(cx, expected, |cx| working(&view, cx).as_deref() == Some(expected));
             let cancel = cx.debug_bounds("cancel-job").expect("drawn");
@@ -2198,7 +2198,7 @@ mod tests {
     fn a_review_that_cannot_get_its_models_says_why(cx: &mut TestAppContext) {
         let why = "Could not install silero_vad.onnx: curl: (6) Could not resolve host: github.com";
         let (_d, lib, id, review, view, cx) = reviewed(cx, FakeReview { broken: Some(why.into()), allowed: 2.into(), ..Default::default() });
-        cx.update(|_, cx| start_review(&lib, &id, Work::Refining(Whisper::Small), false, cx));
+        cx.update(|_, cx| start_review(&lib, &id, Work::Refining(Whisper::Small), cx));
         wait(cx, "the job ends", |cx| working(&view, cx).is_none());
         assert_eq!(cx.update(|_, cx| note(&id, cx)), Some(Note { text: why.into(), about: About::Transcription }));
         assert_eq!(review.reviewed.load(Ordering::SeqCst), 0);
@@ -2207,7 +2207,7 @@ mod tests {
     #[gpui_kit::test]
     fn quitting_stops_a_review(cx: &mut TestAppContext) {
         let (_d, lib, id, review, view, cx) = reviewed(cx, FakeReview { allowed: 1.into(), ..Default::default() });
-        cx.update(|_, cx| start_review(&lib, &id, Work::Refining(Whisper::Small), false, cx));
+        cx.update(|_, cx| start_review(&lib, &id, Work::Refining(Whisper::Small), cx));
         wait(cx, "the review itself starts", |cx| working(&view, cx).as_deref() == Some("Refining with Whisper Small…"));
         cx.update(|_, cx| stop_all(cx));
         wait(cx, "the job ends", |cx| working(&view, cx).is_none());
