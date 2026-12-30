@@ -19,10 +19,11 @@ public typealias TmeeSttCallback = @convention(c) (
 /// Longest `tmee_stt_finish` waits for the last results.
 private let finishTimeout: DispatchTimeInterval = .seconds(10)
 
-/// Converted buffers a stream queues for the analyzer before dropping the oldest: 5 s of 10 ms
-/// pushes, ~40 s of 4096-frame pushes, under 1.5 MB either way. Only reached when the analyzer
-/// falls far behind; a dead analyzer stops the pushes instead (see `SttSink.fail`).
-private let maxQueuedBuffers = 500
+/// Converted buffers a stream queues for the analyzer before dropping the oldest: 30 s of 10 ms
+/// pushes, ~4 min of 4096-frame pushes, under 10 MB either way. The first recording in a language
+/// can wait more than 5 s for its model to load, and its first words must still be there then. A
+/// dead analyzer stops the pushes instead (see `SttSink.fail`).
+private let maxQueuedBuffers = 3000
 
 // MARK: - Helpers
 

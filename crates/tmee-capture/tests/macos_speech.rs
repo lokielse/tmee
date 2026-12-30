@@ -80,6 +80,18 @@ fn streams_fixture_in_10ms_chunks() {
     assert!(last.end_s <= dur + 0.5, "last final ends at {} but the file lasts {dur}", last.end_s);
 }
 
+/// Audio waits while the analyzer is behind, as when it loads its model: the first words of a
+/// recording are not lost.
+#[test]
+#[ignore = "needs en-US speech assets"]
+fn the_first_words_wait_for_the_analyzer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut samples, _) = read_wav(&fixture(dir.path()));
+    samples.extend(std::iter::repeat_n(0.0, 20 * 48_000));
+    let text = joined_finals(&stream_samples(&samples));
+    assert!(text.contains("release") && text.contains("Monday"), "finals: {text:?}");
+}
+
 /// A minute of audio pushed at once overflows the stream's queue; what follows keeps its time.
 #[test]
 #[ignore = "needs en-US speech assets"]
