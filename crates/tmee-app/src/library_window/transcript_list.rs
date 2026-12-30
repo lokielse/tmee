@@ -25,7 +25,8 @@ pub enum LineText<'a> {
 
 pub fn line_text(line: &Line) -> LineText<'_> {
     match (&line.translation, line.partial) {
-        (_, true) => LineText::Partial(&line.text),
+        // It may start with the space after the last word.
+        (_, true) => LineText::Partial(line.text.trim_start()),
         (Some(t), false) => LineText::Bilingual { primary: t, secondary: &line.text },
         (None, false) => LineText::Original(&line.text),
     }
@@ -349,7 +350,7 @@ mod tests {
         assert_eq!(line_text(&m.lines()[0]), LineText::Original("Hello."));
         m.apply(&LiveEvent::Translated { id, text: "你好。".into() });
         assert_eq!(line_text(&m.lines()[0]), LineText::Bilingual { primary: "你好。", secondary: "Hello." });
-        m.apply(&partial(TrackKind::Mic, 10, "and"));
+        m.apply(&partial(TrackKind::Mic, 10, " and"));
         assert_eq!(line_text(&m.lines()[1]), LineText::Partial("and"));
         assert_eq!(speaker_rgb(&m.lines()[0].speaker), 0x64D2FF);
         assert_eq!(speaker_rgb(&m.lines()[1].speaker), 0xFF9F0A);
