@@ -30,6 +30,7 @@ use super::folder_settings::{self, Speech};
 use super::live_view::{LiveHandle, LiveView, status_glyph, status_text};
 use super::meeting_jobs::{self, Services};
 use super::meeting_view::{Back, MeetingView, OpenPlayer, is_narrow, open_player};
+use super::transcript_list::on_light;
 use super::ask_jobs::{self, Subject};
 use super::ask_panel::AskPanel;
 use super::cited_text::OpenCited;
@@ -330,9 +331,17 @@ pub(super) fn is_shown(id: &MeetingId, cx: &App) -> bool {
     open_view().is_some_and(|v| matches!(&v.read(cx).route, Route::Meeting(m) if m == id))
 }
 
+/// Warnings are small text here, and the theme's yellow cannot be read on a light window.
+fn readable_warnings(cx: &mut App) {
+    if !cx.theme().mode.is_dark() {
+        Theme::update(cx, |t| t.warning = on_light(t.warning));
+    }
+}
+
 /// Follows the system light/dark appearance and accent color.
 pub fn sync_theme(window: &mut Window, cx: &mut App) {
     Theme::sync_system_appearance(Some(window), cx);
+    readable_warnings(cx);
     if let Some(accent) = system_accent() {
         Theme::update(cx, |t| {
             t.primary = accent;
@@ -1357,7 +1366,7 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
 
-    use gpui_kit::component::{Root, WindowExt as _};
+    use gpui_kit::component::{ActiveTheme as _, Root, Theme, ThemeMode, WindowExt as _};
     use gpui_kit::{AppContext as _, Context, Empty, Entity, IntoElement, Modifiers, MouseButton, Render, TestAppContext, VisualTestContext, Window, point, px, size};
     use tmee_model::{AudioPreset, MeetingStatus};
     use tmee_store::Library;
@@ -1366,7 +1375,8 @@ mod tests {
     use super::super::ask_jobs::{self, Subject};
     use super::super::summary_jobs;
     use super::super::summary_jobs::test_support::{answers, wait, with_ai};
-    use super::{FolderAction, LibraryView, Route, Services, captions, empty_copy, folder_actions, install, only_captions};
+    use super::super::transcript_list::on_white;
+    use super::{FolderAction, LibraryView, Route, Services, captions, empty_copy, folder_actions, install, only_captions, readable_warnings};
     use crate::transcript::TranscriptModel;
 
     struct Blank;
@@ -1429,6 +1439,23 @@ mod tests {
             let settings = crate::settings::Settings { hotkey: "Alt+F6".into(), ..Default::default() };
             super::set_services(Services { settings, ..services(&Arc::default()) }, cx);
             assert!(empty_copy(cx).ends_with("or press ⌥F6."), "{}", empty_copy(cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn warnings_can_be_read_on_a_light_window(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            let mut shown = |mode| {
+                Theme::change(mode, None, cx);
+                let of_the_theme = cx.theme().warning;
+                readable_warnings(cx);
+                (of_the_theme, cx.theme().warning)
+            };
+            let (dark, light) = (shown(ThemeMode::Dark), shown(ThemeMode::Light));
+            assert!(on_white(light.1) >= 4.5, "{}", on_white(light.1));
+            assert_eq!(dark.0, dark.1);
+            assert_eq!(shown(ThemeMode::Dark), dark, "the change is not carried over");
         });
     }
 

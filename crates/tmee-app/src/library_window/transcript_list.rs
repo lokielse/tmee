@@ -88,7 +88,6 @@ pub use render::*;
 
 #[cfg(target_os = "macos")]
 mod render {
-    use gpui_kit::component::theme::Colorize as _;
     use gpui_kit::*;
 
     use super::{LineText, line_text, speaker_rgb};
@@ -189,7 +188,24 @@ mod render {
     /// Speaker text color: the token as is on dark backgrounds, darkened on light ones.
     pub fn speaker_text_color(speaker: u32, dark: bool) -> Hsla {
         let c: Hsla = rgb(speaker).into();
-        if dark { c } else { c.darken(0.25) }
+        if dark { c } else { on_light(c) }
+    }
+
+    /// The color as small text needs it on a light surface: the same hue, no lighter than can be
+    /// read there (WCAG AA against white, and a little more for surfaces that are not quite).
+    pub fn on_light(color: Hsla) -> Hsla {
+        let mut c = color;
+        while on_white(c) < 4.7 && c.l > 0.0 {
+            c.l = (c.l - 0.01).max(0.0);
+        }
+        c
+    }
+
+    /// The contrast of a color with white, 1 to 21.
+    pub fn on_white(color: Hsla) -> f32 {
+        let c = color.to_rgb();
+        let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        1.05 / (0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b) + 0.05)
     }
 
     /// Sizes and colors of one surface's lines (captions, main window, meeting page).
@@ -257,6 +273,17 @@ mod tests {
 
     use super::*;
     use crate::transcript::TranscriptModel;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn speakers_can_be_read_on_a_light_window_and_keep_their_color_on_a_dark_one() {
+        for speaker in ["Me", "Room", "Others", "a", "b", "c", "d", "e"] {
+            let (light, dark) = (speaker_text_color(speaker_rgb(speaker), false), speaker_text_color(speaker_rgb(speaker), true));
+            assert!(on_white(light) >= 4.5, "{speaker}: {}", on_white(light));
+            assert!((light.h - dark.h).abs() < 0.001 && light.l > 0.2, "{speaker} is still told by its color");
+            assert_eq!(dark, speaker_color(speaker));
+        }
+    }
 
     fn fin(track: TrackKind, start_ms: i64, text: &str) -> LiveEvent {
         LiveEvent::Final(Segment {
