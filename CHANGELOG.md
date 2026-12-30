@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.10.0](https://github.com/lokielse/tmee/compare/v0.9.0...v0.10.0) (2026-12-30)
+
+
+### Features
+
+* move the recordings to another folder ([#43](https://github.com/lokielse/tmee/issues/43)) ([85ba5cc](https://github.com/lokielse/tmee/commit/85ba5cc0ecd60cbbecf0a2c6711e4968d70eb929))
+
+
+### Bug Fixes
+
+* refuse a move to the folder the recordings are already in under another name ([#45](https://github.com/lokielse/tmee/issues/45)) ([1660270](https://github.com/lokielse/tmee/commit/16602702dee16195c482b3d11aab68575b64185d))
+
 ## [0.9.0](https://github.com/lokielse/tmee/compare/v0.8.0...v0.9.0) (2026-12-30)
 
 
