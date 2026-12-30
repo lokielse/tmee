@@ -51,15 +51,15 @@ fn parse(args: &[String]) -> Result<Job<'_>, String> {
 }
 
 /// The samples of a WAV file, read where they are asked for: a long recording is not held whole.
-struct Wav<R> {
+pub(crate) struct Wav<R> {
     from: R,
     /// Where the samples start in the file, and how many bytes of them there are.
     data: (u64, u64),
-    sample_rate: u32,
+    pub(crate) sample_rate: u32,
 }
 
 impl<R: Read + Seek> Wav<R> {
-    fn open(mut from: R) -> Result<Self, String> {
+    pub(crate) fn open(mut from: R) -> Result<Self, String> {
         let io = |e: std::io::Error| format!("cannot read the audio: {e}");
         let mut head = [0u8; 12];
         from.read_exact(&mut head).map_err(io)?;
@@ -95,12 +95,48 @@ impl<R: Read + Seek> Wav<R> {
 
     /// The samples from `from_ms` to `to_ms`, as far as the file has them.
     fn read(&mut self, from_ms: u64, to_ms: u64) -> Result<Vec<f32>, String> {
+        let at = |ms: u64| ms.saturating_mul(u64::from(self.sample_rate)) / 1000;
+        self.samples(at(from_ms), at(to_ms))
+    }
+
+    /// The samples from the one numbered `from` to before `to`, as far as the file has them.
+    pub(crate) fn samples(&mut self, from: u64, to: u64) -> Result<Vec<f32>, String> {
         let (start, len) = self.data;
-        let at = |ms: u64| (ms.saturating_mul(u64::from(self.sample_rate)) / 1000).saturating_mul(2).min(len / 2 * 2);
-        let (a, b) = (at(from_ms), at(to_ms));
+        let at = |sample: u64| sample.saturating_mul(2).min(len / 2 * 2);
+        let (a, b) = (at(from), at(to));
         let mut bytes = vec![0u8; (b.saturating_sub(a)) as usize];
         self.from.seek(SeekFrom::Start(start + a)).and_then(|_| self.from.read_exact(&mut bytes)).map_err(|e| format!("cannot read the audio: {e}"))?;
         Ok(bytes.as_chunks::<2>().0.iter().map(|s| f32::from(i16::from_le_bytes(*s)) / 32768.0).collect())
+    }
+}
+
+/// sherpa-onnx's library. It is not let go of: the process ends when it is done.
+pub(crate) struct Library {
+    handle: *mut c_void,
+    path: String,
+}
+
+impl Library {
+    pub(crate) fn load(path: &str) -> Result<Self, String> {
+        let name = CString::new(path).map_err(|_| format!("not a path: {path}"))?;
+        // SAFETY: `name` is a C string; loading runs the library's initializers, which is what
+        // this process is for.
+        let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            // SAFETY: `dlerror` returns null or a C string that stays until the next call.
+            let why = unsafe {
+                let e = libc::dlerror();
+                if e.is_null() { String::new() } else { CStr::from_ptr(e).to_string_lossy().into_owned() }
+            };
+            return Err(format!("cannot load {path}: {why}"));
+        }
+        Ok(Library { handle, path: path.to_owned() })
+    }
+
+    pub(crate) fn symbol(&self, name: &CStr) -> Result<*mut c_void, String> {
+        // SAFETY: `handle` is a loaded library and `name` a C string.
+        let p = unsafe { libc::dlsym(self.handle, name.as_ptr()) };
+        if p.is_null() { Err(format!("{} has no {}", self.path, name.to_string_lossy())) } else { Ok(p) }
     }
 }
 
@@ -129,27 +165,12 @@ struct Extractor {
 impl Extractor {
     /// Loads the library and the model. Neither is let go of: the process ends when it is done.
     fn load(library: &str, model: &str) -> Result<Self, String> {
-        let c = |text: &str| CString::new(text).map_err(|_| format!("not a path: {text}"));
-        let (library_path, model_path) = (c(library)?, c(model)?);
+        let model_path = CString::new(model).map_err(|_| format!("not a path: {model}"))?;
         if !Path::new(model).is_file() {
             return Err(format!("no model at {model}"));
         }
-        // SAFETY: `library_path` is a C string; loading runs the library's initializers, which is
-        // what this process is for.
-        let handle = unsafe { libc::dlopen(library_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if handle.is_null() {
-            // SAFETY: `dlerror` returns null or a C string that stays until the next call.
-            let why = unsafe {
-                let e = libc::dlerror();
-                if e.is_null() { String::new() } else { CStr::from_ptr(e).to_string_lossy().into_owned() }
-            };
-            return Err(format!("cannot load {library}: {why}"));
-        }
-        let symbol = |name: &CStr| {
-            // SAFETY: `handle` is a loaded library and `name` a C string.
-            let p = unsafe { libc::dlsym(handle, name.as_ptr()) };
-            if p.is_null() { Err(format!("{library} has no {}", name.to_string_lossy())) } else { Ok(p) }
-        };
+        let library = Library::load(library)?;
+        let symbol = |name| library.symbol(name);
         // SAFETY: each symbol is the function of that name in c-api.h of sherpa-onnx 2.0.4 (the
         // file's hash is checked before it gets here), declared here as it is there.
         unsafe {

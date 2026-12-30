@@ -20,6 +20,11 @@ fn main() {
     if args.first().map(String::as_str) == Some("mcp") {
         std::process::exit(tmee_mcp::cli(&args[1..]));
     }
+    // `Tmee recognize ...`: what is said in a recording, for the app itself.
+    #[cfg(target_os = "macos")]
+    if args.first().map(String::as_str) == Some("recognize") {
+        std::process::exit(tmee_app::recognize::cli(&args[1..]));
+    }
     // `Tmee voiceprints ...`: what the speakers of a recording sound like, for the app itself.
     #[cfg(target_os = "macos")]
     if args.first().map(String::as_str) == Some("voiceprints") {
