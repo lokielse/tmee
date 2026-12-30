@@ -432,7 +432,8 @@ impl SearchDialog {
             if first.replace(false) {
                 input.focus_handle(cx).focus(window, cx);
             }
-            dialog.title(tr("Search")).w(px(480.0)).child(search.clone())
+            // Enter opens the first hit; without one the search stays.
+            dialog.title(tr("Search")).w(px(480.0)).child(search.clone()).on_ok(|_, _, _| false)
         });
     }
 
@@ -755,7 +756,8 @@ impl LibraryView {
                 input.update(cx, |s, cx| s.select_all(window, cx));
             }
             let this = this.clone();
-            dialog.title(title).w(px(360.0)).child(field.clone()).footer(
+            // `submit_name` closes the dialog once the name is taken.
+            dialog.title(title).w(px(360.0)).child(field.clone()).on_ok(|_, _, _| false).footer(
                 DialogFooter::new()
                     .child(Button::new("cancel").label(tr("Cancel")).on_click(|_, window, cx| window.close_dialog(cx)))
                     .child(Button::new("ok").primary().label(ok).on_click(move |_, window, cx| {
@@ -1507,6 +1509,39 @@ mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.route, Route::Meeting(id)));
         assert_eq!((players.is_playing(), players.position()), (true, 4000));
         assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    #[gpui_kit::test]
+    fn enter_keeps_a_dialog_it_has_nothing_to_do_for(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        add_lines(&lib, &id, 3);
+        let (view, cx) = window(cx, &lib, &Arc::default());
+        let open = |cx: &mut VisualTestContext| cx.update(|window, cx| window.has_active_dialog(cx));
+        click("search", cx);
+        cx.simulate_input("line 2");
+        // Before the search has run.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(open(cx));
+        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!open(cx));
+        view.read_with(cx, |v, _| assert_eq!(v.route, Route::Meeting(id)));
+
+        cx.update(|window, cx| view.update(cx, |v, cx| v.new_folder(window, cx)));
+        cx.run_until_parked();
+        let folders = lib.list_folders().unwrap().len();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(open(cx), "a folder needs a name");
+        cx.simulate_input("Atlas");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!open(cx));
+        assert_eq!(lib.list_folders().unwrap().len(), folders + 1);
     }
 
     #[gpui_kit::test]
