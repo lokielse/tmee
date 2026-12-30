@@ -141,6 +141,9 @@ fn infer(root: &Path, wav: &Path, whisper: Option<Whisper>, language: &str, canc
         let mut cmd = Command::new(bin.join("sherpa-onnx-offline-speaker-diarization"));
         cmd.args(["--clustering.cluster-threshold=0.70", "--segmentation.pyannote-model=sherpa-onnx-pyannote-segmentation-3-0/model.onnx"]);
         cmd.arg(format!("--embedding.model={VOICE_MODEL}"));
+        // As many as the recognizer has. With one, which is what it takes by itself, an hour of
+        // speech is listened to for more than twenty minutes; what it finds is the same.
+        cmd.args(["--segmentation.num-threads=4", "--embedding.num-threads=4"]);
         cmd
     };
     run_program(cmd.current_dir(root).arg(wav), cancel, || {}).map_err(|_| failed(tr("Local processing failed. Check the recording and language."), cancel))
@@ -510,6 +513,7 @@ mod tests {
         let diarization = started_with(&root.join("sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts/bin/sherpa-onnx-offline-speaker-diarization"));
         assert_eq!(diarization.last(), Some(&args[3]));
         assert!(diarization.contains(&"--embedding.model=wespeaker_en_voxceleb_resnet34_LM.onnx".to_owned()), "{diarization:?}");
+        assert!(diarization.contains(&"--segmentation.num-threads=4".to_owned()) && diarization.contains(&"--embedding.num-threads=4".to_owned()), "{diarization:?}");
     }
 
     #[test]
