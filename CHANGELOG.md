@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.10.1](https://github.com/lokielse/tmee/compare/v0.10.0...v0.10.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* ask before going on without a settings file that cannot be read ([#46](https://github.com/lokielse/tmee/issues/46)) ([682b09f](https://github.com/lokielse/tmee/commit/682b09fdb6370e1dea3d9678d0a0d2b6eab4e0cb))
+* keep a dialog open when Enter has nothing to do ([#51](https://github.com/lokielse/tmee/issues/51)) ([c0beeea](https://github.com/lokielse/tmee/commit/c0beeeabe877bed51888c5b7439d3ce6f269e39f))
+* keep the first words while the speech model loads ([#53](https://github.com/lokielse/tmee/issues/53)) ([c2c44c6](https://github.com/lokielse/tmee/commit/c2c44c601688dd3b592220b098b2d99d8633cd1a))
+* refine what the microphone recorded ([#48](https://github.com/lokielse/tmee/issues/48)) ([7e78d09](https://github.com/lokielse/tmee/commit/7e78d09d03c9b1d9da44a6881903ffb495c99d24))
+* save a speaker's name with Enter ([#49](https://github.com/lokielse/tmee/issues/49)) ([80c46d9](https://github.com/lokielse/tmee/commit/80c46d9cc18c7d24c7e1fbd0a7dc658d57ce62a7))
+* show when a line after a silence was said ([#50](https://github.com/lokielse/tmee/issues/50)) ([7f3ab49](https://github.com/lokielse/tmee/commit/7f3ab49d32760dc635541f0af8589b1208fc9ef5))
+* wrap long lines in the live transcript ([#52](https://github.com/lokielse/tmee/issues/52)) ([3b5a32d](https://github.com/lokielse/tmee/commit/3b5a32d5d1d8e9c622f079a76c2596319c7c3993))
+
 ## [0.10.0](https://github.com/lokielse/tmee/compare/v0.9.0...v0.10.0) (2026-12-30)
 
 
