@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.10.2](https://github.com/lokielse/tmee/compare/v0.10.1...v0.10.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* identify the speakers of a long meeting three times faster ([#59](https://github.com/lokielse/tmee/issues/59)) ([028f95b](https://github.com/lokielse/tmee/commit/028f95bb56197cd0f3aa3b2187b7f6714bd3c3fd))
+* keep long times and unfinished lines aligned in the transcript ([#58](https://github.com/lokielse/tmee/issues/58)) ([00eb90a](https://github.com/lokielse/tmee/commit/00eb90a2099d984e5b5c6c744a1af31d167c558c))
+* make speaker names and warnings readable in the light appearance ([#56](https://github.com/lokielse/tmee/issues/56)) ([e7ebea6](https://github.com/lokielse/tmee/commit/e7ebea6270dbf5bae8fa9993c50f8df818fd314d))
+* show what Settings asks and say which folder a recording is missing from ([#55](https://github.com/lokielse/tmee/issues/55)) ([545b818](https://github.com/lokielse/tmee/commit/545b818ae6e4798fb3aef7f3e60225d9e67654bc))
+* tell speakers apart by color and say what a refinement could not do ([#54](https://github.com/lokielse/tmee/issues/54)) ([4c66b60](https://github.com/lokielse/tmee/commit/4c66b6068b8df4999bc12986897efa4698e2c3f6))
+
 ## [0.10.1](https://github.com/lokielse/tmee/compare/v0.10.0...v0.10.1) (2026-12-30)
 
 
