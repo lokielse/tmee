@@ -277,7 +277,7 @@ impl LiveView {
         list(self.list.list.clone(), move |ix, _, cx| {
             let Some(model) = model.upgrade() else { return div().into_any_element() };
             match model.read(cx).lines().get(ix) {
-                Some(l) => line_row(l, cx.theme()).into_any_element(),
+                Some(l) => line_row(l, cx.theme()).debug_selector(|| format!("live-line-{ix}")).into_any_element(),
                 None => div().into_any_element(),
             }
         })
@@ -327,6 +327,8 @@ pub(super) fn line_row(line: &Line, t: &Theme) -> Div {
     let style = line_style(t);
     let at = std::time::Duration::from_millis(line.start_ms.max(0) as u64);
     h_flex()
+        // As wide as the list: a list gives its rows no width, and a long line would not wrap.
+        .w_full()
         .items_start()
         .py(px(7.0))
         .pr(px(18.0))
@@ -427,7 +429,50 @@ impl Render for LiveView {
 mod tests {
     use std::time::Duration;
 
-    use super::{LiveStatus, RecorderStatus, status_copy, status_text};
+    use gpui_kit::component::Root;
+    use gpui_kit::gpui::{AppContext, TestAppContext, px, size};
+    use tmee_core::live::LiveEvent;
+    use tmee_model::live::{Segment, SegmentId};
+    use tmee_model::{AudioPreset, MeetingStatus, TrackKind};
+
+    use super::super::meeting_view::test_support::{library, meeting, services};
+    use super::{LiveHandle, LiveStatus, LiveView, RecorderStatus, status_copy, status_text};
+    use crate::transcript::TranscriptModel;
+
+    #[gpui_kit::test]
+    fn a_long_line_wraps_in_the_window(cx: &mut TestAppContext) {
+        let (_d, lib) = library();
+        cx.update(gpui_kit::init);
+        cx.update(|cx| cx.set_global(services(&Default::default())));
+        let id = meeting(&lib, MeetingStatus::Recording);
+        let model = cx.new(|_| TranscriptModel::new(AudioPreset::SystemAndMic));
+        let handle = LiveHandle { meeting: id.clone(), model: model.clone(), actions: crossbeam_channel::unbounded().0 };
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let v = cx.new(|cx| LiveView::new(handle, RecorderStatus::Recording { elapsed: Duration::from_secs(5) }, lib.clone(), cx));
+            Root::new(v, window, cx)
+        });
+        cx.simulate_resize(size(px(700.0), px(500.0)));
+        for text in ["Short.", &"We still need a rollback plan before we go live. ".repeat(8)] {
+            let line = Segment {
+                speaker: None,
+                id: SegmentId::new(),
+                meeting: id.clone(),
+                track: TrackKind::System,
+                start_ms: 0,
+                end_ms: 1000,
+                text: text.to_owned(),
+                translation: None,
+            };
+            cx.update(|_, cx| model.update(cx, |m, cx| {
+                m.apply(&LiveEvent::Final(line));
+                cx.notify();
+            }));
+        }
+        cx.run_until_parked();
+        let (short, long) = (cx.debug_bounds("live-line-0").unwrap(), cx.debug_bounds("live-line-1").unwrap());
+        assert_eq!((short.size.width, long.size.width), (px(700.0), px(700.0)));
+        assert!(long.size.height > short.size.height * 2.0, "{short:?} {long:?}");
+    }
 
     #[test]
     fn every_status_has_its_own_text() {

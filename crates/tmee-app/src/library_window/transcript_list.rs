@@ -206,7 +206,8 @@ mod render {
 
     /// Speaker label above the line's text.
     pub fn line_turn(line: &Line, style: &LineStyle) -> Div {
-        div().flex().flex_col().child(speaker_label(line, style.dark)).child(line_body(line, style))
+        // As wide as its list, which gives its rows no width: a long line would not wrap.
+        div().w_full().flex().flex_col().child(speaker_label(line, style.dark)).child(line_body(line, style))
     }
 }
 
