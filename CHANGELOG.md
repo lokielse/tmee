@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.11.0](https://github.com/lokielse/tmee/compare/v0.10.2...v0.11.0) (2026-12-30)
+
+
+### Features
+
+* show how far a refinement and the speaker identification are ([#61](https://github.com/lokielse/tmee/issues/61)) ([98659ec](https://github.com/lokielse/tmee/commit/98659ec6ac960c8c9baf09b006e349802fc26256))
+
+
+### Bug Fixes
+
+* keep the first word of a sentence when a transcript is refined ([#63](https://github.com/lokielse/tmee/issues/63)) ([d4ec3c7](https://github.com/lokielse/tmee/commit/d4ec3c7f4860cca93838c092bc266dcb8ec01fb3))
+* suggest a different file name for bilingual subtitles ([#60](https://github.com/lokielse/tmee/issues/60)) ([4b37970](https://github.com/lokielse/tmee/commit/4b3797082c941531c1f9367401ec995a1136f043))
+* translate a refined transcript before telling its speakers apart ([#62](https://github.com/lokielse/tmee/issues/62)) ([a4cb62d](https://github.com/lokielse/tmee/commit/a4cb62d52a8a966e3b28dc3d6d991fb30b05fcf0))
+
 ## [0.10.2](https://github.com/lokielse/tmee/compare/v0.10.1...v0.10.2) (2026-12-30)
 
 
