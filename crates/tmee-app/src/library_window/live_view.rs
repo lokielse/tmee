@@ -26,7 +26,7 @@ use crate::transcript::{Line, LiveStatus, TranscriptModel, TranslationHint};
 /// The recording red (`systemRed`, dark variant), used for the dot in the sidebar and header.
 const RECORDING_RED: u32 = 0xFF453A;
 /// Width of the time gutter left of each line.
-const GUTTER: Pixels = px(52.0);
+const GUTTER: Pixels = px(62.0);
 
 /// What the main window needs to show the current recording.
 #[derive(Clone)]
