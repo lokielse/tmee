@@ -273,23 +273,35 @@ pub(super) fn start_transcription(lib: &Library, id: &MeetingId, cx: &mut App) {
 /// Translates the meeting's untranslated lines in the background when translation is on and
 /// needed. Does nothing while another job runs for this meeting.
 pub(super) fn start_translation(lib: &Library, id: &MeetingId, cx: &mut App) {
+    translation(lib, id, None, cx);
+}
+
+/// `auto`: the meeting was just recorded, and this is how it goes on afterwards. Whether the
+/// translation started.
+fn translation(lib: &Library, id: &MeetingId, auto: Option<Auto>, cx: &mut App) -> bool {
     if running(id, cx).is_some() {
-        return;
+        return false;
     }
-    let Some(services) = cx.try_global::<Services>().cloned() else { return };
-    let Ok(meeting) = lib.meeting(id) else { return };
-    let (from, Some(to)) = languages(&meeting, &services) else { return };
+    let Some(services) = cx.try_global::<Services>().cloned() else { return false };
+    let Ok(meeting) = lib.meeting(id) else { return false };
+    let (from, Some(to)) = languages(&meeting, &services) else { return false };
     set_working(id, Work::Translating, cx);
     let (lib, id) = (lib.clone(), id.clone());
     cx.spawn(async move |cx| {
         let translate = cx.background_spawn({
-            let id = id.clone();
+            let (lib, id) = (lib.clone(), id.clone());
             async move { translate(&lib, &meeting, &id, &services, &from, &to) }
         });
-        let result = translate.await;
-        cx.update(|cx| finish_job(&id, result.err(), cx));
+        let note = translate.await.err();
+        cx.update(|cx| {
+            finish_job(&id, note.clone(), cx);
+            if let Some(auto) = auto {
+                go_on(&lib, &id, Auto { untranslated: note, ..auto }, cx);
+            }
+        });
     })
     .detach();
+    true
 }
 
 /// A translator that remembers why its first sentence failed.
@@ -399,17 +411,21 @@ enum Step {
 }
 
 /// Where a meeting that was just recorded is on that way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Auto {
     next: Step,
     /// Its transcript was written again on the way: the translation of that is due.
     refined: bool,
+    /// Why that translation failed. The speakers follow it, and would take its note away.
+    untranslated: Option<Note>,
 }
 
 /// A meeting was recorded and saved. One after the other, as far as the settings want it: its
-/// transcript is written again with Whisper, its speakers are identified, it is summarized.
+/// transcript is written again with Whisper, its speakers are identified, it is summarized. What
+/// was written again is translated right away: telling the speakers apart may take many minutes,
+/// and the translation there was before is gone.
 pub(super) fn recorded(lib: &Library, id: &MeetingId, cx: &mut App) {
-    go_on(lib, id, Auto { next: Step::Refine, refined: false }, cx);
+    go_on(lib, id, Auto { next: Step::Refine, refined: false, untranslated: None }, cx);
 }
 
 fn go_on(lib: &Library, id: &MeetingId, auto: Auto, cx: &mut App) {
@@ -417,18 +433,25 @@ fn go_on(lib: &Library, id: &MeetingId, auto: Auto, cx: &mut App) {
     if let Some((refine, identify)) = settings {
         // A model that is not installed yet is not fetched for this: the review then ends at once.
         if let Some(model) = refine.filter(|_| auto.next == Step::Refine)
-            && review(lib, id, Work::Refining(model), Some(Auto { next: Step::Speakers, ..auto }), cx)
+            && review(lib, id, Work::Refining(model), Some(Auto { next: Step::Speakers, ..auto.clone() }), cx)
         {
             return;
         }
         let unnamed = || lib.segments(id).is_ok_and(|lines| !lines.is_empty() && lines.iter().all(|s| s.speaker.is_none()));
-        if identify && auto.next <= Step::Speakers && unnamed() && review(lib, id, Work::Separating, Some(Auto { next: Step::Summary, ..auto }), cx) {
-            return;
+        if identify && auto.next <= Step::Speakers && unnamed() {
+            if auto.refined && translation(lib, id, Some(Auto { refined: false, ..auto.clone() }), cx) {
+                return;
+            }
+            if review(lib, id, Work::Separating, Some(Auto { next: Step::Summary, ..auto.clone() }), cx) {
+                return;
+            }
         }
     }
     super::summary_jobs::saved(lib, id, cx);
     if auto.refined {
         start_translation(lib, id, cx);
+    } else if auto.untranslated.is_some() && !cx.default_global::<Jobs>().0.contains_key(id) {
+        finish_job(id, auto.untranslated, cx);
     }
 }
 
@@ -483,7 +506,7 @@ fn review(lib: &Library, id: &MeetingId, work: Work, auto: Option<Auto>, cx: &mu
             finish_job(&id, note, cx);
             match auto {
                 // What was stopped is not followed by more of its kind.
-                Some(auto) => go_on(&lib, &id, Auto { next: if cancelled { Step::Summary } else { auto.next }, refined: auto.refined || refined }, cx),
+                Some(auto) => go_on(&lib, &id, Auto { next: if cancelled { Step::Summary } else { auto.next }, refined: auto.refined || refined, ..auto }, cx),
                 None if refined => start_translation(&lib, &id, cx),
                 None => {}
             }
@@ -613,7 +636,7 @@ mod tests {
     use super::super::set_finishing;
     use super::super::summary_jobs::test_support::{answers, body, wait, with_ai};
     use super::test_support::FakeReview;
-    use super::{About, Note, Quitting, Whisper, Work, cancel, clear_translation_note, finish_job, note, running, set_reviewer, start_review, stop_all};
+    use super::{About, Note, Quitting, Services, Whisper, Work, cancel, clear_translation_note, finish_job, note, running, set_reviewer, start_review, stop_all};
     use crate::settings::Settings;
 
     struct T {
@@ -694,6 +717,48 @@ mod tests {
         assert_eq!(t.review.reviewed.load(Ordering::SeqCst), 2);
         assert_eq!(cx.update(|_, cx| note(&t.id, cx)), None);
         assert_eq!(t.translators(), 1, "a transcript that was written again is translated again");
+    }
+
+    /// As `recorded`, with a transcript that was just written again and has no translation, and
+    /// these engines.
+    fn untranslated(cx: &mut TestAppContext, engines: impl FnOnce(&Arc<FakeReview>) -> Engines) -> (T, &mut VisualTestContext) {
+        let (mut t, cx) = recorded(cx, 2, quick(), |s| {
+            s.refine_after_recording = Some(Whisper::Turbo);
+            s.identify_speakers = true;
+        });
+        t.engines = Arc::new(engines(&t.review));
+        cx.update(|_, cx| cx.global_mut::<Services>().live = t.engines.clone());
+        // Last, because the open page translates what it sees missing.
+        let mut lines = t.lib.segments(&t.id).unwrap();
+        lines.iter_mut().for_each(|s| s.translation = None);
+        t.lib.replace_segments(&t.id, &lines).unwrap();
+        (t, cx)
+    }
+
+    #[gpui_kit::test]
+    fn what_was_refined_is_translated_before_the_speakers_are_told_apart(cx: &mut TestAppContext) {
+        // From the translation on, a review has to wait again.
+        let (t, cx) = untranslated(cx, |review| {
+            let review = review.clone();
+            Engines { on_translator: Some(Box::new(move || review.allowed.store(1, Ordering::SeqCst))), ..Default::default() }
+        });
+        t.save(cx);
+        wait(cx, "the speakers", |cx| cx.update(|_, cx| running(&t.id, cx)) == Some(Work::Separating));
+        assert!(t.lib.segments(&t.id).unwrap().iter().all(|s| s.translation.is_some()), "the translation is there meanwhile");
+        assert_eq!(body(&t.lib, &t.id), None, "the summary has the names of the speakers");
+        t.review.allowed.store(2, Ordering::SeqCst);
+        t.settle(cx);
+        assert_eq!((t.asked(), t.translators()), (vec![Some(Whisper::Turbo), Some(Whisper::Turbo), None, None], 1), "translated once");
+    }
+
+    #[gpui_kit::test]
+    fn why_there_is_no_translation_is_still_said_after_the_speakers(cx: &mut TestAppContext) {
+        let (t, cx) = untranslated(cx, |_| Engines { no_translation: true, ..Default::default() });
+        t.save(cx);
+        t.settle(cx);
+        assert_eq!(t.asked().len(), 4, "the speakers are told apart all the same");
+        let note = cx.update(|_, cx| note(&t.id, cx)).expect("a note");
+        assert_eq!(note.about, About::TranslationLanguage);
     }
 
     /// Its transcript is written again, to the folder the recordings are in now.
