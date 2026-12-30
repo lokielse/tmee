@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Task};
+use tmee_store::Library;
 use tmee_store::relocate::{self, Failure, MEETINGS, Plan, Refusal, Step};
 
 use crate::app_state::{AppState, RecorderStatus};
@@ -55,7 +56,7 @@ fn same(a: &Path, b: &Path) -> bool {
 /// there: from the next look at the settings on, the recordings are in the folder a new user
 /// has, and `missing` is remembered as where the earlier ones are. Nothing is made or removed.
 pub fn go_on_without(settings_path: &Path, missing: &Path) -> io::Result<()> {
-    let was = Settings::load(settings_path);
+    let was = Settings::read(settings_path).map_err(|why| io::Error::other(why.reason))?;
     // What was left after a move was a second copy of what is in `missing`. With that away it
     // may be the only one in reach, and it must not be called one to remove.
     Settings { media_root: None, media_left_at: None, media_away_at: Some(missing.to_owned()), ..was }.save(settings_path)
@@ -65,9 +66,21 @@ pub fn go_on_without(settings_path: &Path, missing: &Path) -> io::Result<()> {
 /// `root`, where the recordings are now, and `away`, where the earlier ones are, has it or
 /// cannot be found. Such a meeting is left as it is. Finishing it now would write down a
 /// recording of no length, while its files wait on a disk that is not connected.
-pub fn out_of_reach(root: &Path, away: Option<&Path>, meeting: &str) -> bool {
-    let Some(away) = away else { return false };
-    !root.join(MEETINGS).join(meeting).is_dir() && (away.join(MEETINGS).join(meeting).is_dir() || !away.is_dir())
+///
+/// `unknown`: the settings that said where the recordings are were lost, so files that are not in
+/// `root` may be anywhere.
+pub fn out_of_reach(root: &Path, away: Option<&Path>, unknown: bool, meeting: &str) -> bool {
+    if root.join(MEETINGS).join(meeting).is_dir() {
+        return false;
+    }
+    let Some(away) = away else { return unknown };
+    unknown || (away.join(MEETINGS).join(meeting).is_dir() || !away.is_dir())
+}
+
+/// Whether a meeting of `lib` has no folder where the recordings are now. When the list cannot be
+/// read that is not known, and `true`.
+pub fn any_elsewhere(lib: &Library) -> bool {
+    lib.list_meetings(None).map_or(true, |all| all.iter().any(|m| !lib.meeting_dir(&m.id).is_dir()))
 }
 
 // ---- choosing ----
@@ -628,22 +641,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (root, away) = (dir.path().join("Library"), dir.path().join("disk/Tmee"));
         fs::create_dir_all(root.join("meetings/here")).unwrap();
-        assert!(!out_of_reach(&root, None, "here"));
-        assert!(!out_of_reach(&root, None, "gone"), "nothing is elsewhere: it is recovered as it is");
+        assert!(!out_of_reach(&root, None, false, "here"));
+        assert!(!out_of_reach(&root, None, false, "gone"), "nothing is elsewhere: it is recovered as it is");
+        // The settings that named the folder were lost: it may be anywhere.
+        assert!(out_of_reach(&root, None, true, "gone") && !out_of_reach(&root, None, true, "here"));
 
         // The disk is not connected: what is not here may be there.
-        assert!(!out_of_reach(&root, Some(&away), "here"));
-        assert!(out_of_reach(&root, Some(&away), "gone"));
+        assert!(!out_of_reach(&root, Some(&away), false, "here"));
+        assert!(out_of_reach(&root, Some(&away), false, "gone"));
         // It is connected, and Tmee still uses the other folder.
         fs::create_dir_all(away.join("meetings/gone")).unwrap();
-        assert!(out_of_reach(&root, Some(&away), "gone"));
-        assert!(!out_of_reach(&root, Some(&away), "nowhere"));
-        assert!(!out_of_reach(&root, Some(&away), "here"));
+        assert!(out_of_reach(&root, Some(&away), false, "gone"));
+        assert!(!out_of_reach(&root, Some(&away), false, "nowhere"));
+        assert!(!out_of_reach(&root, Some(&away), false, "here"));
         // A file of that name is not the folder of a meeting.
         fs::write(away.join("meetings/a file"), b"").unwrap();
-        assert!(!out_of_reach(&root, Some(&away), "a file"));
+        assert!(!out_of_reach(&root, Some(&away), false, "a file"));
         fs::write(root.join("meetings/gone"), b"a file").unwrap();
-        assert!(out_of_reach(&root, Some(&away), "gone"));
+        assert!(out_of_reach(&root, Some(&away), false, "gone"));
     }
 
     #[test]

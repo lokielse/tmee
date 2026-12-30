@@ -1,7 +1,8 @@
 //! User settings: the last recording choices, stored as JSON next to the library.
 //!
 //! Missing keys take their defaults and unknown keys are ignored, so older and newer versions of
-//! the file both load. A missing or unreadable file yields the defaults (logged when corrupt).
+//! the file both load. A file that is there and cannot be read is not taken for a missing one: the
+//! launch asks the user (`settings_unreadable`) and keeps the file (`set_aside`).
 
 use std::collections::BTreeSet;
 use std::io;
@@ -148,6 +149,10 @@ pub struct Settings {
     /// A folder for the recordings that could not be found at a launch, after which the user went
     /// on without it. The recordings made before are in it and nowhere else.
     pub media_away_at: Option<PathBuf>,
+    /// The settings were lost, and with them the folder the recordings are in, if it was not the
+    /// one a new user has. Until it is chosen again, a meeting without its files is one whose
+    /// files are elsewhere.
+    pub media_unknown: bool,
     pub ai: AiSettings,
 }
 
@@ -176,25 +181,79 @@ impl Default for Settings {
             media_root: None,
             media_left_at: None,
             media_away_at: None,
+            media_unknown: false,
             ai: AiSettings::default(),
         }
     }
 }
 
-impl Settings {
-    /// Loads `path`; defaults when it is missing or cannot be parsed.
-    pub fn load(path: &Path) -> Settings {
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                eprintln!("tmee: ignoring unreadable settings {}: {e}", path.display());
-                Settings::default()
-            }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Settings::default(),
-            Err(e) => {
-                eprintln!("tmee: cannot read settings {}: {e}", path.display());
-                Settings::default()
-            }
+/// A settings file that is there and cannot be read.
+#[derive(Debug)]
+pub struct Unreadable {
+    /// What is wrong with it, for the user.
+    pub reason: String,
+    /// What could be read of it; the defaults for the rest.
+    pub rest: Box<Settings>,
+    /// Whether the file still says which folder the recordings are in.
+    pub folder_known: bool,
+}
+
+/// The settings that can be read one by one, from a file that cannot be read as a whole.
+fn salvage(bytes: &[u8]) -> (Settings, bool) {
+    use serde_json::{Map, Value};
+    let Ok(Value::Object(file)) = serde_json::from_slice(bytes) else { return (Settings::default(), false) };
+    let mut good = Map::new();
+    let mut folder_known = true;
+    for (key, value) in file {
+        let one = Map::from_iter([(key.clone(), value.clone())]);
+        if serde_json::from_value::<Settings>(Value::Object(one)).is_ok() {
+            good.insert(key, value);
+        } else if key.starts_with("media_") {
+            folder_known = false;
         }
+    }
+    (serde_json::from_value(Value::Object(good)).unwrap_or_default(), folder_known)
+}
+
+/// Keeps the unreadable file at `path` under another name beside it, where nothing is written
+/// over, and writes what could be read of it as the new settings. Returns where the file is now.
+/// When that fails, the file is where it was.
+pub fn set_aside(path: &Path, why: &Unreadable) -> io::Result<PathBuf> {
+    let name = |n: usize| if n == 1 { "settings-unreadable.json".to_owned() } else { format!("settings-unreadable-{n}.json") };
+    let kept = (1..).map(|n| path.with_file_name(name(n))).find(|p| p.symlink_metadata().is_err()).expect("there is always another number");
+    std::fs::rename(path, &kept)?;
+    let settings = Settings { media_unknown: why.rest.media_unknown || !why.folder_known, ..(*why.rest).clone() };
+    settings.save(path).inspect_err(|_| {
+        if let Err(e) = std::fs::rename(&kept, path) {
+            eprintln!("tmee: the unreadable settings stay in {}: {e}", kept.display());
+        }
+    })?;
+    Ok(kept)
+}
+
+impl Settings {
+    /// Reads `path`; the defaults when there is no file.
+    pub fn read(path: &Path) -> Result<Settings, Unreadable> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
+            Err(e) => return Err(Unreadable { reason: e.to_string(), rest: Box::default(), folder_known: false }),
+        };
+        // An object first: a list would pass for settings without any key.
+        let object = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes);
+        object.and_then(|_| serde_json::from_slice(&bytes)).map_err(|e| {
+            let (rest, folder_known) = salvage(&bytes);
+            Unreadable { reason: e.to_string(), rest: Box::new(rest), folder_known }
+        })
+    }
+
+    /// Like `read`, with the defaults also for a file that cannot be read. What this returns must
+    /// not be saved over such a file: whoever goes on to save uses `read`.
+    pub fn load(path: &Path) -> Settings {
+        Settings::read(path).unwrap_or_else(|e| {
+            eprintln!("tmee: cannot read the settings {}: {}", path.display(), e.reason);
+            Settings::default()
+        })
     }
 
     /// Writes atomically (synced temporary file + rename), creating the directory if needed.
@@ -285,5 +344,50 @@ mod tests {
         assert_eq!(ai.translation_provider(), None);
         ai.translation_provider = Some("gone".into());
         assert_eq!(ai.translation_provider(), None);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_taken_for_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert_eq!(Settings::read(&path).unwrap(), Settings::default());
+        for broken in [&b""[..], b"{not json", b"[]", b"null", b"\xff\xfe"] {
+            std::fs::write(&path, broken).unwrap();
+            let why = Settings::read(&path).unwrap_err();
+            assert!(!why.reason.is_empty() && !why.folder_known, "{why:?}");
+            assert_eq!(*why.rest, Settings::default());
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(!Settings::read(&path).unwrap_err().folder_known);
+    }
+
+    #[test]
+    fn one_choice_that_cannot_be_read_does_not_take_the_others_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"start_view":"hologram","media_root":"/Volumes/Disk/Tmee","hotkey":"Alt+F6","reminder_enabled":null}"#).unwrap();
+        let why = Settings::read(&path).unwrap_err();
+        assert_eq!(*why.rest, Settings { media_root: Some("/Volumes/Disk/Tmee".into()), hotkey: "Alt+F6".into(), ..Settings::default() });
+        assert!(why.folder_known);
+        // Nor is the folder known when it is what cannot be read.
+        std::fs::write(&path, br#"{"media_root":7,"hotkey":"Alt+F6"}"#).unwrap();
+        let why = Settings::read(&path).unwrap_err();
+        assert_eq!((why.rest.hotkey.as_str(), why.folder_known), ("Alt+F6", false));
+    }
+
+    #[test]
+    fn the_unreadable_file_is_kept_and_never_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for (n, name) in ["settings-unreadable.json", "settings-unreadable-2.json", "settings-unreadable-3.json"].into_iter().enumerate() {
+            std::fs::write(&path, format!("broken {n}")).unwrap();
+            let kept = set_aside(&path, &Settings::read(&path).unwrap_err()).unwrap();
+            assert_eq!(kept, dir.path().join(name));
+            assert_eq!(Settings::read(&path).unwrap(), Settings { media_unknown: true, ..Settings::default() });
+        }
+        for (n, name) in ["settings-unreadable.json", "settings-unreadable-2.json", "settings-unreadable-3.json"].into_iter().enumerate() {
+            assert_eq!(std::fs::read_to_string(dir.path().join(name)).unwrap(), format!("broken {n}"));
+        }
     }
 }

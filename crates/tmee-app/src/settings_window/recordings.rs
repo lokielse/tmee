@@ -169,11 +169,17 @@ impl SettingsView {
             note("recordings-left", "show-left", folder, line)
         });
 
+        let unknown = settings.media_unknown.then(|| {
+            let line = tr("Tmee lost its earlier settings, and some meetings have no recording in this folder. If the recordings are in another folder, choose that one: Tmee copies the newer recordings to it and removes nothing.");
+            div().debug_selector(|| "recordings-unknown".into()).pt_1().text_xs().text_color(cx.theme().warning).child(line)
+        });
+
         column()
             .child(div().min_w_0().text_sm().child(shown))
             .child(buttons)
             .child(hint(tr("The audio and video of your meetings are in this folder. Transcripts and summaries are kept on this Mac in any case."), cx))
             .children(self.move_stage(cx))
+            .children(unknown)
             .children(away)
             .children(left)
     }

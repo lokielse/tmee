@@ -8,10 +8,11 @@
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::*;
 
 use crate::l10n::tr;
+use crate::launch_window;
 use crate::library_location::{self, Located, home_relative};
 use crate::library_window::sync_theme;
 
@@ -34,12 +35,7 @@ pub struct MissingView {
 impl MissingView {
     pub fn new(missing: PathBuf, default: PathBuf, settings_path: PathBuf, then: Then, window: &mut Window, cx: &mut Context<Self>) -> Self {
         sync_theme(window, cx);
-        // Nothing else of Tmee shows yet: a window that is closed without an answer would leave
-        // an app nobody can see.
-        window.on_window_should_close(cx, |_, cx| {
-            cx.quit();
-            true
-        });
+        launch_window::quit_when_closed(window, cx);
         MissingView { missing, default, settings_path, note: None, then: Some(then), _appearance: window.observe_window_appearance(sync_theme) }
     }
 
@@ -87,61 +83,25 @@ pub fn explained(missing: &std::path::Path, default: &std::path::Path) -> [Strin
 
 impl Render for MissingView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme();
         let [what, otherwise] = explained(&self.missing, &self.default);
-        let at = |id: &'static str, button: Button| div().flex_none().debug_selector(move || id.into()).child(button);
-        let buttons = div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap_2()
-            .child(at("missing-quit", Button::new("quit").outline().small().label(tr("Quit Tmee")).on_click(|_, _, cx| cx.quit())))
-            .child(div().flex_1())
-            .child(at(
+        let at = launch_window::button;
+        let left = vec![at("missing-quit", Button::new("quit").outline().small().label(tr("Quit Tmee")).on_click(|_, _, cx| cx.quit()))];
+        let right = vec![
+            at(
                 "missing-default",
                 Button::new("default").outline().small().label(tr("Use the Default Folder")).on_click(cx.listener(|v, _, window, cx| v.use_default(window, cx))),
-            ))
-            .child(at(
-                "missing-again",
-                Button::new("again").primary().small().label(tr("Try Again")).on_click(cx.listener(|v, _, window, cx| v.try_again(window, cx))),
-            ));
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_5()
-            .bg(t.background)
-            .text_color(t.foreground)
-            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(tr("Tmee can't find your recordings")))
-            .child(div().text_sm().child(what))
-            .child(div().text_sm().text_color(t.muted_foreground).child(otherwise))
-            .child(div().flex_1().min_h_0().children(self.note.clone().map(|note| div().debug_selector(|| "missing-note".into()).text_sm().text_color(t.warning).child(note))))
-            .child(buttons)
+            ),
+            at("missing-again", Button::new("again").primary().small().label(tr("Try Again")).on_click(cx.listener(|v, _, window, cx| v.try_again(window, cx)))),
+        ];
+        let note = self.note.clone().map(|note| ("missing-note", note));
+        launch_window::page(tr("Tmee can't find your recordings"), what, otherwise, note, left, right, cx)
     }
 }
 
 /// Opens the window. `then` is called once, with the folder for the recordings, when the user
 /// found the folder again or went on without it.
 pub fn open(missing: PathBuf, default: PathBuf, settings_path: PathBuf, then: Then, cx: &mut App) {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(520.0), px(300.0)), cx))),
-        titlebar: Some(TitlebarOptions { title: Some("Tmee".into()), ..Default::default() }),
-        is_resizable: false,
-        is_minimizable: false,
-        focus: true,
-        ..Default::default()
-    };
-    cx.activate(true);
-    let task = gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| MissingView::new(missing, default, settings_path, then, window, cx)));
-    cx.spawn(async move |cx| {
-        if let Err(e) = task.await {
-            // Nothing can be asked: better no Tmee than one that guesses where the recordings go.
-            eprintln!("tmee: cannot open the window about the missing recordings: {e}");
-            cx.update(|cx| cx.quit());
-        }
-    })
-    .detach();
+    launch_window::open(cx, move |window, cx| cx.new(|cx| MissingView::new(missing, default, settings_path, then, window, cx)));
 }
 
 #[cfg(test)]
