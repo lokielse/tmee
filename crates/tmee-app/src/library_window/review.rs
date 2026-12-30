@@ -85,7 +85,48 @@ fn failed(text: &str, cancel: &Cancel) -> String {
 fn decode(file: &Path, wav: &Path, cancel: &Cancel) -> Result<(), String> {
     let mut convert = Command::new("/usr/bin/afconvert");
     convert.arg(file).arg(wav).args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"]);
-    run_program(&mut convert, cancel, || {}).map(drop).map_err(|_| failed(tr("Could not decode this audio track."), cancel))
+    run_program(&mut convert, cancel, || {})
+        .and_then(|_| plain_header(wav).map_err(|e| e.to_string()))
+        .map_err(|_| failed(tr("Could not decode this audio track."), cancel))
+}
+
+/// Describes the 16-bit samples in `wav` the way every program can read.
+///
+/// For a file with a channel layout, as every `.m4a` with one channel has, `afconvert` writes the
+/// extensible form of the description, which is 40 bytes long, and the speech programs refuse
+/// anything but the plain one of 16. The plain one is the beginning of the other, so it is made
+/// from it in place, and what is left becomes a chunk that readers skip.
+fn plain_header(wav: &Path) -> std::io::Result<()> {
+    use std::io::{Error, Read as _, Seek as _, SeekFrom, Write as _};
+    const PCM: [u8; 2] = [1, 0];
+    const EXTENSIBLE: [u8; 2] = [0xfe, 0xff];
+    let mut file = std::fs::File::options().read(true).write(true).open(wav)?;
+    let mut riff = [0; 12];
+    file.read_exact(&mut riff)?;
+    if &riff[..4] != b"RIFF" || &riff[8..] != b"WAVE" {
+        return Err(Error::other("not a WAVE file"));
+    }
+    loop {
+        let mut chunk = [0; 8];
+        file.read_exact(&mut chunk)?;
+        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        if &chunk[..4] != b"fmt " {
+            // Chunks begin at even places.
+            file.seek(SeekFrom::Current(i64::from(size) + i64::from(size % 2)))?;
+            continue;
+        }
+        let mut tag = [0; 2];
+        file.read_exact(&mut tag)?;
+        if tag == EXTENSIBLE && size == 40 {
+            file.seek(SeekFrom::Current(-6))?;
+            file.write_all(&16u32.to_le_bytes())?;
+            file.write_all(&PCM)?;
+            file.seek(SeekFrom::Current(14))?;
+            file.write_all(b"JUNK")?;
+            file.write_all(&16u32.to_le_bytes())?;
+        }
+        return Ok(());
+    }
 }
 
 /// What the model says about one track's audio: the speech as `whisper` hears it, else who speaks
@@ -291,6 +332,53 @@ mod tests {
     #[test]
     fn a_speaker_nobody_named_has_a_name_in_every_language() {
         assert_eq!(default_speaker_names(), ["Speaker {number}", "说话人 {number}"]);
+    }
+
+    /// A second of a tone as `Tmee` keeps a track with `channels`: AAC in an `.m4a`.
+    fn kept_track(dir: &Path, channels: u16) -> PathBuf {
+        let (plain, track) = (dir.join("tone.wav"), dir.join(format!("{channels}.m4a")));
+        let samples: Vec<u8> = (0..48_000).flat_map(|i| (((i as f32 * 0.06).sin() * 9_000.0) as i16).to_le_bytes().repeat(channels.into())).collect();
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + samples.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(channels.to_le_bytes());
+        wav.extend(48_000u32.to_le_bytes());
+        wav.extend((96_000 * u32::from(channels)).to_le_bytes());
+        wav.extend((2 * channels).to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((samples.len() as u32).to_le_bytes());
+        wav.extend(samples);
+        std::fs::write(&plain, wav).unwrap();
+        assert!(Command::new("/usr/bin/afconvert").arg(&plain).arg(&track).args(["-f", "m4af", "-d", "aac"]).status().unwrap().success());
+        track
+    }
+
+    /// The speech programs read a description of 16 bytes right after the file's own, and then
+    /// look for the samples.
+    #[test]
+    fn the_microphone_and_the_systems_sound_are_decoded_for_the_speech_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        for channels in [1, 2] {
+            let wav = dir.path().join("audio.wav");
+            decode(&kept_track(dir.path(), channels), &wav, &Cancel::default()).unwrap();
+            let bytes = std::fs::read(&wav).unwrap();
+            let number = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            assert_eq!((&bytes[12..16], number(16)), (&b"fmt "[..], 16), "{channels} channels");
+            assert_eq!(bytes[20..24], [1, 0, 1, 0], "PCM, one channel");
+            assert_eq!((number(24), bytes[34]), (16_000, 16));
+            let mut at = 36;
+            while &bytes[at..at + 4] != b"data" {
+                at += 8 + number(at + 4) as usize;
+            }
+            let samples = number(at + 4) as usize;
+            assert_eq!(at + 8 + samples, bytes.len(), "the chunks end where the file does");
+            assert!((31_000..34_000).contains(&samples), "about a second: {samples}");
+            assert!(bytes[at + 8..].as_chunks().0.iter().any(|s| i16::from_le_bytes(*s) > 5_000), "it is heard");
+        }
     }
 
     #[test]
