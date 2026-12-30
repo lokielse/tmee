@@ -1002,7 +1002,19 @@ impl MeetingView {
                     .child(div().text_xs().child(tr("Recent names")))
                     .child(h_flex().debug_selector(|| "recent-names".into()).flex_wrap().gap_1().children(buttons));
             }
-            let (this, field) = (this.clone(), field.clone());
+            let save: Rc<dyn Fn(&mut App)> = Rc::new({
+                let (this, field) = (this.clone(), field.clone());
+                move |cx| {
+                    let name = field.read(cx).value().to_string();
+                    let _ = this.update(cx, |v, cx| v.name_voice(cluster, &name, cx));
+                }
+            });
+            let entered = save.clone();
+            // Enter in the field: the dialog closes with it, like with the button.
+            let dialog = dialog.on_ok(move |_, _, cx| {
+                entered(cx);
+                true
+            });
             dialog.title(tr("Rename speaker in this meeting")).w(px(390.0)).child(body).footer(
                 gpui_kit::component::dialog::DialogFooter::new()
                     .child(Button::new("cancel").label(tr("Cancel")).on_click(|_, w, cx| w.close_dialog(cx)))
@@ -1010,9 +1022,8 @@ impl MeetingView {
                         div()
                             .debug_selector(|| "save-speaker".into())
                             .child(Button::new("save").primary().label(tr("Save")).on_click(move |_, w, cx| {
-                                let name = field.read(cx).value().to_string();
                                 w.close_dialog(cx);
-                                let _ = this.update(cx, |v, cx| v.name_voice(cluster, &name, cx));
+                                save(cx);
                             })),
                     ),
             )
@@ -2346,6 +2357,22 @@ mod tests {
         cx.simulate_click(save.center(), Default::default());
         cx.run_until_parked();
         cx.update(|_, cx| assert!(page.read(cx).model.lines().iter().all(|l| l.speaker == "Alice")));
+
+        // Typed over the name that is selected, and Enter instead of the button.
+        cx.update(|w, cx| page.update(cx, |v, cx| v.rename_voice(1, "Alice", w, cx)));
+        cx.run_until_parked();
+        cx.simulate_input("Priya");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("save-speaker").is_none(), "the dialog is done with");
+        cx.update(|_, cx| assert!(page.read(cx).model.lines().iter().all(|l| l.speaker == "Priya")));
+        // Escape gives nothing a name.
+        cx.update(|w, cx| page.update(cx, |v, cx| v.rename_voice(1, "Priya", w, cx)));
+        cx.run_until_parked();
+        cx.simulate_input("Nobody");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(page.read(cx).model.lines().iter().all(|l| l.speaker == "Priya")));
     }
 
     #[test]
