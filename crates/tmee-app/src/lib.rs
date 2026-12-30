@@ -11,6 +11,8 @@ pub mod app_state;
 pub mod captions;
 pub mod keychain;
 #[cfg(target_os = "macos")]
+mod launch_window;
+#[cfg(target_os = "macos")]
 pub mod library_location;
 #[cfg(target_os = "macos")]
 pub mod library_missing;
@@ -22,6 +24,8 @@ pub mod menu_action;
 #[cfg(target_os = "macos")]
 pub mod menu_model;
 pub mod settings;
+#[cfg(target_os = "macos")]
+pub mod settings_unreadable;
 #[cfg(target_os = "macos")]
 pub mod settings_window;
 #[cfg(target_os = "macos")]

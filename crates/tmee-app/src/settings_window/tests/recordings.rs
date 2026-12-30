@@ -12,7 +12,7 @@ use super::super::Tab;
 use super::super::recordings::{away_line, left_line, progress_line, question};
 use super::{T, window_at, window_saved};
 use crate::ai::test_support::FakeAi;
-use crate::library_location::{Left, Stage};
+use crate::library_location::{Left, Stage, any_elsewhere};
 use crate::library_window::test_support::meeting;
 use crate::settings::Settings;
 
@@ -201,4 +201,23 @@ fn the_folder_in_use_is_never_called_a_copy_to_remove(cx: &mut TestAppContext) {
     view.update(cx, |_, cx| cx.notify());
     assert!(shown("change-recordings", cx));
     assert!(!shown("recordings-left", cx) && !shown("recordings-away", cx));
+}
+
+#[gpui_kit::test]
+fn settings_that_were_lost_are_told_about_until_the_folder_is_chosen_again(cx: &mut TestAppContext) {
+    let lost = |_: &Path| Settings { media_unknown: true, ..Settings::default() };
+    let (t, _view, cx) = window_saved(cx, FakeAi::default(), Tab::General, Some(&lost));
+    let lib = t.deps.state.read_with(cx, |s, _| s.library().clone());
+    let id = meeting(&lib, MeetingStatus::Ready);
+    assert!(!any_elsewhere(&lib));
+    // Its files are in the folder that was forgotten.
+    let forgotten = t.dir.path().canonicalize().unwrap().join("disk/Tmee");
+    fs::create_dir_all(forgotten.join("meetings")).unwrap();
+    fs::rename(lib.meeting_dir(&id), forgotten.join("meetings").join(&id.0)).unwrap();
+    assert!(any_elsewhere(&lib));
+    assert!(shown("recordings-unknown", cx));
+    pick_folder(Some(&forgotten), cx);
+    click("move-confirm", cx);
+    assert!(!shown("recordings-unknown", cx) && !any_elsewhere(&lib));
+    assert!(!Settings::load(&t.dir.path().join("settings.json")).media_unknown);
 }

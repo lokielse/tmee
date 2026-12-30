@@ -302,11 +302,17 @@ impl AppState {
     pub fn moved_recordings(&mut self, root: &Path, saved: Option<PathBuf>, left: Option<PathBuf>) -> Result<()> {
         // Back in the folder Tmee had gone on without: nothing is away any more.
         let away = self.settings.media_away_at.clone().filter(|away| relocate::real(away) != relocate::real(root));
-        let settings = Settings { media_root: saved, media_left_at: left, media_away_at: away, ..self.settings.clone() };
+        let settings = Settings { media_root: saved, media_left_at: left, media_away_at: away, media_unknown: false, ..self.settings.clone() };
         settings.save(&self.settings_path)?;
         self.settings = settings;
         self.lib.set_media_root(root);
         Ok(())
+    }
+
+    /// Every recording is where it is looked for after all: nothing more is said about settings
+    /// that were lost.
+    pub fn recordings_found(&mut self) -> Result<()> {
+        self.update(|s| s.media_unknown = false)
     }
 
     pub fn library(&self) -> &Library {

@@ -137,6 +137,11 @@ instead of starting with an empty folder. Connect the disk and choose **Try Agai
 transcripts and summaries, and play again once you choose their folder again under Recordings,
 which also copies to it what you recorded in the meantime.
 
+Your choices are in `~/Library/Application Support/Tmee/settings.json`. When that file is there and
+can't be read, Tmee asks before it starts: repair the file and choose **Try Again**, or choose
+**Go On** to keep what can still be read of it. The file itself is kept as
+`settings-unreadable.json`.
+
 ## Review a recording
 
 Use **Search** in the sidebar to find words or phrases in the original transcript or translation

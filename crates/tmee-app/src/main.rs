@@ -66,6 +66,7 @@ mod app {
     use tmee_app::live_ui::LiveUi;
     use tmee_app::menu_model::language_label;
     use tmee_app::settings::{Settings, default_settings_path};
+    use tmee_app::settings_unreadable;
     use tmee_app::settings_window;
     use tmee_app::shortcut::{self, Role};
     use tmee_app::updates::{self, Checker};
@@ -115,29 +116,41 @@ mod app {
             eprintln!("tmee: HOME is not set");
             std::process::exit(1);
         };
-        let saved = Settings::load(&settings_path);
+        let read = Settings::read(&settings_path);
         // Before anything is said: the language the user chose, else the one for their macOS
         // (for this app, if they chose one for it in System Settings).
         let preferred: Vec<String> = NSLocale::preferredLanguages().iter().map(|l| l.to_string()).collect();
-        tmee_app::speak(Language::choose(saved.app_language.as_deref(), &preferred));
-        // Before anything is opened: a folder that was chosen for the recordings and is not
-        // there is not made again as an empty one.
-        let located = library_location::locate(saved.media_root.as_deref(), &default_root);
+        tmee_app::speak(Language::choose(read.as_ref().unwrap_or_else(|why| &why.rest).app_language.as_deref(), &preferred));
 
         gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
             gpui_kit::init(cx);
             // No Dock icon while only the status item is shown (also LSUIElement in Info.plist).
             cx.set_activation_policy(ActivationPolicy::Accessory);
             let places = Places { db, default_root, settings_path };
-            match located {
-                Located::Here(root) => launch(places, root, cx),
-                // Nothing of Tmee starts until the user said where the recordings go.
-                Located::Missing(folder) => {
-                    let (default, settings) = (places.default_root.clone(), places.settings_path.clone());
-                    library_missing::open(folder, default, settings, Box::new(move |root, cx| launch(places, root, cx)), cx);
-                }
-            }
+            begin(places, cx);
         });
+    }
+
+    /// Reads the settings, finds the recordings and launches. Nothing of Tmee starts while one of
+    /// them is in question: the user is asked first.
+    fn begin(places: Places, cx: &mut App) {
+        let saved = match Settings::read(&places.settings_path) {
+            Ok(saved) => saved,
+            Err(why) => {
+                eprintln!("tmee: cannot read the settings {}: {}", places.settings_path.display(), why.reason);
+                let (settings, default) = (places.settings_path.clone(), places.default_root.clone());
+                return settings_unreadable::open(settings, default, why, Box::new(move |cx| begin(places, cx)), cx);
+            }
+        };
+        // Before anything is opened: a folder that was chosen for the recordings and is not
+        // there is not made again as an empty one.
+        match library_location::locate(saved.media_root.as_deref(), &places.default_root) {
+            Located::Here(root) => launch(places, root, cx),
+            Located::Missing(folder) => {
+                let (default, settings) = (places.default_root.clone(), places.settings_path.clone());
+                library_missing::open(folder, default, settings, Box::new(move |root, cx| launch(places, root, cx)), cx);
+            }
+        }
     }
 
     /// Opens the library with its recordings in `root` and starts everything around it.
@@ -163,6 +176,13 @@ mod app {
                 ai: ai.clone(),
             })
         });
+        // Settings were lost, but no recording is anywhere else.
+        if state.read(cx).settings().media_unknown
+            && !library_location::any_elsewhere(&lib)
+            && let Err(e) = state.update(cx, |s, _| s.recordings_found())
+        {
+            eprintln!("tmee: {e}");
+        }
         let settings = state.read(cx).settings().clone();
         library_window::set_services(Services { live: state.read(cx).live_factory(), settings: settings.clone(), ai: ai.clone() }, cx);
         let lists = Arc::new(Mutex::new(Lists::default()));
@@ -223,7 +243,7 @@ mod app {
         let menu = target.root_menu(mtm);
         let status = StatusItem::new(mtm, &menu);
         // Until the recordings that were interrupted are put right, they are not moved.
-        let (recovery, recovery_over) = start_recovery(lib.clone(), settings.media_away_at.clone());
+        let (recovery, recovery_over) = start_recovery(lib.clone(), settings.media_away_at.clone(), settings.media_unknown);
         state.update(cx, |s, _| s.set_recovering(true));
         let mut ui = Ui {
             state: state.clone(),
@@ -288,8 +308,9 @@ mod app {
     /// the same thread without holding up a new recording. The flag says when all of it is over.
     ///
     /// `away`: a folder with earlier recordings that Tmee went on without. A meeting whose files
-    /// are there, or may be there, is left for a launch that finds them.
-    fn start_recovery(lib: Library, away: Option<PathBuf>) -> (Receiver<usize>, Arc<AtomicBool>) {
+    /// are there, or may be there, is left for a launch that finds them. `unknown`: the settings
+    /// that named the folder were lost.
+    fn start_recovery(lib: Library, away: Option<PathBuf>, unknown: bool) -> (Receiver<usize>, Arc<AtomicBool>) {
         /// Says that the thread is over, however it ends.
         struct Over(Arc<AtomicBool>);
         impl Drop for Over {
@@ -310,7 +331,7 @@ mod app {
                 };
                 let f = Finalizer::new(lib.clone(), enc);
                 let root = lib.media_root();
-                let out_of_reach = |id: &MeetingId| library_location::out_of_reach(&root, away.as_deref(), &id.0);
+                let out_of_reach = |id: &MeetingId| library_location::out_of_reach(&root, away.as_deref(), unknown, &id.0);
                 match scan_interrupted_except(&lib, &f, &out_of_reach) {
                     Ok(r) => {
                         let _ = tx.send(r.recovered.len());
