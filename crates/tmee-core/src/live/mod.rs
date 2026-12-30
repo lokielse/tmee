@@ -28,6 +28,13 @@ const QUEUE_FRAMES: usize = 500;
 /// of them may be a long sentence that is only then known.
 const ECHO_MEMORY_MS: i64 = 60_000;
 
+/// Speech recognition shows the first words of a line about a second after they are said. When a
+/// line's first words end later than this after its start, the start is that of a silence before.
+const LONGEST_FIRST_WORDS_MS: i64 = 5_000;
+
+/// How long before the end of its first words a line after a silence is taken to begin.
+const FIRST_WORDS_MS: i64 = 1_000;
+
 #[derive(Debug, Clone)]
 pub struct LiveConfig {
     pub meeting: MeetingId,
@@ -251,6 +258,7 @@ impl Setup {
                 jobs: self.jobs.clone(),
                 stream: None,
                 format_warned: false,
+                line_start_ms: None,
             };
             let stop = self.stop.clone();
             let spawned = std::thread::Builder::new().name(format!("tmee-live-{}", track.as_str())).spawn(move || worker.run(frames, stop));
@@ -282,6 +290,8 @@ struct TrackWorker {
     jobs: Option<Sender<Job>>,
     stream: Option<Stream>,
     format_warned: bool,
+    /// Where the line being spoken begins, from its first words on.
+    line_start_ms: Option<i64>,
 }
 
 /// Why a track stopped transcribing early.
@@ -362,12 +372,22 @@ impl TrackWorker {
         self.stream = Some(s);
     }
 
-    fn on_final_or_partial(&self, u: SttUpdate, timeline: &StreamTimeline) {
+    fn on_final_or_partial(&mut self, u: SttUpdate, timeline: &StreamTimeline) {
         let start_ms = timeline.media_ms(u.start_s);
         if !u.is_final {
+            // macOS hears a full stop in some silences: nothing has been said yet.
+            if !u.text.contains(char::is_alphanumeric) {
+                self.shared.emit(LiveEvent::Partial { track: self.track, text: String::new(), start_ms });
+                return;
+            }
+            // Until a line is final, macOS counts the silence before it as part of it.
+            let end_ms = timeline.media_ms(u.end_s);
+            let first = if end_ms - start_ms > LONGEST_FIRST_WORDS_MS { end_ms - FIRST_WORDS_MS } else { start_ms };
+            let start_ms = start_ms.max(*self.line_start_ms.get_or_insert(first));
             self.shared.emit(LiveEvent::Partial { track: self.track, text: u.text, start_ms });
             return;
         }
+        self.line_start_ms = None;
         let end_ms = timeline.media_ms(u.end_s);
         let Some(seg) = final_segment(&self.shared.meeting, self.track, &u.text, start_ms, end_ms) else { return };
         let mut recent = self.shared.recent.lock().unwrap_or_else(|p| p.into_inner());
