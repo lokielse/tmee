@@ -113,6 +113,8 @@ impl TranscriptModel {
             // A track may fail before the pipeline says that it listens.
             LiveEvent::Listening if matches!(self.status, LiveStatus::Failed(_)) => false,
             LiveEvent::Listening => self.set_status(LiveStatus::Listening),
+            // Nothing is being said, or what was heard was nothing after all.
+            LiveEvent::Partial { track, text, .. } if text.trim().is_empty() => self.remove_partial(*track),
             LiveEvent::Partial { track, text, start_ms } => {
                 if let Some(i) = self.partial_index(*track) {
                     let l = &mut self.lines[i];

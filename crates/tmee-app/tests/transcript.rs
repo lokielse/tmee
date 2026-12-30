@@ -45,6 +45,16 @@ fn final_replaces_partial_of_same_track_only() {
 }
 
 #[test]
+fn a_partial_without_text_is_no_line() {
+    let mut m = TranscriptModel::new(AudioPreset::MicOnly);
+    assert!(!m.apply(&partial(TrackKind::Mic, 0, "")));
+    assert!(m.lines().is_empty());
+    assert!(m.apply(&partial(TrackKind::Mic, 0, "Hel")));
+    assert!(m.apply(&partial(TrackKind::Mic, 0, " ")));
+    assert!(m.lines().is_empty());
+}
+
+#[test]
 fn finals_sorted_by_start() {
     let mut m = TranscriptModel::new(AudioPreset::MicOnly);
     for (start, text) in [(3000, "c"), (1000, "a"), (2000, "b"), (2000, "b2")] {
