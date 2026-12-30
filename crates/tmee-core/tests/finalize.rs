@@ -7,7 +7,7 @@ use std::time::Duration;
 use common::{CopyEncoder, FailEncoder, ShortEncoder};
 use tmee_capture::caf::{CafWriter, read_caf, read_caf_info};
 use tmee_capture::writer::TrackWriter;
-use tmee_core::finalize::{Encoder, Finalizer, recover_interrupted, scan_interrupted};
+use tmee_core::finalize::{Encoder, Finalizer, recover_interrupted, scan_interrupted, scan_interrupted_except};
 use tmee_model::live::{Segment, SegmentId};
 use tmee_model::{AudioFrame, AudioPreset, MeetingId, MeetingStatus, TrackKind, VideoTargetKind};
 use tmee_store::{Library, NewMeeting, TrackRecord};
@@ -327,6 +327,34 @@ fn scan_marks_recovered_without_encoding_and_finish_encodes() {
     assert!(!dir.join("mic.caf").exists());
     assert_eq!(l.meeting(&id).unwrap().status, MeetingStatus::Recovered);
     assert_eq!(l.meeting(&new).unwrap().status, MeetingStatus::Recording);
+}
+
+#[test]
+fn a_meeting_whose_files_are_out_of_reach_is_left_for_a_launch_that_finds_them() {
+    let (_d, l) = lib();
+    // Interrupted while recording, and stopped but not encoded: both on a disk that is away.
+    let away = meeting(&l, Some(VideoTargetKind::Display));
+    let stopped = finished_meeting(&l);
+    let here = meeting(&l, None);
+    write_caf(&l.meeting_dir(&here).join("mic.caf"), 1.0, 1);
+    let f = Finalizer::new(l.clone(), Arc::new(CopyEncoder));
+
+    let r = scan_interrupted_except(&l, &f, &|id| *id == away || *id == stopped).unwrap();
+    assert_eq!((r.recovered.as_slice(), r.unfinished.as_slice()), ([here.clone()].as_slice(), [].as_slice()));
+    r.finish(&f);
+    let m = l.meeting(&away).unwrap();
+    assert_eq!((m.status, m.duration_ms, m.ended_at, m.has_video), (MeetingStatus::Recording, None, None, true), "nothing is written down about it");
+    assert_eq!(l.meeting(&stopped).unwrap().status, MeetingStatus::Finalizing);
+    assert_eq!(file_of(&l, &stopped, TrackKind::Mic), "mic.caf", "and nothing of it is encoded");
+    assert_eq!(l.meeting(&here).unwrap().status, MeetingStatus::Recovered);
+
+    // The launch that finds the files recovers both.
+    write_caf(&l.meeting_dir(&away).join("mic.caf"), 2.0, 1);
+    let r = scan_interrupted(&l, &f).unwrap();
+    assert_eq!((r.recovered.as_slice(), r.unfinished.as_slice()), ([away.clone()].as_slice(), [stopped.clone()].as_slice()));
+    let m = l.meeting(&away).unwrap();
+    assert_eq!(m.status, MeetingStatus::Recovered);
+    assert!((1_990..=2_010).contains(&m.duration_ms.unwrap()), "{:?}", m.duration_ms);
 }
 
 #[test]

@@ -98,6 +98,11 @@ pub(super) fn running(id: &MeetingId, cx: &App) -> Option<Work> {
     }
 }
 
+/// A job runs for some meeting.
+pub(super) fn any_running(cx: &App) -> bool {
+    cx.try_global::<Jobs>().is_some_and(|jobs| jobs.0.values().any(|job| matches!(job, Job::Running(..))))
+}
+
 /// Whether the job running for the meeting can be stopped.
 pub(super) fn can_cancel(id: &MeetingId, cx: &App) -> bool {
     matches!(cx.try_global::<Jobs>().and_then(|j| j.0.get(id)), Some(Job::Running(_, Some(_))))
@@ -638,6 +643,39 @@ mod tests {
         assert_eq!(t.review.reviewed.load(Ordering::SeqCst), 2);
         assert_eq!(cx.update(|_, cx| note(&t.id, cx)), None);
         assert_eq!(t.translators(), 1, "a transcript that was written again is translated again");
+    }
+
+    /// Its transcript is written again, to the folder the recordings are in now.
+    #[gpui_kit::test]
+    fn the_recordings_do_not_move_while_a_meeting_is_worked_on(cx: &mut TestAppContext) {
+        use crate::library_location::{Stage, WORKING, test_support::mover_at};
+
+        let (t, cx) = recorded(cx, 2, FakeReview { allowed: 1.into(), ..Default::default() }, |s| {
+            s.refine_after_recording = Some(Whisper::Turbo);
+            s.ai.auto_summarize = false;
+        });
+        let (_state, mover) = mover_at(t._dir.path(), t.lib.clone(), cx);
+        let asked = |cx: &mut VisualTestContext| {
+            mover.update(cx, |m, cx| m.choose(&t._dir.path().join("disk"), cx));
+            cx.run_until_parked();
+            mover.update(cx, |m, cx| {
+                let stage = m.stage().clone();
+                m.stop(cx);
+                m.dismiss(cx);
+                stage
+            })
+        };
+        assert!(!cx.update(|_, cx| super::super::working(cx)));
+
+        t.save(cx);
+        wait(cx, "the refinement", |cx| cx.update(|_, cx| running(&t.id, cx)) == Some(Work::Refining(Whisper::Turbo)));
+        assert!(cx.update(|_, cx| super::super::working(cx)));
+        assert!(matches!(asked(cx), Stage::Stopped(why) if why == WORKING));
+        assert!(!t._dir.path().join("disk").exists());
+
+        t.review.allowed.store(2, Ordering::SeqCst);
+        wait(cx, "the jobs to end", |cx| !cx.update(|_, cx| super::super::working(cx)));
+        assert!(matches!(asked(cx), Stage::Ready(_)));
     }
 
     #[gpui_kit::test]

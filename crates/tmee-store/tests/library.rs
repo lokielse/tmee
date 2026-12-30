@@ -228,6 +228,24 @@ fn only_one_inbox_row_allowed() {
 }
 
 #[test]
+fn another_folder_for_the_recordings_is_used_by_every_handle_and_nothing_is_made_there() {
+    let (d, l) = lib();
+    let (other, m) = (l.clone(), new_meeting(&l, l.inbox(), "m", 1));
+    assert_eq!(other.media_root(), d.path().join("Library"));
+    assert_eq!(other.meeting_dir(&m.id), d.path().join("Library/meetings").join(&m.id.0));
+
+    let new = d.path().join("on a disk");
+    l.set_media_root(&new);
+    for handle in [&l, &other, &l.clone()] {
+        assert_eq!(handle.media_root(), new);
+        assert_eq!(handle.meeting_dir(&m.id), new.join("meetings").join(&m.id.0));
+    }
+    assert!(!new.exists(), "what is put there is the caller's to put");
+    // What the database knows does not depend on the folder.
+    assert_eq!(other.meeting(&m.id).unwrap().title, "m");
+}
+
+#[test]
 fn read_only_open_reads_and_refuses_writes() {
     let (d, l) = lib();
     let f = l.create_folder("Work").unwrap();

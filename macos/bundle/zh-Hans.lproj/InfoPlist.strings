@@ -2,3 +2,9 @@
 "NSMicrophoneUsageDescription" = "Tmee 会录下你的麦克风，这样会议转写里才有你自己说的话。";
 "NSAudioCaptureUsageDescription" = "Tmee 会录下这台 Mac 播放的声音，这样转写里才有其他与会者说的话。";
 "NSSpeechRecognitionUsageDescription" = "Tmee 在这台 Mac 上转写你的会议。音频不会离开你的设备。";
+/* For a folder for the recordings that is on another disk, or in a folder macOS asks about. */
+"NSRemovableVolumesUsageDescription" = "Tmee 把你的录音保存在你为它们选择的文件夹里。";
+"NSNetworkVolumesUsageDescription" = "Tmee 把你的录音保存在你为它们选择的文件夹里。";
+"NSDocumentsFolderUsageDescription" = "Tmee 把你的录音保存在你为它们选择的文件夹里。";
+"NSDesktopFolderUsageDescription" = "Tmee 把你的录音保存在你为它们选择的文件夹里。";
+"NSDownloadsFolderUsageDescription" = "Tmee 把你的录音保存在你为它们选择的文件夹里。";

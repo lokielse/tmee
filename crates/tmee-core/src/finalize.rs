@@ -245,14 +245,33 @@ impl Recovery {
 /// Phase 1 of the recovery (see the module docs): fast, no encoding. Call once at launch and let it
 /// finish before any recording starts. A meeting that fails is logged and skipped.
 pub fn scan_interrupted(lib: &Library, f: &Finalizer) -> Result<Recovery> {
+    scan_interrupted_except(lib, f, &|_| false)
+}
+
+/// `scan_interrupted` for a library that may run without the folder some of its recordings are
+/// in (a disk that is not connected). A meeting `out_of_reach` says yes to is left as it is, to be
+/// recovered at a launch that finds its files: finishing it now would write down a recording of
+/// no length.
+pub fn scan_interrupted_except(lib: &Library, f: &Finalizer, out_of_reach: &dyn Fn(&MeetingId) -> bool) -> Result<Recovery> {
     let mut out = Recovery::default();
-    for m in lib.meetings_with_status(MeetingStatus::Recording)? {
+    let interrupted = |status| -> Result<Vec<tmee_store::Meeting>> {
+        let mut found = lib.meetings_with_status(status)?;
+        found.retain(|m| {
+            let left = out_of_reach(&m.id);
+            if left {
+                eprintln!("tmee: meeting {} is not recovered now: its files are not in the folder for the recordings", m.id);
+            }
+            !left
+        });
+        Ok(found)
+    };
+    for m in interrupted(MeetingStatus::Recording)? {
         match recover_one(lib, f, &m) {
             Ok(()) => out.recovered.push(m.id),
             Err(e) => eprintln!("tmee: cannot recover meeting {}: {e}", m.id),
         }
     }
-    for m in lib.meetings_with_status(MeetingStatus::Finalizing)? {
+    for m in interrupted(MeetingStatus::Finalizing)? {
         match recover_one(lib, f, &m) {
             Ok(()) => out.unfinished.push(m.id),
             Err(e) => eprintln!("tmee: cannot recover meeting {}: {e}", m.id),

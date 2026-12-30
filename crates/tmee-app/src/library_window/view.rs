@@ -69,6 +69,32 @@ struct Live {
 thread_local! {
     static WINDOW: RefCell<Slot> = const { RefCell::new(Slot::Closed) };
     static LIVE: RefCell<Live> = const { RefCell::new(Live { handle: None, status: RecorderStatus::Idle }) };
+    static MOVING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The recordings are being copied to another folder (`library_location`), or that is over. While
+/// it goes on the main window is closed and does not open: what it shows can rename, delete and
+/// rewrite meetings, and the copy must be of what is there.
+pub fn set_moving(moving: bool, cx: &mut App) {
+    MOVING.with(|m| m.set(moving));
+    let open = WINDOW.with(|w| if let Slot::Open(handle, _) = &*w.borrow() { Some(*handle) } else { None });
+    if let Some(handle) = open.filter(|_| moving) {
+        // It may be asked for from inside the window's own update.
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        });
+    }
+}
+
+/// The main window does not open now (`set_moving`).
+pub fn is_moving() -> bool {
+    MOVING.with(Cell::get)
+}
+
+/// A transcript, the speakers or a summary of some meeting is being written: files of meetings
+/// may change.
+pub fn working(cx: &App) -> bool {
+    meeting_jobs::any_running(cx) || super::summary_jobs::any_running(cx)
 }
 
 fn open_view() -> Option<Entity<LibraryView>> {
@@ -114,9 +140,14 @@ fn only_captions(cx: &App) -> bool {
 /// Opens the main window, or brings the open one to the front, and shows `route` (`None`: the
 /// route it shows already; a new window starts on the Inbox). `live` replaces the current
 /// recording like `set_live(Some(..))`; `None` keeps what `set_live` gave.
-pub fn open_route(lib: Library, route: Option<Route>, live: Option<LiveHandle>, cx: &mut App) {
+///
+/// Says whether it did: there is no main window while the recordings move.
+pub fn open_route(lib: Library, route: Option<Route>, live: Option<LiveHandle>, cx: &mut App) -> bool {
     if live.is_some() {
         set_live(live, cx);
+    }
+    if is_moving() {
+        return false;
     }
     cx.set_activation_policy(ActivationPolicy::Regular);
     cx.activate(true);
@@ -146,9 +177,9 @@ pub fn open_route(lib: Library, route: Option<Route>, live: Option<LiveHandle>, 
                     v.navigate(r, cx);
                 }
             });
-            return;
+            return true;
         }
-        Some(None) => return,
+        Some(None) => return true,
         None => {}
     }
     let options = WindowOptions {
@@ -167,6 +198,11 @@ pub fn open_route(lib: Library, route: Option<Route>, live: Option<LiveHandle>, 
     });
     cx.spawn(async move |cx| {
         let (slot, view) = match task.await {
+            // The recordings began to move while it opened.
+            Ok((handle, _)) if is_moving() => {
+                let _ = cx.update(|cx| handle.update(cx, |_, window, _| window.remove_window()));
+                (Slot::Closed, None)
+            }
             Ok((handle, view)) => (Slot::Open(handle, view.downgrade()), Some(view)),
             Err(e) => {
                 notify("library-failed", tr("Tmee couldn't open the library"), &e.to_string(), None, None);
@@ -200,6 +236,7 @@ pub fn open_route(lib: Library, route: Option<Route>, live: Option<LiveHandle>, 
         });
     })
     .detach();
+    true
 }
 
 /// Reloads the open main window from the store (no-op when it is closed).

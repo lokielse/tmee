@@ -2,3 +2,9 @@
 "NSMicrophoneUsageDescription" = "Tmee records your microphone so your own voice is part of the meeting transcript.";
 "NSAudioCaptureUsageDescription" = "Tmee records the sound your Mac plays so the other participants are in the transcript.";
 "NSSpeechRecognitionUsageDescription" = "Tmee transcribes your meetings on this Mac. Audio never leaves your device.";
+/* For a folder for the recordings that is on another disk, or in a folder macOS asks about. */
+"NSRemovableVolumesUsageDescription" = "Tmee keeps your recordings in the folder you chose for them.";
+"NSNetworkVolumesUsageDescription" = "Tmee keeps your recordings in the folder you chose for them.";
+"NSDocumentsFolderUsageDescription" = "Tmee keeps your recordings in the folder you chose for them.";
+"NSDesktopFolderUsageDescription" = "Tmee keeps your recordings in the folder you chose for them.";
+"NSDownloadsFolderUsageDescription" = "Tmee keeps your recordings in the folder you chose for them.";

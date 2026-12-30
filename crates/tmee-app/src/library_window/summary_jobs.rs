@@ -65,6 +65,12 @@ pub(super) fn state(id: &MeetingId, cx: &App) -> Option<SummaryState> {
     Some(cx.try_global::<SummaryJobs>()?.jobs.get(id)?.state.clone())
 }
 
+/// A summary is being written; also one that was stopped, until its thread has ended. One that
+/// waits for its turn waits for one of these.
+pub(super) fn any_running(cx: &App) -> bool {
+    cx.try_global::<SummaryJobs>().is_some_and(|all| all.running > 0)
+}
+
 /// Summarizes the meeting's transcript with the chosen provider. `template`: see
 /// `SummaryOptions::template`. Does nothing while a summary of this meeting is being written.
 pub(super) fn start(lib: &Library, id: &MeetingId, template: Option<TemplateId>, cx: &mut App) {
@@ -358,6 +364,39 @@ mod tests {
         let (id, cx) = recorded(cx, &lib, 0, automatic(vec![]));
         save(&lib, &id, cx);
         assert_eq!(state_of(&id, cx), None);
+    }
+
+    /// It is written to the folder the recordings are in now.
+    #[gpui_kit::test]
+    fn the_recordings_do_not_move_while_a_summary_is_written(cx: &mut TestAppContext) {
+        use crate::library_location::{Stage, WORKING, test_support::mover_at};
+
+        let (d, lib) = library();
+        let (id, cx) = recorded(cx, &lib, 2, automatic(vec![Ok(FakeModel::answering(&["half"]).hanging())]));
+        let (_state, mover) = mover_at(d.path(), lib.clone(), cx);
+        let asked = |cx: &mut VisualTestContext| {
+            mover.update(cx, |m, cx| m.choose(&d.path().join("disk"), cx));
+            cx.run_until_parked();
+            mover.update(cx, |m, cx| {
+                let stage = m.stage().clone();
+                m.stop(cx);
+                m.dismiss(cx);
+                stage
+            })
+        };
+        assert!(!cx.update(|_, cx| super::super::working(cx)));
+        assert!(matches!(asked(cx), Stage::Ready(_)));
+
+        cx.update(|_, cx| start(&lib, &id, None, cx));
+        wait(cx, "some text", |cx| state_of(&id, cx) == Some(SummaryState::Writing("half".into())));
+        assert!(cx.update(|_, cx| super::super::working(cx)));
+        assert!(matches!(asked(cx), Stage::Stopped(why) if why == WORKING));
+        assert!(!d.path().join("disk").exists());
+
+        // One that was stopped counts until its thread has ended.
+        cx.update(|_, cx| stop_all(cx));
+        wait(cx, "the thread to end", |cx| !cx.update(|_, cx| super::super::working(cx)));
+        assert!(matches!(asked(cx), Stage::Ready(_)));
     }
 
     #[gpui_kit::test]
