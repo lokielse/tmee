@@ -80,6 +80,8 @@ fn contents(lib: &Library, id: &MeetingId, format: Format, summary: Option<Summa
             // Players take the language from the name.
             let ext = match (text, &m.translate_to) {
                 (SrtText::Translation, Some(to)) => format!("{to}.srt"),
+                // Not the name of the original's, which it would replace.
+                (SrtText::Both, _) => "bilingual.srt".into(),
                 _ => "srt".into(),
             };
             (file_name(&m.title, &ext), srt(&segments, text))
@@ -137,13 +139,14 @@ mod tests {
     }
 
     #[test]
-    fn file_names_say_the_language() {
+    fn each_format_has_a_file_name_of_its_own() {
         let (_d, lib) = library();
         let id = meeting(&lib, MeetingStatus::Ready);
         add_lines(&lib, &id, 1);
         let name = |f| contents(&lib, &id, f, None).unwrap().0;
         assert_eq!(name(Format::Subtitles(SrtText::Translation)), "Sync.zh-Hans.srt");
-        assert_eq!(name(Format::Subtitles(SrtText::Both)), "Sync.srt");
+        assert_eq!(name(Format::Subtitles(SrtText::Original)), "Sync.srt");
+        assert_eq!(name(Format::Subtitles(SrtText::Both)), "Sync.bilingual.srt");
         assert_eq!(name(Format::Markdown), "Sync.md");
     }
 }
