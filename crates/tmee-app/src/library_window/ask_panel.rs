@@ -23,6 +23,7 @@ use super::meeting_jobs::Services;
 use super::meeting_view::{ShowSide, Side, side_title};
 use super::started_at_label;
 use super::summary_panel::{centered, no_transcript, open_settings};
+use super::transcript_list::SpeakerColors;
 use crate::ai::destination;
 use crate::l10n::tr;
 
@@ -98,6 +99,8 @@ pub(super) struct AskPanel {
     has_transcript: bool,
     /// Still recording or being encoded.
     saving: bool,
+    /// The speakers' colors on the page of the meeting that is asked about.
+    pub(super) colors: SpeakerColors,
     _jobs: Subscription,
 }
 
@@ -113,7 +116,7 @@ impl AskPanel {
             }
             cx.notify();
         });
-        AskPanel { about, lib, answers: Vec::new(), input: None, scroll: ScrollHandle::new(), following: true, error: None, has_transcript: false, saving: false, _jobs }
+        AskPanel { about, lib, answers: Vec::new(), input: None, scroll: ScrollHandle::new(), following: true, error: None, has_transcript: false, saving: false, colors: SpeakerColors::default(), _jobs }
     }
 
     pub(super) fn about(&self) -> &Subject {
@@ -298,7 +301,12 @@ impl AskPanel {
         let text = cited_text(
             format!("answer-{}", a.id.0).into(),
             a.body.clone(),
-            move |n, cx| shown.upgrade()?.read(cx).answers.iter().find(|a| a.id == id)?.citations.iter().find(|(number, _)| *number == n).map(|(_, c)| c.clone()),
+            move |n, cx| {
+                let panel = shown.upgrade()?;
+                let panel = panel.read(cx);
+                let (_, cited) = panel.answers.iter().find(|a| a.id == id)?.citations.iter().find(|(number, _)| *number == n)?;
+                Some(cited.clone().colored(&panel.colors))
+            },
             move |cited, cx| {
                 let _ = clicked.update(cx, |_, cx| match &cited.meeting {
                     Some((meeting, _)) => cx.emit(OpenCited { meeting: meeting.clone(), start_ms: cited.start_ms }),

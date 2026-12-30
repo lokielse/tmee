@@ -31,17 +31,55 @@ pub fn line_text(line: &Line) -> LineText<'_> {
     }
 }
 
-/// A live speaker's color as `0xRRGGBB`: Me orange, Room purple, anyone else (Others) cyan.
+/// The colors of speakers that were told apart. The first is hard to tell from `Others`.
+const VOICES: [u32; 5] = [0x5AC8FA, 0x30D158, 0xFF6482, 0xAC8EFD, 0x40C8B5];
+
+/// A speaker's color as `0xRRGGBB`: Me orange, Room purple, Others cyan, and for a name the one
+/// it has in every meeting where nobody else has it (`SpeakerColors`).
 pub fn speaker_rgb(speaker: &str) -> u32 {
     match speaker {
         // Named in the app's language where they are shown.
         t!("Me") => 0xFF9F0A,
         t!("Room") => 0xBF5AF2,
         t!("Others") => 0x64D2FF,
-        name => {
-            let colors = [0x5AC8FA, 0x30D158, 0xFF6482, 0xAC8EFD, 0x40C8B5];
-            colors[name.bytes().fold(0usize, |n, b| (n * 31 + b as usize) % colors.len())]
+        name => VOICES[name.bytes().fold(0usize, |n, b| (n * 31 + b as usize) % VOICES.len())],
+    }
+}
+
+/// The colors of one meeting's speakers: no two have the same, as long as there are enough.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpeakerColors(Vec<(String, u32)>);
+
+impl SpeakerColors {
+    /// `speakers` as they speak, each as often as they do. Who speaks first keeps the color of
+    /// the name.
+    pub fn of<'a>(speakers: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut names: Vec<&str> = Vec::new();
+        for name in speakers {
+            if !names.contains(&name) {
+                names.push(name);
+            }
         }
+        let others = names.contains(&t!("Others"));
+        let mut given: Vec<(String, u32)> = Vec::new();
+        for name in names {
+            let wanted = speaker_rgb(name);
+            let free = |rgb: &u32| given.iter().all(|(_, taken)| taken != rgb);
+            // The one that looks like `Others` is given last where they speak as well.
+            let apart = |rgb: &u32| free(rgb) && !(others && *rgb == VOICES[0]);
+            let rgb = if !VOICES.contains(&wanted) || apart(&wanted) {
+                wanted
+            } else {
+                VOICES.into_iter().find(apart).or_else(|| VOICES.into_iter().find(free)).unwrap_or(wanted)
+            };
+            given.push((name.to_owned(), rgb));
+        }
+        SpeakerColors(given)
+    }
+
+    /// The color of a speaker, who may not be one of the meeting (any more).
+    pub fn rgb(&self, speaker: &str) -> u32 {
+        self.0.iter().find(|(name, _)| name == speaker).map_or_else(|| speaker_rgb(speaker), |(_, rgb)| *rgb)
     }
 }
 
@@ -149,8 +187,8 @@ mod render {
     }
 
     /// Speaker text color: the token as is on dark backgrounds, darkened on light ones.
-    pub fn speaker_text_color(speaker: &str, dark: bool) -> Hsla {
-        let c = speaker_color(speaker);
+    pub fn speaker_text_color(speaker: u32, dark: bool) -> Hsla {
+        let c: Hsla = rgb(speaker).into();
         if dark { c } else { c.darken(0.25) }
     }
 
@@ -178,7 +216,7 @@ mod render {
             .mb(px(2.0))
             .text_size(px(11.0))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(speaker_text_color(&line.speaker, dark))
+            .text_color(speaker_text_color(speaker_rgb(&line.speaker), dark))
             .child(div().flex_none().size(px(6.0)).rounded_full().bg(speaker_color(&line.speaker)))
             .child(crate::l10n::tr_text(&line.speaker))
     }
@@ -290,6 +328,33 @@ mod tests {
         assert_eq!(speaker_rgb(&m.lines()[1].speaker), 0xFF9F0A);
         assert_eq!(speaker_rgb("Room"), 0xBF5AF2);
         assert_ne!(speaker_rgb("Speaker 1"), speaker_rgb("Speaker 2"));
+    }
+
+    #[test]
+    fn speakers_of_one_meeting_have_colors_of_their_own() {
+        let distinct = |speakers: &[&str]| {
+            let colors = SpeakerColors::of(speakers.iter().copied());
+            let mut all: Vec<u32> = speakers.iter().map(|s| colors.rgb(s)).collect();
+            all.sort_unstable();
+            all.dedup();
+            all.len()
+        };
+        // These two names have the same color of their own.
+        assert_eq!(speaker_rgb("Anna Lee"), speaker_rgb("Speaker 2"));
+        let colors = SpeakerColors::of(["Anna Lee", "Speaker 2", "Anna Lee"]);
+        assert_eq!(colors.rgb("Anna Lee"), speaker_rgb("Anna Lee"), "who speaks first keeps it");
+        assert_ne!(colors.rgb("Speaker 2"), colors.rgb("Anna Lee"));
+        assert_eq!(distinct(&["Me", "Speaker 1", "Speaker 2", "Speaker 3", "Speaker 4", "Speaker 5"]), 6);
+        assert_eq!(distinct(&["a", "b", "c", "d", "e", "f", "g"]), 5, "there are no more");
+
+        // Next to `Others` the color that looks like theirs is the last one.
+        let four = ["Others", "a", "b", "c", "d"];
+        let colors = SpeakerColors::of(four);
+        assert!(four.iter().all(|s| colors.rgb(s) != VOICES[0]), "{colors:?}");
+        assert_eq!(distinct(&["Others", "a", "b", "c", "d", "e"]), 6);
+
+        assert_eq!(SpeakerColors::default().rgb("Me"), 0xFF9F0A);
+        assert_eq!(SpeakerColors::default().rgb("Speaker 1"), speaker_rgb("Speaker 1"));
     }
 }
 

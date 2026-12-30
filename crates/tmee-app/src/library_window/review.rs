@@ -220,7 +220,9 @@ fn voices<'a>(helper: &Path, root: &Path, wav: &Path, turns: &[Row<'a>], labels:
 /// With `helper` (Tmee itself, see `crate::voiceprints`) the speakers that are told apart are
 /// also listened to, and what they sound like is kept with them. Without it, or when that fails,
 /// they are told apart all the same.
-pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whisper>, locale: &str, helper: Option<&Path>, cancel: &Cancel) -> Result<(), String> {
+///
+/// Returns what to tell the user when only a part of it could be done.
+pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whisper>, locale: &str, helper: Option<&Path>, cancel: &Cancel) -> Result<Option<String>, String> {
     let whisper = model.is_some();
     let meeting = lib.meeting(id).map_err(|e| e.to_string())?;
     let before = lib.segments(id).map_err(|e| e.to_string())?;
@@ -243,7 +245,7 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whis
         let output = match decode(&lib.meeting_dir(id).join(track.file_name), &wav, cancel).and_then(|()| infer(root, &wav, model, locale, cancel)) {
             Ok(out) => out,
             Err(e) if whisper && !cancel.is_cancelled() => {
-                failure = Some(e);
+                failure = Some((kind, e));
                 continue;
             }
             Err(e) => return Err(e),
@@ -306,7 +308,7 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whis
         return Err(CANCELLED.into());
     }
     if !changed {
-        return Err(failure.unwrap_or_else(|| tr("No matching speech found. The transcript was kept.").into()));
+        return Err(failure.map_or_else(|| tr("No matching speech found. The transcript was kept.").into(), |(_, e)| e));
     }
     if whisper && meeting.language.is_none() {
         lib.set_meeting_languages(id, locale, meeting.translate_to.as_deref())
@@ -316,9 +318,18 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whis
     if whisper {
         // The microphone's file has what it heard of the speakers.
         after = tmee_core::live::echo::without_echoes(after);
-        return lib.save_review(id, &before, &after).map_err(|e| e.to_string());
+        lib.save_review(id, &before, &after).map_err(|e| e.to_string())?;
+        return Ok(failure.map(|(kind, _)| {
+            let kept = if kind == TrackKind::Mic {
+                tr("Your microphone's audio could not be refined. Its part of the transcript was kept as it was.")
+            } else {
+                tr("The other participants' audio could not be refined. Its part of the transcript was kept as it was.")
+            };
+            kept.into()
+        }));
     }
-    lib.save_speakers(id, &before, &after, &prints).map_err(|e| e.to_string())
+    lib.save_speakers(id, &before, &after, &prints).map_err(|e| e.to_string())?;
+    Ok(None)
 }
 #[cfg(test)]
 mod tests {
@@ -454,6 +465,25 @@ mod tests {
 
     fn speakers(lib: &Library, id: &MeetingId) -> Vec<String> {
         lib.segments(id).unwrap().into_iter().map(|s| s.speaker.map_or_else(String::new, |s| format!("{} {}", s.cluster, s.name))).collect()
+    }
+
+    #[test]
+    fn a_track_that_cannot_be_refined_is_kept_and_told_about() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (lib, id, root) = recorded(tmp.path());
+        let line = Segment { speaker: None, id: SegmentId::new(), meeting: id.clone(), track: TrackKind::Mic, start_ms: 20_000, end_ms: 21_000, text: "my own words".into(), translation: None };
+        lib.add_segment(&line).unwrap();
+        let refine = || run(&lib, &id, &root, Some(Whisper::Small), "en-US", None, &Cancel::default());
+        program(&root.join("sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts/bin/sherpa-onnx-vad-with-offline-asr"), "0.500 -- 4.000: Better words", 0);
+        assert_eq!(refine(), Ok(None));
+        // Its file is gone.
+        lib.add_track(&id, TrackRecord { kind: TrackKind::Mic, file_name: "mic.m4a".into(), start_offset_ms: 0, sample_rate: 48_000, channels: 1 }).unwrap();
+        assert_eq!(refine(), Ok(Some("Your microphone's audio could not be refined. Its part of the transcript was kept as it was.".into())));
+        let texts: Vec<_> = lib.segments(&id).unwrap().into_iter().map(|s| s.text).collect();
+        assert_eq!(texts, ["Better words", "my own words"]);
+        // Nothing could be refined.
+        std::fs::remove_file(lib.meeting_dir(&id).join("system.wav")).unwrap();
+        assert_eq!(refine(), Err("Could not decode this audio track.".into()));
     }
 
     #[test]

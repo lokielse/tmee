@@ -36,12 +36,12 @@ use super::meeting_jobs::{
     About, Downloads, Finishing, Jobs, Note, Services, Work, can_cancel, clear_translation_note, downloading, is_finishing, note, running, start_transcription, start_translation,
     wants_translation,
 };
-use super::review_models::{Progress, Whisper, first_run_mb};
+use super::review_models::{Progress, Whisper, first_run_mb, seems_installed};
 use super::ask_jobs::Subject;
 use super::ask_panel::AskPanel;
 use super::cited_text::PlayFrom;
 use super::summary_panel::SummaryPanel;
-use super::transcript_list::{ListSync, speaker_color};
+use super::transcript_list::{ListSync, SpeakerColors};
 use super::view::{SIDEBAR_WIDTH, show_error};
 use super::{duration_label, started_at_label};
 use crate::app_state::format_elapsed;
@@ -194,7 +194,7 @@ pub(super) fn span(stretch: &Stretch, duration_ms: i64) -> Option<(f32, f32)> {
 }
 
 /// The band itself, as wide as the slider's bar: each stretch in its speaker's color.
-fn talk_band(talk: Rc<[Stretch]>, duration_ms: i64) -> impl IntoElement {
+fn talk_band(talk: Rc<[Stretch]>, colors: SpeakerColors, duration_ms: i64) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -203,7 +203,7 @@ fn talk_band(talk: Rc<[Stretch]>, duration_ms: i64) -> impl IntoElement {
                 let left = bounds.left() + bounds.size.width * from;
                 // Seen even when it is a few seconds of a long meeting, and never beyond the end.
                 let width = (bounds.size.width * (to - from)).max(px(1.0)).min(bounds.right() - left);
-                window.paint_quad(fill(Bounds::new(point(left, bounds.top()), size(width, bounds.size.height)), speaker_color(&stretch.speaker)));
+                window.paint_quad(fill(Bounds::new(point(left, bounds.top()), size(width, bounds.size.height)), rgb(colors.rgb(&stretch.speaker))));
             }
         },
     )
@@ -308,23 +308,32 @@ struct ReviewChoice {
     description: SharedString,
 }
 
-/// What "Review" offers, in the order of its menu. A download is as big as its files are.
-fn review_choices() -> Vec<ReviewChoice> {
+/// What "Review" offers, in the order of its menu. A download is as big as its files are, and
+/// there is one only while they are not all here (`installed`).
+fn review_choices(installed: impl Fn(Option<Whisper>) -> bool) -> Vec<ReviewChoice> {
     let refine = |model, title, how| ReviewChoice {
         work: Work::Refining(model),
         title,
-        description: trf!(
-            "Replace recognized speech and refresh translations. {how} The first run downloads up to {size} MB from GitHub. Audio stays on your Mac. You can restore the previous transcript.",
-            how = how,
-            size = first_run_mb(Some(model))
-        )
+        description: if installed(Some(model)) {
+            trf!("Replace recognized speech and refresh translations. {how} Audio stays on your Mac. You can restore the previous transcript.", how = how)
+        } else {
+            trf!(
+                "Replace recognized speech and refresh translations. {how} The first run downloads up to {size} MB from GitHub. Audio stays on your Mac. You can restore the previous transcript.",
+                how = how,
+                size = first_run_mb(Some(model))
+            )
+        }
         .into(),
     };
     vec![
         ReviewChoice {
             work: Work::Separating,
             title: tr("Identify speakers"),
-            description: trf!("Group voices on this Mac and reset existing speaker names. The first run downloads up to {size} MB from GitHub. Audio stays on your Mac.", size = first_run_mb(None)).into(),
+            description: if installed(None) {
+                tr("Group voices on this Mac and reset existing speaker names. Audio stays on your Mac.").into()
+            } else {
+                trf!("Group voices on this Mac and reset existing speaker names. The first run downloads up to {size} MB from GitHub. Audio stays on your Mac.", size = first_run_mb(None)).into()
+            },
         },
         refine(Whisper::Turbo, tr("Refine with Whisper Turbo"), tr("The more accurate model: two to three times slower than Small, and it needs 2.5 GB of memory.")),
         refine(Whisper::Small, tr("Refine with Whisper Small"), tr("The quick model, for clear speech.")),
@@ -415,6 +424,7 @@ pub(super) struct MeetingView {
     current: Option<usize>,
     /// Who talks when, for the band under the slider.
     talk: Rc<[Stretch]>,
+    colors: SpeakerColors,
     /// The last picture of the screen recording.
     picture: Option<Picture>,
     /// Asks for the next picture while the video is shown.
@@ -486,6 +496,7 @@ impl MeetingView {
             rate: 1.0,
             current: None,
             talk: Rc::new([]),
+            colors: SpeakerColors::default(),
             picture: None,
             frames: None,
             video_drawn: false,
@@ -569,9 +580,16 @@ impl MeetingView {
         self.meeting = Some(meeting);
         self.set_model(model);
         self.talk = stretches(&segments, preset).into();
+        self.colors = SpeakerColors::of(self.model.lines().iter().map(|l| l.speaker.as_str()));
         let encoding = self.encoding();
-        self.summary.update(cx, |p, cx| p.refresh(&segments, preset, encoding, cx));
-        self.ask.update(cx, |p, cx| p.refresh(!segments.is_empty(), encoding, cx));
+        self.summary.update(cx, |p, cx| {
+            p.colors = self.colors.clone();
+            p.refresh(&segments, preset, encoding, cx);
+        });
+        self.ask.update(cx, |p, cx| {
+            p.colors = self.colors.clone();
+            p.refresh(!segments.is_empty(), encoding, cx);
+        });
 
         let dir = self.lib.meeting_dir(&self.id);
         let audio = tracks.iter().filter(|t| matches!(t.kind, TrackKind::System | TrackKind::Mic));
@@ -920,7 +938,7 @@ impl MeetingView {
             .dropdown_caret(true)
             .disabled(blocked)
             .dropdown_menu(move |mut menu, _, _| {
-                for ReviewChoice { work, title, description } in review_choices() {
+                for ReviewChoice { work, title, description } in review_choices(seems_installed) {
                     if work == Work::Restoring && !restore {
                         continue;
                     }
@@ -1151,7 +1169,7 @@ impl MeetingView {
                 .cursor_pointer()
                 .when(current, |d| d.bg(t.list_active))
                 .when(!current, |d| d.hover(|d| d.bg(t.list_hover)))
-                .child(line_row(line, t))
+                .child(line_row(line, v.colors.rgb(&line.speaker), t))
                 .on_click(move |_, window, cx| {
                     let _ = this.update(cx, |v, cx| v.play_from(ix, window, cx));
                 })
@@ -1279,7 +1297,7 @@ impl MeetingView {
                 .child(Slider::new(&self.slider).bg(t.primary).text_color(gpui_kit::white()).disabled(!ready).accessibility_label(tr("Playback position")))
                 // Below the bar and its thumb, in the room the slider leaves there.
                 .when(ready && !self.talk.is_empty(), |d| {
-                    d.child(div().absolute().left_0().right_0().bottom_0().h(px(3.0)).debug_selector(|| "talk-band".into()).child(talk_band(self.talk.clone(), self.duration_ms)))
+                    d.child(div().absolute().left_0().right_0().bottom_0().h(px(3.0)).debug_selector(|| "talk-band".into()).child(talk_band(self.talk.clone(), self.colors.clone(), self.duration_ms)))
                 }),
         )
         .child(time(self.duration_ms))
@@ -2661,7 +2679,7 @@ mod tests {
     /// The menu promises what the downloads are.
     #[test]
     fn the_review_menu_offers_both_models_and_says_what_they_download() {
-        let offered: Vec<_> = review_choices().into_iter().map(|c| (c.work, c.title)).collect();
+        let offered: Vec<_> = review_choices(|_| false).into_iter().map(|c| (c.work, c.title)).collect();
         assert_eq!(
             offered,
             [
@@ -2671,9 +2689,13 @@ mod tests {
                 (Work::Restoring, "Restore previous transcript"),
             ]
         );
-        for (choice, download) in review_choices().iter().zip(["up to 64 MB", "up to 595 MB", "up to 670 MB"]) {
+        for (choice, download) in review_choices(|_| false).iter().zip(["up to 64 MB", "up to 595 MB", "up to 670 MB"]) {
             assert!(choice.description.contains(download), "{}: {}", choice.title, choice.description);
         }
+        // Each for itself: Turbo is here, and what the others need is not.
+        let says: Vec<_> = review_choices(|w| w == Some(Whisper::Turbo)).iter().map(|c| c.description.contains("download")).collect();
+        assert_eq!(says, [true, false, true, false]);
+        assert!(!review_choices(|_| true).iter().any(|c| c.description.contains("download")));
     }
 
     /// The meeting is not read again for it, so the page has to be told to draw.
