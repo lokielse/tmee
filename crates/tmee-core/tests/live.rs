@@ -127,13 +127,14 @@ fn a_line_after_a_silence_has_the_time_of_its_words_before_it_is_final() {
         upd(true, "We can start now and take our time.", 13.1, 20.0),
         upd(false, "Good", 20.0, 21.0),
         upd(false, "Good, and a long line stays where it began", 20.0, 27.0),
+        upd(true, "。", 20.0, 27.0),
     ];
     let live = start(&l, &bus, MediaClock::new(0), &id, Arc::new(FakeStt::new().script(script)), Ok(None));
     let rx = live.events();
     let mut log = Vec::new();
     wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Listening));
     publish(&bus, 0.0, 28.0);
-    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Partial { text, .. } if text.starts_with("Good,")));
+    wait_for(&rx, &mut log, |e| matches!(e, LiveEvent::Partial { text, start_ms: 20_000, .. } if text.is_empty()));
     let log = finish(live, &rx, log);
 
     let shown = log.iter().filter_map(|e| match e {
@@ -142,6 +143,7 @@ fn a_line_after_a_silence_has_the_time_of_its_words_before_it_is_final() {
     });
     assert_eq!(shown.collect::<Vec<_>>(), [13_000, 13_000, 20_000, 20_000], "{log:?}");
     assert!(log.iter().any(|e| matches!(e, LiveEvent::Final(s) if s.start_ms == 13_100)), "{log:?}");
+    assert_eq!(l.segments(&id).unwrap().len(), 1, "a full stop alone is no sentence");
 }
 
 #[test]

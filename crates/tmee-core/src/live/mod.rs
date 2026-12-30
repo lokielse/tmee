@@ -375,8 +375,7 @@ impl TrackWorker {
     fn on_final_or_partial(&mut self, u: SttUpdate, timeline: &StreamTimeline) {
         let start_ms = timeline.media_ms(u.start_s);
         if !u.is_final {
-            // macOS hears a full stop in some silences: nothing has been said yet.
-            if !u.text.contains(char::is_alphanumeric) {
+            if !has_words(&u.text) {
                 self.shared.emit(LiveEvent::Partial { track: self.track, text: String::new(), start_ms });
                 return;
             }
@@ -389,7 +388,11 @@ impl TrackWorker {
         }
         self.line_start_ms = None;
         let end_ms = timeline.media_ms(u.end_s);
-        let Some(seg) = final_segment(&self.shared.meeting, self.track, &u.text, start_ms, end_ms) else { return };
+        let Some(seg) = final_segment(&self.shared.meeting, self.track, &u.text, start_ms, end_ms) else {
+            // Whatever was shown of the line was nothing after all.
+            self.shared.emit(LiveEvent::Partial { track: self.track, text: String::new(), start_ms });
+            return;
+        };
         let mut recent = self.shared.recent.lock().unwrap_or_else(|p| p.into_inner());
         recent.retain(|s| s.end_ms >= seg.start_ms - ECHO_MEMORY_MS);
         if echo::is_echo(&seg, &recent) {
@@ -420,10 +423,15 @@ impl TrackWorker {
     }
 }
 
-/// The stored form of a final result: its text trimmed; `None` when there is none.
+/// macOS hears a full stop in some silences, in which nothing is said.
+fn has_words(text: &str) -> bool {
+    text.contains(char::is_alphanumeric)
+}
+
+/// The stored form of a final result: its text trimmed; `None` when there are no words in it.
 pub(crate) fn final_segment(meeting: &MeetingId, track: TrackKind, text: &str, start_ms: i64, end_ms: i64) -> Option<Segment> {
     let text = text.trim();
-    (!text.is_empty()).then(|| Segment {
+    has_words(text).then(|| Segment {
         speaker: None,
         id: SegmentId::new(),
         meeting: meeting.clone(),
