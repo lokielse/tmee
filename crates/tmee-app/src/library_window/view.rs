@@ -658,9 +658,12 @@ impl LibraryView {
     }
 
     /// Shows or hides the questions about the folders' meetings.
-    fn toggle_asking(&mut self, cx: &mut Context<Self>) {
+    fn toggle_asking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.asking = !self.asking;
         self.sync_folder_ask(false, cx);
+        if let Some((panel, _)) = &self.folder_ask {
+            panel.update(cx, |p, cx| p.focus_question(window, cx));
+        }
         cx.notify();
     }
 
@@ -1173,7 +1176,7 @@ impl LibraryView {
                         .selected(self.asking)
                         .toggled(self.asking)
                         .tooltip(tr("Ask about the meetings in this folder"))
-                        .on_click(cx.listener(|v, _, _, cx| v.toggle_asking(cx))),
+                        .on_click(cx.listener(|v, _, window, cx| v.toggle_asking(window, cx))),
                 ),
             )
             .child(
@@ -1656,7 +1659,8 @@ mod tests {
 
         click("ask-folder", cx);
         assert!(cx.debug_bounds("meetings").is_some() && cx.debug_bounds("suggestion-0").is_some(), "beside the meetings");
-        ask_folder("When do we ship?", &lib, cx);
+        cx.simulate_input("When do we");
+        ask_folder(" ship?", &lib, cx);
         let asked = lib.folder_answers(&lib.inbox()).unwrap();
         assert_eq!((asked.len(), asked[0].question.as_str(), asked[0].meetings_read, asked[0].meetings_total), (1, "When do we ship?", 2, 2));
         // The last line of the meeting that is read last: which of the two, their ids decide.

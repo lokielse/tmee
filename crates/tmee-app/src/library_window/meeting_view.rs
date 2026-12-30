@@ -46,6 +46,7 @@ use super::view::{SIDEBAR_WIDTH, show_error};
 use super::{duration_label, started_at_label};
 use crate::app_state::format_elapsed;
 use crate::l10n::{tr, tr_text};
+use crate::library_location::recording_away;
 use crate::menu_model::language_label;
 use crate::transcript::{TranscriptModel, TranslationHint};
 
@@ -287,6 +288,8 @@ enum PlayerState {
     Opening,
     Ready(Box<dyn Playback>),
     Failed(String),
+    /// The folder of the recording is not where the recordings are; the text says where it may be.
+    Away(String),
 }
 
 fn work_label(work: Work) -> &'static str {
@@ -708,8 +711,11 @@ impl MeetingView {
         self.tracks = tracks.clone();
         cx.notify();
         let open = self.open.clone();
+        let (root, id) = (self.lib.media_root(), self.id.clone());
+        let settings = cx.try_global::<Services>().map(|s| s.settings.clone()).unwrap_or_default();
+        let away = move || recording_away(&root, settings.media_away_at.as_deref(), settings.media_unknown, &id.0);
         self.opening = Some(cx.spawn(async move |this, cx| {
-            let opened = cx.background_spawn(async move { open(&tracks) }).await;
+            let opened = cx.background_spawn(async move { open(&tracks).map_err(|e| away().map_or(PlayerState::Failed(e), PlayerState::Away)) }).await;
             let _ = this.update(cx, |v, cx| v.opened(opened, cx));
         }));
     }
@@ -724,7 +730,7 @@ impl MeetingView {
         }
     }
 
-    fn opened(&mut self, opened: Result<Box<dyn Playback>, String>, cx: &mut Context<Self>) {
+    fn opened(&mut self, opened: Result<Box<dyn Playback>, PlayerState>, cx: &mut Context<Self>) {
         let (at, play) = self.resume.take().unwrap_or_default();
         match opened {
             Ok(p) => {
@@ -742,7 +748,7 @@ impl MeetingView {
                     self.play(cx);
                 }
             }
-            Err(e) => self.player = PlayerState::Failed(e),
+            Err(state) => self.player = state,
         }
         cx.notify();
     }
@@ -894,7 +900,7 @@ impl MeetingView {
                 self.play(cx);
             }
             PlayerState::Opening => self.resume = Some((start, true)),
-            PlayerState::Waiting | PlayerState::Failed(_) => {}
+            PlayerState::Waiting | PlayerState::Failed(_) | PlayerState::Away(_) => {}
         }
     }
 
@@ -1233,9 +1239,14 @@ impl MeetingView {
         let t = cx.theme();
         let bar = h_flex().flex_none().h(px(52.0)).w_full().gap(px(10.0)).px(px(16.0)).border_t_1().border_color(t.border).bg(t.sidebar);
         let ready = match &self.player {
-            PlayerState::Failed(e) => {
-                let text = trf!("Can't play this recording: {error}", error = e);
-                return bar.child(div().flex_1().min_w_0().truncate().text_xs().text_color(t.muted_foreground).child(text)).child(
+            PlayerState::Failed(_) | PlayerState::Away(_) => {
+                let text = match &self.player {
+                    PlayerState::Away(why) => why.clone(),
+                    PlayerState::Failed(e) => trf!("Can't play this recording: {error}", error = e),
+                    _ => String::new(),
+                };
+                let said = div().flex_1().min_w_0().debug_selector(|| "no-player".into()).line_clamp(2).text_xs().text_color(t.muted_foreground).child(text);
+                return bar.child(said).child(
                     div().flex_none().debug_selector(|| "retry-player".into()).child(
                         Button::new("retry-player")
                             .outline()
@@ -2333,6 +2344,27 @@ mod tests {
         reload(&view, cx);
         assert_eq!(players.opened(), 1);
 
+        *players.fail.lock().unwrap() = None;
+        let retry = cx.debug_bounds("retry-player").expect("drawn");
+        cx.simulate_click(retry.center(), Default::default());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(matches!(v.player, PlayerState::Ready(_))));
+    }
+
+    /// The disk with the recordings is not connected; with it, the same page plays.
+    #[gpui_kit::test]
+    fn a_recording_whose_folder_is_away_says_so(cx: &mut TestAppContext) {
+        let (d, lib) = library();
+        let id = meeting(&lib, MeetingStatus::Ready);
+        let players = Arc::<Players>::default();
+        *players.fail.lock().unwrap() = Some("bad file".into());
+        let (root, unplugged) = (lib.media_root(), d.path().join("unplugged"));
+        std::fs::rename(&root, &unplugged).unwrap();
+        let (view, cx) = page(cx, &lib, &id, &players);
+        view.read_with(cx, |v, _| assert!(matches!(&v.player, PlayerState::Away(why) if why.contains("Connect its disk") && !why.contains("bad file"))));
+        assert!(cx.debug_bounds("no-player").is_some());
+
+        std::fs::rename(&unplugged, &root).unwrap();
         *players.fail.lock().unwrap() = None;
         let retry = cx.debug_bounds("retry-player").expect("drawn");
         cx.simulate_click(retry.center(), Default::default());

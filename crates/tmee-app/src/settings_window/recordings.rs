@@ -89,6 +89,32 @@ impl SettingsView {
         .detach();
     }
 
+    /// Scrolls the list so far that what this is laid over is in sight, once for each stage of a
+    /// move. Its end has the buttons, so of what is higher than the window that is shown.
+    fn revealed(&self) -> impl IntoElement + use<> {
+        let (reveal, scroll) = (self.reveal.clone(), self.scroll.clone());
+        canvas(
+            move |stage, window, cx| {
+                if !reveal.take() {
+                    return;
+                }
+                let list = scroll.bounds();
+                let margin = px(12.0);
+                let down = (stage.bottom() + margin - list.bottom()).max(px(0.0));
+                let up = (list.top() + margin - stage.top()).max(px(0.0));
+                let by = if down > px(0.0) { -down } else { up };
+                if by != px(0.0) {
+                    let at = scroll.offset();
+                    scroll.set_offset(point(at.x, at.y + by));
+                    window.defer(cx, |window, _| window.refresh());
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+
     /// Where a move is, with the buttons that take it on.
     fn move_stage(&self, cx: &mut Context<Self>) -> Option<Div> {
         let (plain, muted, warning) = (cx.theme().foreground, cx.theme().muted_foreground, cx.theme().warning);
@@ -124,7 +150,7 @@ impl SettingsView {
         };
         let said = div().text_xs().text_color(color).child(text);
         let note = note.map(|note| div().text_xs().text_color(muted).child(note));
-        Some(column().debug_selector(|| "move-stage".into()).pt_1().child(said).children(note).child(div().flex().gap_2().pt_1().children(buttons)))
+        Some(column().relative().debug_selector(|| "move-stage".into()).child(self.revealed()).pt_1().child(said).children(note).child(div().flex().gap_2().pt_1().children(buttons)))
     }
 
     /// The folder the recordings are in, what changes it, and what is left where they were.

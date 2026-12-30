@@ -83,6 +83,31 @@ pub fn any_elsewhere(lib: &Library) -> bool {
     lib.list_meetings(None).map_or(true, |all| all.iter().any(|m| !lib.meeting_dir(&m.id).is_dir()))
 }
 
+/// Why the recording of `meeting` cannot be played, for the user, when that is because its folder
+/// is not in `root`, where the recordings are now. `away` and `unknown` are as for `out_of_reach`.
+pub fn recording_away(root: &Path, away: Option<&Path>, unknown: bool, meeting: &str) -> Option<String> {
+    let has = |root: &Path| root.join(MEETINGS).join(meeting).is_dir();
+    if has(root) {
+        return None;
+    }
+    if !root.join(MEETINGS).is_dir() {
+        return Some(trf!("The folder with the recordings, {folder}, can't be found. Connect its disk and try again.", folder = home_relative(root)));
+    }
+    if let Some(away) = away.filter(|away| !same(away, root)) {
+        let folder = home_relative(away);
+        if has(away) {
+            return Some(trf!("This recording is in {folder}. Choose that folder again in Settings to play it.", folder = folder));
+        }
+        if left(away) == Left::Away {
+            return Some(trf!("Earlier recordings are in {folder}, which can't be found now. Connect its disk and choose that folder again in Settings.", folder = folder));
+        }
+    }
+    if unknown {
+        return Some(tr("This recording is not in the folder Tmee uses now. If it is in another one, choose that folder in Settings.").into());
+    }
+    Some(trf!("The folder of this recording is missing: {folder}", folder = home_relative(&root.join(MEETINGS).join(meeting))))
+}
+
 // ---- choosing ----
 
 /// What the folder is called that Tmee makes in a folder the user picked.
@@ -572,6 +597,23 @@ mod tests {
     use crate::app_state::Error;
     use crate::library_window::test_support::meeting;
     use crate::settings::Settings;
+
+    #[test]
+    fn a_recording_that_is_away_says_which_folder_or_disk_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, away) = (dir.path().join("Library"), dir.path().join("disk"));
+        let why = |unknown| super::recording_away(&root, Some(&away), unknown, "m");
+        assert!(why(false).unwrap().contains(&format!("{}, can't be found. Connect its disk", root.display())), "the folder in use");
+        std::fs::create_dir_all(root.join("meetings")).unwrap();
+        assert!(why(false).unwrap().contains(&format!("{}, which can't be found now", away.display())));
+        std::fs::create_dir_all(away.join("meetings/m")).unwrap();
+        assert!(why(true).unwrap().starts_with(&format!("This recording is in {}.", away.display())), "its disk is back");
+        std::fs::remove_dir(away.join("meetings/m")).unwrap();
+        assert!(why(true).unwrap().contains("If it is in another one"));
+        assert!(why(false).unwrap().ends_with("meetings/m"), "removed by hand");
+        std::fs::create_dir_all(root.join("meetings/m")).unwrap();
+        assert_eq!(why(true), None, "something else is wrong with it");
+    }
 
     #[test]
     fn a_chosen_folder_that_is_not_there_is_missing_and_never_made() {
