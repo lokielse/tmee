@@ -1,4 +1,5 @@
 mod general;
+mod mcp;
 
 use std::sync::{Arc, Mutex};
 

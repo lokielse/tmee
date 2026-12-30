@@ -257,18 +257,23 @@ can browse and search your library. It runs on stdio from the app itself and nev
 Tools: `list_folders`, `list_meetings` (optionally in one folder), `get_transcript` (speakers,
 timestamps, original and/or translation), `get_summary` and `search` (full text).
 
-With Claude Code:
+Settings (⌘,) → MCP shows what to give an agent, with the place your Tmee is in and a button that
+copies it. With Claude Code, run once in Terminal:
 
 ```sh
-claude mcp add tmee -- /Applications/Tmee.app/Contents/MacOS/Tmee mcp
+claude mcp add --scope user tmee -- /Applications/Tmee.app/Contents/MacOS/Tmee mcp
 ```
 
-Other clients take the same command in their JSON configuration:
+`--scope user` adds Tmee for all your projects; without it, for the folder you are in only. Other
+agents take the same command in their JSON configuration:
 
 ```json
 {
   "mcpServers": {
-    "tmee": { "command": "/Applications/Tmee.app/Contents/MacOS/Tmee", "args": ["mcp"] }
+    "tmee": {
+      "command": "/Applications/Tmee.app/Contents/MacOS/Tmee",
+      "args": ["mcp"]
+    }
   }
 }
 ```
