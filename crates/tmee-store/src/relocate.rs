@@ -163,13 +163,17 @@ pub fn plan(from: &Path, to: &Path) -> Result<Plan, Refusal> {
 pub fn plan_with(from: &Path, to: &Path, free: impl Fn(&Path) -> io::Result<u64>) -> Result<Plan, Refusal> {
     let (from, to) = (real(from), real(to));
     // Inside the old place the copy would be copied again, without end.
-    if to.starts_with(&from) {
+    if to.starts_with(&from) || inside(&to, &from) {
         return Err(Refusal::SamePlace);
     }
     match fs::symlink_metadata(&to) {
         Ok(m) if !m.is_dir() => return Err(Refusal::Unusable { path: to, error: io::Error::from(io::ErrorKind::NotADirectory) }),
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(Refusal::Unusable { path: to, error: e }),
         _ => {}
+    }
+    // The folder of meetings at the new place may be the old one by a link below the new place.
+    if identical(&from.join(MEETINGS), &to.join(MEETINGS)) {
+        return Err(Refusal::SamePlace);
     }
     let mut plan = Plan { from, to, folders: vec![MEETINGS.into()], copy: Vec::new(), there: Vec::new(), meetings: 0, left_out: 0 };
     match fs::read_dir(plan.from.join(MEETINGS)) {
@@ -186,6 +190,23 @@ pub fn plan_with(from: &Path, to: &Path, free: impl Fn(&Path) -> io::Result<u64>
         }
     }
     Ok(plan)
+}
+
+/// Whether `a` and `b` are one file or folder on one disk, whatever names lead to them. Resolving
+/// links does not find all of those: macOS shows the data of the startup disk a second time below
+/// `/System/Volumes/Data`. A move to the old place under another name would find every file
+/// there already and the same, and then call the only copy of the recordings one to remove.
+fn identical(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+/// Whether `path`, or the part of it that exists, is `folder` or inside it.
+fn inside(path: &Path, folder: &Path) -> bool {
+    path.ancestors().any(|p| identical(p, folder))
 }
 
 /// Adds what is in `folder` (a path below the roots) to `plan`, in the order of the names.
@@ -212,6 +233,7 @@ fn scan(folder: &Path, plan: &mut Plan) -> Result<(), Refusal> {
             match fs::symlink_metadata(&new) {
                 Ok(m) if !m.is_dir() => return Err(Refusal::Conflict(new)),
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(Refusal::Unusable { path: new, error: e }),
+                Ok(_) if identical(&old, &new) => return Err(Refusal::SamePlace),
                 _ => {}
             }
             if folder == Path::new(MEETINGS) {

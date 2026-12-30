@@ -152,6 +152,44 @@ fn a_new_place_that_is_the_old_one_or_inside_it_is_refused() {
     assert!(plan(&old, &dir.path().join("older")).is_ok());
 }
 
+/// A new place that is the old one under a name no link resolving shows. A move there would
+/// "succeed" and then call the only copy of the recordings one that may be removed.
+#[test]
+fn a_new_place_whose_folders_are_the_old_ones_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = recordings(dir.path());
+    let before = tree(&old);
+    // Its folder of meetings is a link to the old one.
+    fs::create_dir_all(&new).unwrap();
+    std::os::unix::fs::symlink(old.join("meetings"), new.join("meetings")).unwrap();
+    assert!(matches!(plan(&old, &new), Err(Refusal::SamePlace)));
+    // The folder of one meeting is.
+    let other = dir.path().join("other");
+    fs::create_dir_all(other.join("meetings")).unwrap();
+    std::os::unix::fs::symlink(old.join("meetings/m2"), other.join("meetings/m2")).unwrap();
+    assert!(plan(&old, &other).is_err());
+    assert_eq!(tree(&old), before);
+}
+
+/// macOS shows the startup disk's data a second time below /System/Volumes/Data, and resolving
+/// links does not make the two names one.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_old_place_under_its_name_on_the_data_volume_is_refused() {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return };
+    let Ok(dir) = tempfile::tempdir_in(&home) else { return };
+    let (old, _) = recordings(dir.path());
+    let data = Path::new("/System/Volumes/Data").join(old.canonicalize().unwrap().strip_prefix("/").unwrap());
+    if !data.join(ONE).is_file() {
+        return;
+    }
+    let before = tree(&old);
+    for new in [data.clone(), data.join("inside")] {
+        assert!(matches!(plan(&old, &new), Err(Refusal::SamePlace)), "{}", new.display());
+    }
+    assert_eq!(tree(&old), before);
+}
+
 #[test]
 fn a_new_place_that_cannot_hold_the_recordings_is_refused_before_anything_is_written() {
     let dir = tempfile::tempdir().unwrap();
