@@ -23,6 +23,8 @@ pub mod mcp_setup;
 pub mod menu_action;
 #[cfg(target_os = "macos")]
 pub mod menu_model;
+#[cfg(target_os = "macos")]
+pub mod recognize;
 pub mod settings;
 #[cfg(target_os = "macos")]
 pub mod settings_unreadable;

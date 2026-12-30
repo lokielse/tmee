@@ -80,18 +80,22 @@ fn best<T: Copy>(rows: &[(i64, i64, T)], start: i64, end: i64) -> Option<T> {
         .map(|p| p.1)
 }
 
+/// What Whisper calls the meeting's language. It knows Cantonese as Chinese.
+fn whisper_language(language: &str) -> String {
+    let code = language.split(['-', '_']).next().unwrap_or("en").to_ascii_lowercase();
+    if code == "yue" { "zh".into() } else { code }
+}
+
 /// What the speech recognizer is started with for this model and the meeting's language.
 fn whisper_args(model: Whisper, language: &str) -> Vec<String> {
     let [encoder, decoder, tokens] = model.files();
-    let code = language.split(['-', '_']).next().unwrap_or("en").to_ascii_lowercase();
     vec![
         "--silero-vad-model=silero_vad.onnx".into(),
         format!("--whisper-encoder={encoder}"),
         format!("--whisper-decoder={decoder}"),
         format!("--tokens={tokens}"),
         "--num-threads=4".into(),
-        // Whisper knows Cantonese as Chinese.
-        format!("--whisper-language={}", if code == "yue" { "zh" } else { &code }),
+        format!("--whisper-language={}", whisper_language(language)),
     ]
 }
 
@@ -152,11 +156,18 @@ fn plain_header(wav: &Path) -> std::io::Result<()> {
 /// What the model says about one track's audio: the speech as `whisper` hears it, else who speaks
 /// when. Cancelling ends the program that is running. `heard` gets how much of the track is done,
 /// from 0 to 1.
-fn infer(root: &Path, wav: &Path, whisper: Option<Whisper>, language: &str, cancel: &Cancel, heard: &(dyn Fn(f64) + Sync)) -> Result<String, String> {
+///
+/// With `helper` (Tmee itself, see `crate::recognize`) that hears the speech, and its first words
+/// are not cut off; without it the program that came with the models does.
+fn infer(root: &Path, wav: &Path, whisper: Option<Whisper>, language: &str, helper: Option<&Path>, cancel: &Cancel, heard: &(dyn Fn(f64) + Sync)) -> Result<String, String> {
     // As `decode` writes it: 16,000 samples a second, each of two bytes.
     let seconds = std::fs::metadata(wav).map_or(0.0, |m| m.len() as f64 / 32_000.0);
     let bin = root.join("sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts/bin");
-    let mut cmd = if let Some(model) = whisper {
+    let mut cmd = if let (Some(model), Some(helper)) = (whisper, helper) {
+        let mut cmd = Command::new(helper);
+        cmd.args(["recognize", VOICE_LIBRARY, "silero_vad.onnx"]).args(model.files()).arg(whisper_language(language));
+        cmd
+    } else if let Some(model) = whisper {
         let mut cmd = Command::new(bin.join("sherpa-onnx-vad-with-offline-asr"));
         cmd.args(whisper_args(model, language));
         cmd
@@ -272,7 +283,7 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whis
         let heard = |share: f64| (watch.percent)(((nth as f64 + share) / of * 100.0).min(99.0) as u8);
         let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let wav = tmp.path().join("audio.wav");
-        let output = match decode(&lib.meeting_dir(id).join(track.file_name), &wav, cancel).and_then(|()| infer(root, &wav, model, locale, cancel, &heard)) {
+        let output = match decode(&lib.meeting_dir(id).join(track.file_name), &wav, cancel).and_then(|()| infer(root, &wav, model, locale, helper, cancel, &heard)) {
             Ok(out) => out,
             Err(e) if whisper && !cancel.is_cancelled() => {
                 failure = Some((kind, e));
@@ -545,6 +556,27 @@ mod tests {
         // Nothing could be refined.
         std::fs::remove_file(lib.meeting_dir(&id).join("system.wav")).unwrap();
         assert_eq!(refine(), Err("Could not decode this audio track.".into()));
+    }
+
+    #[test]
+    fn tmee_itself_hears_the_speech_when_it_can() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (lib, id, root) = recorded(tmp.path());
+        let helper = tmp.path().join("Tmee");
+        program(&helper, "0.500 -- 4.000: We decided", 0);
+        run(&lib, &id, &root, Some(Whisper::Turbo), "yue-CN", Some(&helper), &Cancel::default()).unwrap();
+        let args = started_with(&helper);
+        assert_eq!(args[..7], [
+            "recognize",
+            VOICE_LIBRARY,
+            "silero_vad.onnx",
+            "sherpa-onnx-whisper-turbo/turbo-encoder.int8.onnx",
+            "sherpa-onnx-whisper-turbo/turbo-decoder.int8.onnx",
+            "sherpa-onnx-whisper-turbo/turbo-tokens.txt",
+            "zh",
+        ]);
+        assert!(args[7].ends_with("/audio.wav") && args.len() == 8, "{args:?}");
+        assert_eq!(lib.segments(&id).unwrap().iter().map(|s| (s.start_ms, s.text.as_str())).collect::<Vec<_>>(), [(1_500, "We decided")]);
     }
 
     #[test]
