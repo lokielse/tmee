@@ -230,6 +230,14 @@ tmee_handle tmee_player_open_media(const char *const *paths, const int64_t *offs
 // Shows the video window on the main queue, titled `title` (UTF-8, copied before this returns;
 // NULL: "Tmee"). Closing the window leaves playback alone.
 void tmee_player_show_video(tmee_handle h, const char *title);
+// The picture of the video at the playback position, for a caller that draws it itself: a retained
+// CVPixelBufferRef (two planes, 4:2:0, full range, Metal compatible) to give back with
+// tmee_frame_release. NULL without video, before its first picture, where the video has none, and
+// when the picture for this position was returned before (nothing new to draw).
+void *tmee_player_copy_frame(tmee_handle h);
+// Width and height in pixels and the CoreVideo pixel format of such a picture.
+void tmee_frame_info(void *frame, uint32_t *width, uint32_t *height, uint32_t *format);
+void tmee_frame_release(void *frame);
 
 // Plays at the current rate; from 0 when at the end.
 void tmee_player_play(tmee_handle h);

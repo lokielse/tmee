@@ -16,13 +16,14 @@ mod tests {
     use std::time::Duration;
 
     use tmee_capture::caf::CafWriter;
-    use tmee_capture::macos::player::Player;
+    use tmee_capture::macos::player::{FRAME_FORMAT, Player, VideoFrame};
 
     /// (name, ignored, test)
     pub const ALL: &[(&str, bool, fn())] = &[
         ("duration_covers_offset_track", false, duration_covers_offset_track),
         ("screen_uses_its_offset", false, screen_uses_its_offset),
         ("bad_screen_keeps_audio", false, bad_screen_keeps_audio),
+        ("pictures_of_the_screen_come_once_each", false, pictures_of_the_screen_come_once_each),
         ("seek_sets_position", false, seek_sets_position),
         ("negative_offset_starts_at_zero", false, negative_offset_starts_at_zero),
         ("play_advances_and_pause_stops", false, play_advances_and_pause_stops),
@@ -69,6 +70,39 @@ mod tests {
         player.seek(1500);
         sleep(Duration::from_millis(300));
         assert_near(player.position_ms(), 1500, "seek beyond audio");
+    }
+
+    /// Asks for a picture until there is one, for at most two seconds.
+    fn picture(player: &Player) -> Option<VideoFrame> {
+        (0..100).find_map(|_| {
+            sleep(Duration::from_millis(20));
+            player.frame()
+        })
+    }
+
+    fn pictures_of_the_screen_come_once_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = silent_caf(dir.path(), "system.caf", 2000);
+        let screen = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blue.mp4");
+        // The video starts half a second into the recording.
+        let player = Player::open_with_video(&[(audio.clone(), 0)], &screen, 500).unwrap();
+        player.seek(800);
+        let first = picture(&player).expect("a picture while paused");
+        assert_eq!((first.size(), first.pixel_format()), ((64, 64), FRAME_FORMAT));
+        // Nothing moved: there is nothing new to draw.
+        sleep(Duration::from_millis(100));
+        assert!(player.frame().is_none());
+        // Playing brings more, and each can outlive the player.
+        player.play();
+        let later = picture(&player).expect("a picture while playing");
+        player.pause();
+        drop(player);
+        assert_eq!(later.size(), (64, 64));
+
+        // Without video there is none.
+        let player = Player::open(&[(audio, 0)]).unwrap();
+        sleep(Duration::from_millis(100));
+        assert!(player.frame().is_none());
     }
 
     fn bad_screen_keeps_audio() {

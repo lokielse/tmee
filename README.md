@@ -123,8 +123,10 @@ starting with the newest meetings.
 Under the playback slider, a thin band shows who talks when, in the colors the transcript gives
 the speakers: drag the slider to a color to hear that person.
 
-For screen recordings, **Show video** opens a resizable window. Play, pause, change speed or jump
-to a transcript line in the meeting window to control audio and video together.
+A screen recording plays above the transcript, in step with the sound: play, pause, change speed
+or jump to a transcript line as usual, or click the video to play and pause. **Hide video** in the
+player bar puts it away (for the next meetings too, until you show it again), and the button in
+the video's corner opens it in a window of its own, which can be as large as a screen.
 
 Open **Review** on a saved meeting to process it on your Mac.
 

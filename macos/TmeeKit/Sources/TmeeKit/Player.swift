@@ -15,6 +15,9 @@ private let openTimeout: DispatchTimeInterval = .seconds(10)
 private final class Player: @unchecked Sendable {
     let player: AVPlayer
     let durationMs: Int64
+    /// Hands out the pictures of the screen recording to a view that draws them itself; nil
+    /// without video.
+    private let videoOutput: AVPlayerItemVideoOutput?
     private let lock = NSLock()
     /// Rate `play` uses; applied at once while playing.
     private var rate: Float = 1
@@ -24,9 +27,19 @@ private final class Player: @unchecked Sendable {
     /// Bumped per seek, so only the latest seek's completion clears `pendingSeekMs`.
     private var seekSeq: UInt64 = 0
 
-    init(player: AVPlayer, durationMs: Int64) {
+    init(player: AVPlayer, durationMs: Int64, videoOutput: AVPlayerItemVideoOutput?) {
         self.player = player
         self.durationMs = durationMs
+        self.videoOutput = videoOutput
+    }
+
+    /// The picture for where playback is now, if there is one that was not handed out before:
+    /// asked again without playing or seeking in between, this is nil.
+    func copyFrame() -> CVPixelBuffer? {
+        guard let videoOutput else { return nil }
+        let now = player.currentTime()
+        guard now.isNumeric, videoOutput.hasNewPixelBuffer(forItemTime: now) else { return nil }
+        return videoOutput.copyPixelBuffer(forItemTime: now, itemTimeForDisplay: nil)
     }
 
     var positionMs: Int64 {
@@ -223,6 +236,16 @@ public func tmeePlayerOpenMedia(_ paths: UnsafePointer<UnsafePointer<CChar>?>?, 
     }
     let item = AVPlayerItem(asset: composition)
     item.audioTimePitchAlgorithm = .timeDomain // suited to speech at other rates
+    var videoOutput: AVPlayerItemVideoOutput?
+    if video != nil {
+        // What GPUI draws: two planes, full range, backed by an IOSurface that Metal can read.
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ])
+        item.add(output)
+        videoOutput = output
+    }
     let player = AVPlayer(playerItem: item)
     player.automaticallyWaitsToMinimizeStalling = false // local files: start at once
     player.actionAtItemEnd = .pause
@@ -234,7 +257,7 @@ public func tmeePlayerOpenMedia(_ paths: UnsafePointer<UnsafePointer<CChar>?>?, 
     let d = composition.duration
     let durationMs = d.isNumeric ? Int64((d.seconds * 1000).rounded()) : 0
     err?.pointee = tmeeOK
-    return PlayerRegistry.insert(Player(player: player, durationMs: durationMs))
+    return PlayerRegistry.insert(Player(player: player, durationMs: durationMs, videoOutput: videoOutput))
 }
 
 @_cdecl("tmee_player_show_video")
@@ -243,6 +266,28 @@ public func tmeePlayerShowVideo(_ h: UnsafeMutableRawPointer?, _ title: UnsafePo
     // Copied now: the caller's string is gone by the time the main queue runs this.
     let title = title.map { String(cString: $0) } ?? "Tmee"
     DispatchQueue.main.async { p.showVideo(title: title) }
+}
+
+@_cdecl("tmee_player_copy_frame")
+public func tmeePlayerCopyFrame(_ h: UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer? {
+    guard let frame = PlayerRegistry.get(h)?.copyFrame() else { return nil }
+    return Unmanaged.passRetained(frame).toOpaque()
+}
+
+@_cdecl("tmee_frame_info")
+public func tmeeFrameInfo(_ frame: UnsafeMutableRawPointer?, _ width: UnsafeMutablePointer<UInt32>?,
+                          _ height: UnsafeMutablePointer<UInt32>?, _ format: UnsafeMutablePointer<UInt32>?) {
+    guard let frame else { return }
+    let buffer = Unmanaged<CVPixelBuffer>.fromOpaque(frame).takeUnretainedValue()
+    width?.pointee = UInt32(CVPixelBufferGetWidth(buffer))
+    height?.pointee = UInt32(CVPixelBufferGetHeight(buffer))
+    format?.pointee = CVPixelBufferGetPixelFormatType(buffer)
+}
+
+@_cdecl("tmee_frame_release")
+public func tmeeFrameRelease(_ frame: UnsafeMutableRawPointer?) {
+    guard let frame else { return }
+    Unmanaged<CVPixelBuffer>.fromOpaque(frame).release()
 }
 
 @_cdecl("tmee_player_play")

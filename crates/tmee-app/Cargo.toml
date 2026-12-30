@@ -39,6 +39,10 @@ security-framework = "3"
 # The captions panel reaches its NSWindow through GPUI's window handle.
 raw-window-handle = "0.6"
 objc2 = "0.6"
+# The picture of a screen recording goes to GPUI as the CoreVideo buffer it draws, in the versions
+# GPUI itself uses.
+objc2-core-foundation = { version = "0.3.2", default-features = false }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
 objc2-foundation = { version = "0.3", features = ["NSString", "NSAttributedString", "NSDictionary", "NSURL", "NSArray", "NSObject", "NSGeometry", "NSLocale", "NSObjCRuntime", "NSRange"] }
 objc2-app-kit = { version = "0.3.2", features = ["NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSButtonCell", "NSCell", "NSControl", "NSView", "NSResponder", "NSMenu", "NSMenuItem", "NSImage", "NSFont", "NSColor", "NSColorSpace", "NSAttributedString", "NSApplication", "NSFontDescriptor", "NSWorkspace", "NSText", "NSEvent", "NSAccessibilityProtocols", "NSWindow", "NSAppearance"] }
 
