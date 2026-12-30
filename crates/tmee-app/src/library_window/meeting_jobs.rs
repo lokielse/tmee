@@ -16,6 +16,7 @@ use tmee_model::MeetingId;
 use tmee_model::live::Translator;
 use tmee_store::{Library, Meeting};
 
+use super::review::Watch;
 use super::review_models::{NOT_INSTALLED, Progress, Whisper};
 use crate::app_state::{LiveFactory, translation_target};
 use crate::ai::Ai;
@@ -132,24 +133,33 @@ pub fn stop_all(cx: &mut App) {
     }
 }
 
-/// How far the downloads of running jobs are. Apart from `Jobs`, because a page reads its meeting
-/// again when that changes, and this changes ten times a second.
-#[derive(Default)]
-pub(super) struct Downloads(HashMap<MeetingId, Progress>);
-
-impl Global for Downloads {}
-
-/// How far the download is that the meeting's job waits for, if it waits for one.
-pub(super) fn downloading(id: &MeetingId, cx: &App) -> Option<Progress> {
-    cx.try_global::<Downloads>()?.0.get(id).copied()
+/// How far a running job is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reached {
+    /// It waits for a download.
+    Download(Progress),
+    /// So many percent of the work itself.
+    Percent(u8),
 }
 
-fn set_downloading(id: &MeetingId, progress: Option<Progress>, cx: &mut App) {
-    if downloading(id, cx) == progress {
+/// How far the running jobs are that know it. Apart from `Jobs`, because a page reads its meeting
+/// again when that changes, and this changes ten times a second.
+#[derive(Default)]
+pub(super) struct AllReached(HashMap<MeetingId, Reached>);
+
+impl Global for AllReached {}
+
+/// How far the meeting's job is, when it knows.
+pub(super) fn reached(id: &MeetingId, cx: &App) -> Option<Reached> {
+    cx.try_global::<AllReached>()?.0.get(id).copied()
+}
+
+fn set_reached(id: &MeetingId, now: Option<Reached>, cx: &mut App) {
+    if reached(id, cx) == now {
         return;
     }
-    let all = &mut cx.default_global::<Downloads>().0;
-    match progress {
+    let all = &mut cx.default_global::<AllReached>().0;
+    match now {
         Some(p) => all.insert(id.clone(), p),
         None => all.remove(id),
     };
@@ -354,7 +364,7 @@ pub(crate) trait Reviewer: Send + Sync {
     fn prepare(&self, whisper: Option<Whisper>, download: bool, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String>;
     /// Rewrites the transcript with `whisper`, or names its speakers, as `review::run`, which
     /// also says what is returned.
-    fn run(&self, lib: &Library, id: &MeetingId, root: &Path, whisper: Option<Whisper>, locale: &str, cancel: &Cancel) -> Result<Option<String>, String>;
+    fn run(&self, lib: &Library, id: &MeetingId, root: &Path, whisper: Option<Whisper>, locale: &str, watch: Watch<'_>) -> Result<Option<String>, String>;
 }
 
 struct LocalReview;
@@ -363,10 +373,10 @@ impl Reviewer for LocalReview {
     fn prepare(&self, whisper: Option<Whisper>, download: bool, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String> {
         super::review_models::prepare(whisper, download, cancel, progress)
     }
-    fn run(&self, lib: &Library, id: &MeetingId, root: &Path, whisper: Option<Whisper>, locale: &str, cancel: &Cancel) -> Result<Option<String>, String> {
+    fn run(&self, lib: &Library, id: &MeetingId, root: &Path, whisper: Option<Whisper>, locale: &str, watch: Watch<'_>) -> Result<Option<String>, String> {
         // Tmee itself listens to the speakers it told apart (`crate::voiceprints`).
         let helper = std::env::current_exe().ok();
-        super::review::run(lib, id, root, whisper, locale, helper.as_deref(), cancel)
+        super::review::run(lib, id, root, whisper, locale, helper.as_deref(), watch)
     }
 }
 
@@ -450,7 +460,7 @@ fn review(lib: &Library, id: &MeetingId, work: Work, auto: Option<Auto>, cx: &mu
         let (lib, id) = (lib.clone(), id.clone());
         move |result: Result<Option<String>, String>, cancelled: bool, cx: &mut App| {
             let refined = whisper.is_some() && result.is_ok();
-            set_downloading(&id, None, cx);
+            set_reached(&id, None, cx);
             // Whoever cancelled it knows why it stopped, and that a model is not here is no news
             // to whoever did not fetch it.
             let quiet = cancelled || (!download && result.as_ref().is_err_and(|e| e == NOT_INSTALLED));
@@ -492,26 +502,29 @@ fn review(lib: &Library, id: &MeetingId, work: Work, auto: Option<Auto>, cx: &mu
     let reviewer = cx.try_global::<ReviewWith>().map_or_else(|| Arc::new(LocalReview) as Arc<dyn Reviewer>, |r| r.0.clone());
     let cancel = Cancel::default();
     cx.default_global::<Jobs>().0.insert(id.clone(), Job::Running(Work::Preparing, Some(cancel.clone())));
-    // What the worker is at: the download, then (`None`) the review itself.
-    let at = Arc::new(Mutex::new(Some(None::<Progress>)));
+    // What the worker is at: whether it is the review itself by now, and how far that is or the
+    // download before it.
+    let at = Arc::new(Mutex::new((false, None::<Reached>)));
     // A thread of its own: a first run downloads for minutes and a review takes as long.
     let worker = std::thread::spawn({
         let (lib, id, cancel, at) = (lib.clone(), id.clone(), cancel.clone(), at.clone());
         move || {
             let tell = |now| *at.lock().unwrap_or_else(|p| p.into_inner()) = now;
-            let root = reviewer.prepare(whisper, download, &cancel, &mut |p| tell(Some(Some(p))))?;
-            tell(None);
-            reviewer.run(&lib, &id, &root, whisper, &locale, &cancel)
+            let root = reviewer.prepare(whisper, download, &cancel, &mut |p| tell((false, Some(Reached::Download(p)))))?;
+            tell((true, None));
+            // Nothing is no news: some of the work is not counted, and comes first.
+            let percent = |p| tell((true, (p > 0).then_some(Reached::Percent(p))));
+            reviewer.run(&lib, &id, &root, whisper, &locale, Watch { cancel: &cancel, percent: &percent })
         }
     });
     cx.spawn(async move |cx| {
         let mut preparing = true;
         while !worker.is_finished() {
             cx.background_executor().timer(POLL).await;
-            let now = *at.lock().unwrap_or_else(|p| p.into_inner());
+            let (reviewing, now) = *at.lock().unwrap_or_else(|p| p.into_inner());
             cx.update(|cx| {
-                set_downloading(&id, now.flatten(), cx);
-                if now.is_none() && std::mem::take(&mut preparing) {
+                set_reached(&id, now, cx);
+                if reviewing && std::mem::take(&mut preparing) {
                     cx.default_global::<Jobs>().0.insert(id.clone(), Job::Running(work, Some(cancel.clone())));
                 }
             });
@@ -535,6 +548,8 @@ pub(crate) mod test_support {
     pub struct FakeReview {
         /// What the download reports before it waits.
         pub reports: Vec<Progress>,
+        /// How far the review itself says it is before it waits.
+        pub percents: Vec<u8>,
         /// Why the download fails, when it does.
         pub broken: Option<String>,
         /// 1: the download may end. 2: the review itself may end, too.
@@ -574,9 +589,10 @@ pub(crate) mod test_support {
             self.wait(1, cancel)?;
             self.broken.clone().map_or(Ok(PathBuf::new()), Err)
         }
-        fn run(&self, _: &Library, _: &MeetingId, _: &Path, whisper: Option<Whisper>, _: &str, cancel: &Cancel) -> Result<Option<String>, String> {
+        fn run(&self, _: &Library, _: &MeetingId, _: &Path, whisper: Option<Whisper>, _: &str, watch: Watch<'_>) -> Result<Option<String>, String> {
             self.asked.lock().unwrap().push(whisper);
-            self.wait(2, cancel)?;
+            self.percents.iter().for_each(|p| (watch.percent)(*p));
+            self.wait(2, watch.cancel)?;
             self.reviewed.fetch_add(1, Ordering::SeqCst);
             Ok(self.unrefined.clone().filter(|_| whisper.is_some()))
         }
