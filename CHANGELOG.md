@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.9.0](https://github.com/lokielse/tmee/compare/v0.8.0...v0.9.0) (2026-12-30)
+
+
+### Features
+
+* drag meetings onto folders and show who talks when under the slider ([#39](https://github.com/lokielse/tmee/issues/39)) ([36b8625](https://github.com/lokielse/tmee/commit/36b86254d1b8164f9a657dcc8b00c8e421a19631))
+* pause and resume a recording with a shortcut of its own ([#40](https://github.com/lokielse/tmee/issues/40)) ([1fea880](https://github.com/lokielse/tmee/commit/1fea8804154495edf99fdfc8de1cddc5b7a69183))
+* play a screen recording above the transcript ([#41](https://github.com/lokielse/tmee/issues/41)) ([c6d9855](https://github.com/lokielse/tmee/commit/c6d985535a459425067decd12e0d84df7784a0d1))
+* refine new recordings by themselves with a model that is installed ([#37](https://github.com/lokielse/tmee/issues/37)) ([3849966](https://github.com/lokielse/tmee/commit/38499669d388924818c16618e614dfe09c828553))
+* show how to give an agent the meetings in Settings ([#42](https://github.com/lokielse/tmee/issues/42)) ([fa01e4a](https://github.com/lokielse/tmee/commit/fa01e4a378a6e0516d0d0dec7f9bc7a39c624797))
+
 ## [0.8.0](https://github.com/lokielse/tmee/compare/v0.7.0...v0.8.0) (2026-12-29)
 
 
