@@ -7606,6 +7606,7 @@ dependencies = [
 name = "tmee-store"
 version = "0.9.0"
 dependencies = [
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

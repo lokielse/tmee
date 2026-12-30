@@ -10,10 +10,14 @@ pub mod app_state;
 #[cfg(target_os = "macos")]
 pub mod captions;
 pub mod keychain;
-pub mod mcp_setup;
+#[cfg(target_os = "macos")]
+pub mod library_location;
+#[cfg(target_os = "macos")]
+pub mod library_missing;
 pub mod library_window;
 #[cfg(target_os = "macos")]
 pub mod live_ui;
+pub mod mcp_setup;
 pub mod menu_action;
 #[cfg(target_os = "macos")]
 pub mod menu_model;

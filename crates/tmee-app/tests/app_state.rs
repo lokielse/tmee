@@ -465,6 +465,86 @@ fn start_failure_leaves_status_idle() {
 }
 
 #[test]
+fn no_recording_starts_while_the_recordings_move() {
+    let e = env();
+    let mut app = app(&e);
+    assert!(!app.is_moving());
+    app.set_moving(true);
+    let refused = app.start_recording().unwrap_err();
+    assert!(matches!(refused, tmee_app::app_state::Error::Moving), "{refused}");
+    assert!(refused.to_string().contains("moving the recordings"), "{refused}");
+    assert_eq!(app.status(), RecorderStatus::Idle);
+    assert!(e.factory.made.lock().unwrap().is_empty(), "no source was even made");
+    assert!(e.lib.list_meetings(None).unwrap().is_empty(), "and no meeting");
+
+    app.set_moving(false);
+    app.start_recording().unwrap();
+    app.stop().unwrap();
+    poll_until_settled(&mut app);
+}
+
+#[test]
+fn moved_recordings_are_written_to_the_settings_before_the_library_looks_elsewhere() {
+    let e = env();
+    let dir = e.settings_path.parent().unwrap().to_owned();
+    let (old, new) = (dir.join("media"), dir.join("on a disk"));
+    let mut app = app(&e);
+    app.set_reminder_enabled(false).unwrap();
+
+    app.moved_recordings(&new, Some(new.clone()), Some(old.clone())).unwrap();
+    assert_eq!(e.lib.media_root(), new, "every handle of the library follows");
+    let saved = Settings::load(&e.settings_path);
+    assert_eq!((saved.media_root.as_deref(), saved.media_left_at.as_deref(), saved.media_away_at.as_deref()), (Some(new.as_path()), Some(old.as_path()), None));
+    assert!(!saved.reminder_enabled, "the other choices stay");
+    assert_eq!(app.settings(), &saved);
+    assert!(!new.exists(), "nothing is made by saying where the recordings are");
+
+    // Back to the folder a new user has: the settings name none, and nothing is left behind.
+    app.moved_recordings(&old, None, None).unwrap();
+    assert_eq!(e.lib.media_root(), old);
+    let saved = Settings::load(&e.settings_path);
+    assert_eq!((saved.media_root, saved.media_left_at), (None, None));
+}
+
+#[test]
+fn recordings_that_cannot_be_written_down_as_moved_stay_where_they_were() {
+    let e = env();
+    let dir = e.settings_path.parent().unwrap().to_owned();
+    let (old, new) = (dir.join("media"), dir.join("on a disk"));
+    let mut app = app(&e);
+    app.set_reminder_enabled(false).unwrap();
+    let before = std::fs::read(&e.settings_path).unwrap();
+
+    // The settings cannot be written: a folder is where their temporary file goes.
+    std::fs::create_dir(e.settings_path.with_extension("json.tmp")).unwrap();
+    let failed = app.moved_recordings(&new, Some(new.clone()), Some(old.clone()));
+    assert!(matches!(failed, Err(tmee_app::app_state::Error::Settings(_))), "{failed:?}");
+    assert_eq!(e.lib.media_root(), old, "the library is where the next launch will look for it");
+    assert_eq!((app.settings().media_root.clone(), app.settings().media_left_at.clone()), (None, None));
+    assert_eq!(std::fs::read(&e.settings_path).unwrap(), before);
+}
+
+#[test]
+fn a_folder_that_was_away_is_no_longer_away_once_the_recordings_are_in_it() {
+    let e = env();
+    let dir = e.settings_path.parent().unwrap().to_owned();
+    let (default, away, third) = (dir.join("media"), dir.join("disk/Tmee"), dir.join("third"));
+    Settings { media_away_at: Some(away.clone()), ..Settings::default() }.save(&e.settings_path).unwrap();
+    let mut app = app(&e);
+
+    // To some other folder: the earlier recordings are still only where they were.
+    app.moved_recordings(&third, Some(third.clone()), Some(default.clone())).unwrap();
+    assert_eq!(Settings::load(&e.settings_path).media_away_at.as_deref(), Some(away.as_path()));
+
+    // To that folder, written another way.
+    std::fs::create_dir_all(&away).unwrap();
+    let written = dir.join("disk/../disk/Tmee");
+    app.moved_recordings(&written, Some(written.clone()), Some(third.clone())).unwrap();
+    let saved = Settings::load(&e.settings_path);
+    assert_eq!((saved.media_away_at, saved.media_left_at.as_deref()), (None, Some(third.as_path())));
+}
+
+#[test]
 fn failed_mic_keeps_recording_system_audio_and_reports_it() {
     let mut e = env();
     e.factory.fail_mic = true;

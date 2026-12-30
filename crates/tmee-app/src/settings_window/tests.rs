@@ -1,5 +1,6 @@
 mod general;
 mod mcp;
+mod recordings;
 
 use std::sync::{Arc, Mutex};
 
@@ -51,9 +52,17 @@ struct T {
 }
 
 fn deps(cx: &mut TestAppContext, backend: FakeAi) -> T {
+    deps_saved(cx, backend, None)
+}
+
+/// `saved`: the settings file the app finds.
+fn deps_saved(cx: &mut TestAppContext, backend: FakeAi, saved: Option<&dyn Fn(&std::path::Path) -> Settings>) -> T {
     let (dir, library) = crate::library_window::test_support::library();
     let backend = Arc::new(backend);
     let settings_path = dir.path().join("settings.json");
+    if let Some(saved) = saved {
+        saved(dir.path()).save(&settings_path).unwrap();
+    }
     let state = cx.new(|_| {
         AppState::new(AppDeps {
             library,
@@ -65,7 +74,8 @@ fn deps(cx: &mut TestAppContext, backend: FakeAi) -> T {
         })
     });
     let (tx, actions) = unbounded();
-    let deps = Deps { state, ai: ai(&backend), lists: Arc::new(Mutex::new(Lists::default())), actions: tx };
+    let mover = cx.new(|_| crate::library_location::Mover::new(state.clone(), dir.path().join("Library")));
+    let deps = Deps { state, ai: ai(&backend), lists: Arc::new(Mutex::new(Lists::default())), actions: tx, mover };
     T { dir, backend, deps, actions }
 }
 
@@ -74,8 +84,12 @@ fn window(cx: &mut TestAppContext, backend: FakeAi) -> (T, Entity<SettingsView>,
 }
 
 fn window_at(cx: &mut TestAppContext, backend: FakeAi, tab: Tab) -> (T, Entity<SettingsView>, &mut VisualTestContext) {
+    window_saved(cx, backend, tab, None)
+}
+
+fn window_saved<'a>(cx: &'a mut TestAppContext, backend: FakeAi, tab: Tab, saved: Option<&dyn Fn(&std::path::Path) -> Settings>) -> (T, Entity<SettingsView>, &'a mut VisualTestContext) {
     cx.update(gpui_kit::init);
-    let t = deps(cx, backend);
+    let t = deps_saved(cx, backend, saved);
     let d = t.deps.clone();
     let mut view = None;
     let (_, cx) = cx.add_window_view(|window, cx| {

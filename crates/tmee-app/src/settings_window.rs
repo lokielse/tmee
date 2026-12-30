@@ -7,6 +7,7 @@
 mod general;
 mod mcp;
 mod providers;
+mod recordings;
 mod templates;
 
 use std::cell::RefCell;
@@ -32,6 +33,7 @@ use self::templates::TemplateEditor;
 use crate::ai::Ai;
 use crate::app_state::AppState;
 use crate::l10n::{tr, tr_text};
+use crate::library_location::Mover;
 use crate::library_window::sync_theme;
 use crate::mcp_setup::{self, Program};
 use crate::menu_action::MenuAction;
@@ -72,6 +74,8 @@ pub struct Deps {
     pub lists: Arc<Mutex<Lists>>,
     /// What the app does for the window: fresh `lists`, and a new language's speech model.
     pub actions: Sender<MenuAction>,
+    /// What moves the recordings to another folder.
+    pub mover: Entity<Mover>,
 }
 
 impl Global for Deps {}
@@ -239,6 +243,7 @@ pub struct SettingsView {
     lib: Library,
     lists: Arc<Mutex<Lists>>,
     actions: Sender<MenuAction>,
+    mover: Entity<Mover>,
     tab: Tab,
     page: Page,
     /// Takes every key press of the window while it waits for the new keys of this shortcut.
@@ -258,7 +263,7 @@ pub struct SettingsView {
 
 impl SettingsView {
     fn new(deps: Deps, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let Deps { state, ai, lists, actions } = deps;
+        let Deps { state, ai, lists, actions, mover } = deps;
         let (lib, name) = {
             let s = state.read(cx);
             (s.library().clone(), s.settings().ai.user_name.clone().unwrap_or_default())
@@ -272,6 +277,7 @@ impl SettingsView {
                 }
             }),
             cx.observe(&state, |_, _, cx| cx.notify()),
+            cx.observe(&mover, |_, _, cx| cx.notify()),
             cx.observe_global::<Now>(|_, cx| cx.notify()),
             cx.observe_global::<Updates>(|_, cx| cx.notify()),
             // In another app, the keys are not Tmee's to take.
@@ -288,6 +294,7 @@ impl SettingsView {
             lib,
             lists,
             actions,
+            mover,
             tab,
             page: Page::List,
             capture: None,

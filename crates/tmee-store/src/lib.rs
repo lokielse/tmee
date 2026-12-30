@@ -5,6 +5,7 @@ mod folder_answers;
 mod folders;
 mod meetings;
 mod paths;
+pub mod relocate;
 mod schema;
 mod segments;
 mod review;
@@ -13,8 +14,8 @@ mod summaries;
 mod templates;
 mod voiceprints;
 
-use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use rusqlite::{Connection, OpenFlags};
 use tmee_model::FolderId;
@@ -76,11 +77,11 @@ impl From<serde_json::Error> for Error {
     }
 }
 
-/// Handle to the library. Cheap to clone; all clones share one connection.
+/// Handle to the library. Cheap to clone; all clones share one connection and one media root.
 #[derive(Clone)]
 pub struct Library {
     conn: Arc<Mutex<Connection>>,
-    media_root: Arc<Path>,
+    media_root: Arc<RwLock<PathBuf>>,
     inbox: FolderId,
 }
 
@@ -92,7 +93,7 @@ impl Library {
         std::fs::create_dir_all(media_root.join("meetings"))?;
         let mut conn = Connection::open(db_path)?;
         let inbox = schema::init(&mut conn)?;
-        Ok(Library { conn: Arc::new(Mutex::new(conn)), media_root: media_root.into(), inbox })
+        Ok(Library { conn: Arc::new(Mutex::new(conn)), media_root: Arc::new(RwLock::new(media_root.into())), inbox })
     }
 
     /// Opens an existing library without ever writing to it: no directories are created, the
@@ -106,7 +107,7 @@ impl Library {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
         )?;
         let inbox = schema::check_read_only(&conn)?;
-        Ok(Library { conn: Arc::new(Mutex::new(conn)), media_root: media_root.into(), inbox })
+        Ok(Library { conn: Arc::new(Mutex::new(conn)), media_root: Arc::new(RwLock::new(media_root.into())), inbox })
     }
 
     /// Opens the library at the default locations under Application Support.
@@ -119,8 +120,14 @@ impl Library {
     }
 
     /// The folder the audio and video files of all meetings are in.
-    pub fn media_root(&self) -> &Path {
-        &self.media_root
+    pub fn media_root(&self) -> PathBuf {
+        self.media_root.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Makes `root` that folder, for this handle and all its clones. Nothing is copied or made
+    /// here: the caller has put there what the meetings need (`relocate`).
+    pub fn set_media_root(&self, root: &Path) {
+        *self.media_root.write().unwrap_or_else(|p| p.into_inner()) = root.to_owned();
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {

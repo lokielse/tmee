@@ -140,6 +140,14 @@ pub struct Settings {
     pub check_for_updates: bool,
     /// The newest version a notification told about, so that each is told once.
     pub update_notified: Option<String>,
+    /// The folder the recordings are in. `None`: the one a new user has, in Application Support.
+    pub media_root: Option<PathBuf>,
+    /// Where the recordings were before they were moved. They are still there, as a second copy
+    /// that the user may remove.
+    pub media_left_at: Option<PathBuf>,
+    /// A folder for the recordings that could not be found at a launch, after which the user went
+    /// on without it. The recordings made before are in it and nowhere else.
+    pub media_away_at: Option<PathBuf>,
     pub ai: AiSettings,
 }
 
@@ -165,6 +173,9 @@ impl Default for Settings {
             app_language: None,
             check_for_updates: true,
             update_notified: None,
+            media_root: None,
+            media_left_at: None,
+            media_away_at: None,
             ai: AiSettings::default(),
         }
     }

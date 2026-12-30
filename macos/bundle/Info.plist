@@ -36,5 +36,15 @@
 	<string>Tmee records the sound your Mac plays so the other participants are in the transcript.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Tmee transcribes your meetings on this Mac. Audio never leaves your device.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Tmee keeps your recordings in the folder you chose for them.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Tmee keeps your recordings in the folder you chose for them.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Tmee keeps your recordings in the folder you chose for them.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Tmee keeps your recordings in the folder you chose for them.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Tmee keeps your recordings in the folder you chose for them.</string>
 </dict>
 </plist>

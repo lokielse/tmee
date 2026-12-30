@@ -100,7 +100,7 @@ pub(crate) fn get_meeting(conn: &Connection, id: &MeetingId) -> Result<Meeting> 
 
 impl Library {
     pub fn meeting_dir(&self, id: &MeetingId) -> PathBuf {
-        self.media_root.join("meetings").join(&id.0)
+        self.media_root().join(crate::relocate::MEETINGS).join(&id.0)
     }
 
     pub fn create_meeting(&self, m: NewMeeting) -> Result<Meeting> {

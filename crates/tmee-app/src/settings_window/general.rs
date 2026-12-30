@@ -276,6 +276,7 @@ impl SettingsView {
 
     pub(super) fn general_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.read(cx).settings().clone();
+        let recordings = self.recordings(cx);
         let start_stop_keys = self.shortcut_keys(Role::StartStop, &s, cx);
         let pause_keys = self.shortcut_keys(Role::Pause, &s, cx);
 
@@ -385,8 +386,6 @@ impl SettingsView {
             }
         });
 
-        let folder = state.library().media_root().to_owned();
-        let shown = home_relative(&folder);
 
         div()
             .flex()
@@ -457,20 +456,7 @@ impl SettingsView {
                     .child(found),
                 ),
             )
-            .child(
-                field(tr("Recordings"), cx).child(
-                    column()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(div().min_w_0().text_sm().truncate().child(shown))
-                                .child(Button::new("show-recordings").outline().small().flex_none().label(tr("Show in Finder")).on_click(move |_, _, cx| cx.reveal_path(&folder))),
-                        )
-                        .child(hint(tr("Audio and video stay in this folder on your Mac."), cx)),
-                ),
-            )
+            .child(field(tr("Recordings"), cx).child(recordings))
             .into_any_element()
     }
 }
@@ -481,11 +467,3 @@ fn toggle(selector: &'static str, label: &'static str, about: &'static str, on: 
     column().child(div().h_6().flex().items_center().child(div().debug_selector(move || selector.into()).child(switch))).child(hint(about, cx))
 }
 
-/// `~/Library/…` for a path in the user's home folder.
-fn home_relative(path: &std::path::Path) -> String {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
-    }
-}

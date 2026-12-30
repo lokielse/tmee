@@ -43,6 +43,7 @@ fn run_app() {
 mod app {
     use std::cell::RefCell;
     use std::collections::HashSet;
+    use std::path::PathBuf;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -59,6 +60,8 @@ mod app {
     use tmee_app::ai::{Ai, SystemAi};
     use tmee_app::keychain::Keychain;
     use tmee_app::l10n::{Language, tr};
+    use tmee_app::library_location::{self, Located, Mover};
+    use tmee_app::library_missing;
     use tmee_app::library_window::{self, Route, Services};
     use tmee_app::live_ui::LiveUi;
     use tmee_app::menu_model::language_label;
@@ -70,7 +73,7 @@ mod app {
     use tmee_capture::macos::speech::{AppleSpeech, LangStatus, LanguageOption, speech_locales};
     use tmee_capture::macos::translate::translation_languages;
     use tmee_capture::macos::{list_capture_targets, list_input_devices, processes_using_mic};
-    use tmee_core::finalize::{Finalizer, default_encoder, scan_interrupted};
+    use tmee_core::finalize::{Finalizer, default_encoder, scan_interrupted_except};
     use tmee_core::health::{HealthConfig, HealthWarning};
     use tmee_core::reminder::{ReminderPolicy, app_name};
     use tmee_core::session::SessionDeps;
@@ -99,170 +102,216 @@ mod app {
         CheckForUpdates
     ]);
 
+    /// Where Tmee keeps what it knows.
+    struct Places {
+        db: PathBuf,
+        /// The folder for the recordings that a new user has.
+        default_root: PathBuf,
+        settings_path: PathBuf,
+    }
+
     pub fn run() {
-        let lib = match Library::open_default() {
+        let (Some(settings_path), Ok(db), Ok(default_root)) = (default_settings_path(), tmee_store::default_db_path(), tmee_store::default_media_root()) else {
+            eprintln!("tmee: HOME is not set");
+            std::process::exit(1);
+        };
+        let saved = Settings::load(&settings_path);
+        // Before anything is said: the language the user chose, else the one for their macOS
+        // (for this app, if they chose one for it in System Settings).
+        let preferred: Vec<String> = NSLocale::preferredLanguages().iter().map(|l| l.to_string()).collect();
+        tmee_app::speak(Language::choose(saved.app_language.as_deref(), &preferred));
+        // Before anything is opened: a folder that was chosen for the recordings and is not
+        // there is not made again as an empty one.
+        let located = library_location::locate(saved.media_root.as_deref(), &default_root);
+
+        gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+            gpui_kit::init(cx);
+            // No Dock icon while only the status item is shown (also LSUIElement in Info.plist).
+            cx.set_activation_policy(ActivationPolicy::Accessory);
+            let places = Places { db, default_root, settings_path };
+            match located {
+                Located::Here(root) => launch(places, root, cx),
+                // Nothing of Tmee starts until the user said where the recordings go.
+                Located::Missing(folder) => {
+                    let (default, settings) = (places.default_root.clone(), places.settings_path.clone());
+                    library_missing::open(folder, default, settings, Box::new(move |root, cx| launch(places, root, cx)), cx);
+                }
+            }
+        });
+    }
+
+    /// Opens the library with its recordings in `root` and starts everything around it.
+    fn launch(places: Places, root: PathBuf, cx: &mut App) {
+        let Places { db, default_root, settings_path } = places;
+        let lib = match Library::open(&db, &root) {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("tmee: cannot open the library: {e}");
                 std::process::exit(1);
             }
         };
-        let Some(settings_path) = default_settings_path() else {
-            eprintln!("tmee: HOME is not set");
-            std::process::exit(1);
-        };
-        // Before anything is said: the language the user chose, else the one for their macOS
-        // (for this app, if they chose one for it in System Settings).
-        let preferred: Vec<String> = NSLocale::preferredLanguages().iter().map(|l| l.to_string()).collect();
-        tmee_app::speak(Language::choose(Settings::load(&settings_path).app_language.as_deref(), &preferred));
-
-        gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
-            gpui_kit::init(cx);
-            // No Dock icon while only the status item is shown (also LSUIElement in Info.plist).
-            cx.set_activation_policy(ActivationPolicy::Accessory);
-            library_window::install(cx);
-            let mtm = MainThreadMarker::new().expect("gpui runs on the main thread");
-            let ai = Ai { backend: Arc::new(SystemAi), keys: Arc::new(Keychain) };
-            let state = cx.new(|_| {
-                AppState::new(AppDeps {
-                    library: lib.clone(),
-                    settings_path,
-                    sources: Box::new(MacSourceFactory),
-                    session_deps: Box::new(SessionDeps::default),
-                    live: Arc::new(MacLiveFactory),
-                    ai: ai.clone(),
-                })
-            });
-            let settings = state.read(cx).settings().clone();
-            library_window::set_services(Services { live: state.read(cx).live_factory(), settings: settings.clone(), ai: ai.clone() }, cx);
-            let lists = Arc::new(Mutex::new(Lists::default()));
-            let model = Rc::new(RefCell::new(MenuModel {
-                status: RecorderStatus::Idle,
-                quitting: false,
-                warnings: Vec::new(),
-                settings: settings.clone(),
-                user_language: state.read(cx).user_language(),
-                captions_open: false,
-                shortcuts_unavailable: [false; 2],
-                screen_granted: permissions::screen_capture_granted(),
-                update: None,
-                lib: lib.clone(),
-                lists: lists.clone(),
-            }));
-            let (tx, actions) = unbounded();
-            // The reminder's "Start recording" button takes the same path as the menu item.
-            let notify_tx = tx.clone();
-            notify::init(move |id, action| {
-                if id == REMINDER_ID && action == REMINDER_ACTION {
-                    let _ = notify_tx.send(MenuAction::Start);
-                } else if let Some(meeting) = id.strip_prefix(SUMMARY_ID)
-                    && action == notify::CLICK
-                {
-                    let _ = notify_tx.send(MenuAction::OpenMeeting(MeetingId(meeting.into())));
-                } else {
-                    eprintln!("tmee: notification {id}: action {action}");
-                }
-            });
-            // The app menu shows while a window is open (activation policy Regular).
-            let quit_tx = tx.clone();
-            cx.on_action(move |_: &QuitTmee, _| {
-                let _ = quit_tx.send(MenuAction::Quit);
-            });
-            settings_window::install(settings_window::Deps { state: state.clone(), ai: ai.clone(), lists: lists.clone(), actions: tx.clone() }, cx);
-            library_window::set_speech(library_window::Speech { lists: lists.clone(), actions: tx.clone() }, cx);
-            cx.on_action(|_: &ShowSettings, cx| cx.defer(|cx| settings_window::open(settings_window::Tab::General, cx)));
-            // The answer shows in the settings.
-            let check_tx = tx.clone();
-            cx.on_action(move |_: &CheckForUpdates, cx| {
-                let _ = check_tx.send(MenuAction::CheckForUpdates);
-                cx.defer(|cx| settings_window::open(settings_window::Tab::General, cx));
-            });
-            cx.bind_keys([KeyBinding::new("cmd-q", QuitTmee, None), KeyBinding::new("cmd-,", ShowSettings, None)]);
-            cx.set_menus([
-                Menu { name: "Tmee".into(), items: vec![
-                        MenuItem::action(tr("Settings…"), ShowSettings),
-                        MenuItem::action(tr("Check for Updates…"), CheckForUpdates),
-                        MenuItem::separator(),
-                        MenuItem::action(tr("Quit Tmee"), QuitTmee),
-                    ], disabled: false },
-                Menu { name: tr("File").into(), items: vec![MenuItem::action(tr("Close Window"), library_window::CloseWindow)], disabled: false },
-            ]);
-            let live = LiveUi::new(state.clone(), tx.clone(), cx);
-            let target = MenuTarget::new(mtm, model.clone(), tx);
-            let menu = target.root_menu(mtm);
-            let status = StatusItem::new(mtm, &menu);
-            let mut ui = Ui {
-                state: state.clone(),
-                live,
-                languages: Languages::start(lists.clone()),
-                status,
-                _target: target,
-                _menu: menu,
-                model,
-                actions,
-                hotkey: Hotkey::new(),
-                hotkey_wanted: [None, None],
-                lists,
-                refreshing: Arc::new(AtomicBool::new(false)),
-                recovery: Some(start_recovery(lib.clone())),
-                start_after_recovery: false,
-                quit_requested: None,
-                reminder: Reminder::start(settings.reminder_enabled),
-                updates: Checker::github(SystemTime::now()),
-            };
-            ui.sync_hotkey(cx);
-            ui.refresh_lists(cx);
-
-            if !settings.permissions_explained {
-                permissions::open(settings.video.is_some(), cx);
-                if let Err(e) = state.update(cx, |s, _| s.mark_permissions_explained()) {
-                    eprintln!("tmee: {e}");
-                }
-            }
-
-            // Quit from outside the menu (logout, Apple Event): there is no time to wait for
-            // finalization, but stopping closes the track files cleanly; launch recovery then
-            // finishes the meeting.
-            let quit_state = state.clone();
-            cx.on_app_quit(move |cx| {
-                if quit_state.read(cx).status() != RecorderStatus::Idle
-                    && let Err(e) = quit_state.update(cx, |s, _| s.stop())
-                {
-                    eprintln!("tmee: stop on quit failed: {e}");
-                }
-                library_window::stop_summaries(cx);
-                library_window::stop_answers(cx);
-                library_window::stop_helpers(cx);
-                library_window::stop_reviews(cx);
-                // CLI agents run on their own when Tmee is gone; this is enough to end them.
-                cx.background_executor().timer(Duration::from_millis(100))
+        library_window::install(cx);
+        let mtm = MainThreadMarker::new().expect("gpui runs on the main thread");
+        let ai = Ai { backend: Arc::new(SystemAi), keys: Arc::new(Keychain) };
+        let state = cx.new(|_| {
+            AppState::new(AppDeps {
+                library: lib.clone(),
+                settings_path,
+                sources: Box::new(MacSourceFactory),
+                session_deps: Box::new(SessionDeps::default),
+                live: Arc::new(MacLiveFactory),
+                ai: ai.clone(),
             })
-            .detach();
-
-            cx.spawn(async move |cx| {
-                loop {
-                    cx.background_executor().timer(TICK).await;
-                    cx.update(|cx| ui.tick(cx));
-                }
-            })
-            .detach();
         });
+        let settings = state.read(cx).settings().clone();
+        library_window::set_services(Services { live: state.read(cx).live_factory(), settings: settings.clone(), ai: ai.clone() }, cx);
+        let lists = Arc::new(Mutex::new(Lists::default()));
+        let model = Rc::new(RefCell::new(MenuModel {
+            status: RecorderStatus::Idle,
+            quitting: false,
+            warnings: Vec::new(),
+            settings: settings.clone(),
+            user_language: state.read(cx).user_language(),
+            captions_open: false,
+            shortcuts_unavailable: [false; 2],
+            screen_granted: permissions::screen_capture_granted(),
+            update: None,
+            lib: lib.clone(),
+            lists: lists.clone(),
+        }));
+        let (tx, actions) = unbounded();
+        // The reminder's "Start recording" button takes the same path as the menu item.
+        let notify_tx = tx.clone();
+        notify::init(move |id, action| {
+            if id == REMINDER_ID && action == REMINDER_ACTION {
+                let _ = notify_tx.send(MenuAction::Start);
+            } else if let Some(meeting) = id.strip_prefix(SUMMARY_ID)
+                && action == notify::CLICK
+            {
+                let _ = notify_tx.send(MenuAction::OpenMeeting(MeetingId(meeting.into())));
+            } else {
+                eprintln!("tmee: notification {id}: action {action}");
+            }
+        });
+        // The app menu shows while a window is open (activation policy Regular).
+        let quit_tx = tx.clone();
+        cx.on_action(move |_: &QuitTmee, _| {
+            let _ = quit_tx.send(MenuAction::Quit);
+        });
+        let mover = cx.new(|_| Mover::new(state.clone(), default_root));
+        settings_window::install(settings_window::Deps { state: state.clone(), ai: ai.clone(), lists: lists.clone(), actions: tx.clone(), mover }, cx);
+        library_window::set_speech(library_window::Speech { lists: lists.clone(), actions: tx.clone() }, cx);
+        cx.on_action(|_: &ShowSettings, cx| cx.defer(|cx| settings_window::open(settings_window::Tab::General, cx)));
+        // The answer shows in the settings.
+        let check_tx = tx.clone();
+        cx.on_action(move |_: &CheckForUpdates, cx| {
+            let _ = check_tx.send(MenuAction::CheckForUpdates);
+            cx.defer(|cx| settings_window::open(settings_window::Tab::General, cx));
+        });
+        cx.bind_keys([KeyBinding::new("cmd-q", QuitTmee, None), KeyBinding::new("cmd-,", ShowSettings, None)]);
+        cx.set_menus([
+            Menu { name: "Tmee".into(), items: vec![
+                    MenuItem::action(tr("Settings…"), ShowSettings),
+                    MenuItem::action(tr("Check for Updates…"), CheckForUpdates),
+                    MenuItem::separator(),
+                    MenuItem::action(tr("Quit Tmee"), QuitTmee),
+                ], disabled: false },
+            Menu { name: tr("File").into(), items: vec![MenuItem::action(tr("Close Window"), library_window::CloseWindow)], disabled: false },
+        ]);
+        let live = LiveUi::new(state.clone(), tx.clone(), cx);
+        let target = MenuTarget::new(mtm, model.clone(), tx);
+        let menu = target.root_menu(mtm);
+        let status = StatusItem::new(mtm, &menu);
+        // Until the recordings that were interrupted are put right, they are not moved.
+        let (recovery, recovery_over) = start_recovery(lib.clone(), settings.media_away_at.clone());
+        state.update(cx, |s, _| s.set_recovering(true));
+        let mut ui = Ui {
+            state: state.clone(),
+            live,
+            languages: Languages::start(lists.clone()),
+            status,
+            _target: target,
+            _menu: menu,
+            model,
+            actions,
+            hotkey: Hotkey::new(),
+            hotkey_wanted: [None, None],
+            lists,
+            refreshing: Arc::new(AtomicBool::new(false)),
+            recovery: Some(recovery),
+            recovery_over,
+            start_after_recovery: false,
+            quit_requested: None,
+            reminder: Reminder::start(settings.reminder_enabled),
+            updates: Checker::github(SystemTime::now()),
+        };
+        ui.sync_hotkey(cx);
+        ui.refresh_lists(cx);
+
+        if !settings.permissions_explained {
+            permissions::open(settings.video.is_some(), cx);
+            if let Err(e) = state.update(cx, |s, _| s.mark_permissions_explained()) {
+                eprintln!("tmee: {e}");
+            }
+        }
+
+        // Quit from outside the menu (logout, Apple Event): there is no time to wait for
+        // finalization, but stopping closes the track files cleanly; launch recovery then
+        // finishes the meeting.
+        let quit_state = state.clone();
+        cx.on_app_quit(move |cx| {
+            if quit_state.read(cx).status() != RecorderStatus::Idle
+                && let Err(e) = quit_state.update(cx, |s, _| s.stop())
+            {
+                eprintln!("tmee: stop on quit failed: {e}");
+            }
+            library_window::stop_summaries(cx);
+            library_window::stop_answers(cx);
+            library_window::stop_helpers(cx);
+            library_window::stop_reviews(cx);
+            // CLI agents run on their own when Tmee is gone; this is enough to end them.
+            cx.background_executor().timer(Duration::from_millis(100))
+        })
+        .detach();
+
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                cx.update(|cx| ui.tick(cx));
+            }
+        })
+        .detach();
     }
 
     /// Recovers interrupted meetings off the main thread. Sends how many were recovered as soon as
     /// phase 1 (scan and register, which gates recording) is done, then encodes them (phase 2) on
-    /// the same thread without holding up a new recording.
-    fn start_recovery(lib: Library) -> Receiver<usize> {
+    /// the same thread without holding up a new recording. The flag says when all of it is over.
+    ///
+    /// `away`: a folder with earlier recordings that Tmee went on without. A meeting whose files
+    /// are there, or may be there, is left for a launch that finds them.
+    fn start_recovery(lib: Library, away: Option<PathBuf>) -> (Receiver<usize>, Arc<AtomicBool>) {
+        /// Says that the thread is over, however it ends.
+        struct Over(Arc<AtomicBool>);
+        impl Drop for Over {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
         let (tx, rx) = bounded(1);
+        let over = Arc::new(AtomicBool::new(false));
+        let ends = Over(over.clone());
         std::thread::Builder::new()
             .name("tmee-recovery".into())
             .spawn(move || {
+                let _ends = ends;
                 let Some(enc) = default_encoder() else {
                     let _ = tx.send(0);
                     return;
                 };
                 let f = Finalizer::new(lib.clone(), enc);
-                match scan_interrupted(&lib, &f) {
+                let root = lib.media_root();
+                let out_of_reach = |id: &MeetingId| library_location::out_of_reach(&root, away.as_deref(), &id.0);
+                match scan_interrupted_except(&lib, &f, &out_of_reach) {
                     Ok(r) => {
                         let _ = tx.send(r.recovered.len());
                         r.finish(&f);
@@ -274,7 +323,7 @@ mod app {
                 }
             })
             .expect("spawn recovery thread");
-        rx
+        (rx, over)
     }
 
     struct Ui {
@@ -295,6 +344,8 @@ mod app {
         /// `Some` until phase 1 of launch recovery is done; no recording may start before (it would
         /// otherwise pick up the new meeting). Encoding (phase 2) does not block recording.
         recovery: Option<Receiver<usize>>,
+        /// Set when all of the launch recovery is over, the encoding too.
+        recovery_over: Arc<AtomicBool>,
         start_after_recovery: bool,
         /// When Quit was chosen: quit once nothing is recording or finishing, or at the deadline.
         quit_requested: Option<Instant>,
@@ -480,6 +531,10 @@ mod app {
                     Err(TryRecvError::Empty) => {}
                     Err(TryRecvError::Disconnected) => self.recovery = None,
                 }
+            }
+
+            if self.recovery_over.load(Ordering::Acquire) && self.state.read(cx).is_recovering() {
+                self.state.update(cx, |s, _| s.set_recovering(false));
             }
 
             while let Ok(a) = self.actions.try_recv() {

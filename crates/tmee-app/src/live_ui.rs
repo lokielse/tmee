@@ -190,7 +190,10 @@ impl LiveUi {
     /// Opens the main window, or brings it to the front; `None`: on its last route.
     pub fn open_main(&self, route: Option<Route>, cx: &mut App) {
         let lib = self.state.read(cx).library().clone();
-        library_window::open_route(lib, route, None, cx);
+        // It stays closed while the recordings move; the settings say how far that is.
+        if !library_window::open_route(lib, route, None, cx) {
+            crate::settings_window::open(crate::settings_window::Tab::General, cx);
+        }
     }
 
     /// The main window, on the live view while recording.
@@ -388,6 +391,51 @@ mod tests {
         });
         e.stop(cx);
         cx.update(|cx| assert_eq!(shown_route(cx), Some(Route::Meeting(id))));
+    }
+
+    /// What it shows can rename, delete and rewrite meetings, and the copy must be of what is
+    /// there.
+    #[gpui_kit::test]
+    fn the_main_window_is_closed_and_stays_closed_while_the_recordings_move(cx: &mut TestAppContext) {
+        use crate::settings_window::{self, Deps};
+
+        let e = env(StartView::MainWindow, cx);
+        let (tx, asked) = unbounded();
+        cx.update(|cx| {
+            let mover = cx.new(|_| crate::library_location::Mover::new(e.state.clone(), e._dir.path().join("media")));
+            settings_window::install(Deps { state: e.state.clone(), ai: crate::ai::test_support::ai(&Arc::default()), lists: Arc::default(), actions: tx, mover }, cx);
+            e.ui.open_main(None, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert!(shown_route(cx).is_some() && cx.windows().len() == 1));
+        assert_eq!(asked.try_iter().count(), 0);
+
+        cx.update(|cx| library_window::set_moving(true, cx));
+        cx.run_until_parked();
+        cx.update(|cx| assert!(shown_route(cx).is_none() && cx.windows().is_empty(), "closed"));
+        // Asked for: the settings come in its place, where the move is told about.
+        for open in [&|ui: &LiveUi, cx: &mut gpui_kit::App| ui.show_main(cx), &|ui: &LiveUi, cx: &mut gpui_kit::App| ui.open_main(Some(Route::Live), cx)] as [&dyn Fn(&LiveUi, &mut gpui_kit::App); 2] {
+            cx.update(|cx| open(&e.ui, cx));
+            cx.run_until_parked();
+            cx.update(|cx| assert!(shown_route(cx).is_none() && cx.windows().len() == 1, "the settings only"));
+            assert_eq!(asked.try_iter().collect::<Vec<_>>(), [MenuAction::Opened]);
+        }
+        // One that was opening when the move began does not stay either.
+        cx.update(|cx| {
+            cx.windows()[0].update(cx, |_, window, _| window.remove_window()).unwrap();
+            library_window::set_moving(false, cx);
+            e.ui.open_main(None, cx);
+            library_window::set_moving(true, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert!(shown_route(cx).is_none() && cx.windows().is_empty()));
+
+        cx.update(|cx| {
+            library_window::set_moving(false, cx);
+            e.ui.open_main(None, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert!(shown_route(cx).is_some() && cx.windows().len() == 1, "over: it opens again"));
     }
 
     #[gpui_kit::test]

@@ -114,6 +114,29 @@ microphone then (Teams, Zoom, Webex or FaceTime): "Zoom meeting 2026-12-20 14:03
 meeting in the library to rename it, and drag it onto a folder in the sidebar to move it there
 (or choose **Move to** in the same menu).
 
+### Where the recordings are
+
+The audio and video of your meetings are files in `~/Library/Application Support/Tmee/Library`.
+Settings → General → **Recordings** shows the folder and moves them to another one, for example on
+an external disk:
+
+- **Change…** asks for a folder. Tmee makes a folder `Tmee` in it, copies the recordings there,
+  compares each copy with its original byte for byte, and only then uses the new folder. When
+  anything goes wrong on the way (the disk fills up or is pulled out, a copy differs), Tmee says so
+  and the recordings stay where they were.
+- Tmee removes nothing. The originals stay in the old folder until you remove them yourself, and
+  Settings says where they are.
+- While the copy runs no recording starts and the main window stays closed. A move does not start
+  while Tmee records, saves a recording, or works on a transcript or a summary.
+- Titles, transcripts and summaries are in a database that always stays in
+  `~/Library/Application Support/Tmee`.
+
+When the folder is not there as Tmee opens (its disk is not connected), Tmee asks what to do
+instead of starting with an empty folder. Connect the disk and choose **Try Again**, or choose
+**Use the Default Folder** to go on without the earlier recordings: their meetings keep their
+transcripts and summaries, and play again once you choose their folder again under Recordings,
+which also copies to it what you recorded in the meantime.
+
 ## Review a recording
 
 Use **Search** in the sidebar to find words or phrases in the original transcript or translation

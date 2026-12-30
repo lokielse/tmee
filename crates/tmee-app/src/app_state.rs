@@ -28,7 +28,7 @@
 //! when that fails, the translator is unavailable for the whole recording and the pipeline reports
 //! it as `TranslationUnavailable`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -40,7 +40,7 @@ use tmee_core::reminder::meeting_app;
 use tmee_core::session::{RecordingSession, SessionConfig, SessionDeps, SessionEvent, Sources};
 use tmee_model::live::{SttEngine, Translator, needs_translation};
 use tmee_model::{AudioPreset, FolderId, MeetingId, TrackKind};
-use tmee_store::{Folder, Library};
+use tmee_store::{Folder, Library, relocate};
 
 use crate::ai::Ai;
 use crate::l10n::tr;
@@ -60,6 +60,8 @@ pub enum Error {
     Store(#[from] tmee_store::Error),
     #[error("cannot save settings: {0}")]
     Settings(#[from] std::io::Error),
+    #[error("{}", tr("Tmee is moving the recordings to another folder. Start the recording when that is done."))]
+    Moving,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -247,6 +249,10 @@ pub struct AppState {
     failed_stop: Option<MeetingId>,
     warnings: Vec<HealthWarning>,
     pending: Vec<AppEvent>,
+    /// The recordings are being copied to another folder: none may be added until that is done.
+    moving: bool,
+    /// Recordings that were interrupted are still being put right since the launch.
+    recovering: bool,
 }
 
 impl AppState {
@@ -266,7 +272,41 @@ impl AppState {
             failed_stop: None,
             warnings: Vec::new(),
             pending: Vec::new(),
+            moving: false,
+            recovering: false,
         }
+    }
+
+    /// The recordings are being copied to another folder (`library_location`). Until that is
+    /// over no recording starts: it would be written to the folder that is being left.
+    pub fn set_moving(&mut self, moving: bool) {
+        self.moving = moving;
+    }
+
+    pub fn is_moving(&self) -> bool {
+        self.moving
+    }
+
+    /// Recordings that were interrupted are still being put right since the launch.
+    pub fn set_recovering(&mut self, recovering: bool) {
+        self.recovering = recovering;
+    }
+
+    pub fn is_recovering(&self) -> bool {
+        self.recovering
+    }
+
+    /// The recordings are in `root` from now on, which the settings write as `saved`; `left` is
+    /// where they were and still are. Written to the settings file before anything changes here:
+    /// when that fails, the library stays where it is, here and at the next launch.
+    pub fn moved_recordings(&mut self, root: &Path, saved: Option<PathBuf>, left: Option<PathBuf>) -> Result<()> {
+        // Back in the folder Tmee had gone on without: nothing is away any more.
+        let away = self.settings.media_away_at.clone().filter(|away| relocate::real(away) != relocate::real(root));
+        let settings = Settings { media_root: saved, media_left_at: left, media_away_at: away, ..self.settings.clone() };
+        settings.save(&self.settings_path)?;
+        self.settings = settings;
+        self.lib.set_media_root(root);
+        Ok(())
     }
 
     pub fn library(&self) -> &Library {
@@ -399,6 +439,9 @@ impl AppState {
     pub fn start_recording(&mut self) -> Result<()> {
         if self.active.is_some() {
             return Err(Error::AlreadyRecording);
+        }
+        if self.moving {
+            return Err(Error::Moving);
         }
         let s = &self.settings;
         let mut uid = s.mic_device_uid.as_deref();
