@@ -16,7 +16,7 @@ use tmee_store::Library;
 
 use super::assist_panel::AssistPanel;
 use super::meeting_view::is_narrow;
-use super::transcript_list::{LineStyle, ListSync, line_body, speaker_text_color};
+use super::transcript_list::{LineStyle, ListSync, line_body, speaker_rgb, speaker_text_color};
 use crate::app_state::{RecorderStatus, format_elapsed};
 use crate::l10n::{tr, tr_text};
 use crate::menu_action::MenuAction;
@@ -277,7 +277,7 @@ impl LiveView {
         list(self.list.list.clone(), move |ix, _, cx| {
             let Some(model) = model.upgrade() else { return div().into_any_element() };
             match model.read(cx).lines().get(ix) {
-                Some(l) => line_row(l, cx.theme()).debug_selector(|| format!("live-line-{ix}")).into_any_element(),
+                Some(l) => line_row(l, speaker_rgb(&l.speaker), cx.theme()).debug_selector(|| format!("live-line-{ix}")).into_any_element(),
                 None => div().into_any_element(),
             }
         })
@@ -322,8 +322,8 @@ fn line_style(t: &Theme) -> LineStyle {
 }
 
 /// One transcript row: `mm:ss` gutter, then the speaker (12 px semibold, speaker color) above the
-/// text.
-pub(super) fn line_row(line: &Line, t: &Theme) -> Div {
+/// text. `speaker`: the speaker's color.
+pub(super) fn line_row(line: &Line, speaker: u32, t: &Theme) -> Div {
     let style = line_style(t);
     let at = std::time::Duration::from_millis(line.start_ms.max(0) as u64);
     h_flex()
@@ -352,7 +352,7 @@ pub(super) fn line_row(line: &Line, t: &Theme) -> Div {
                         .mb(px(1.0))
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(speaker_text_color(&line.speaker, style.dark))
+                        .text_color(speaker_text_color(speaker, style.dark))
                         .child(tr_text(&line.speaker)),
                 )
                 .child(line_body(line, &style)),

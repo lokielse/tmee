@@ -155,10 +155,26 @@ fn set_downloading(id: &MeetingId, progress: Option<Progress>, cx: &mut App) {
     };
 }
 
+/// What a refinement could not do, until the transcript is written again. Apart from `Jobs`,
+/// because the speakers and the translation follow a refinement, and would take it away.
+#[derive(Default)]
+struct Unrefined(HashMap<MeetingId, String>);
+
+impl Global for Unrefined {}
+
+fn set_unrefined(id: &MeetingId, text: Option<String>, cx: &mut App) {
+    let all = &mut cx.default_global::<Unrefined>().0;
+    match text {
+        Some(text) => all.insert(id.clone(), text),
+        None => all.remove(id),
+    };
+}
+
 pub(super) fn note(id: &MeetingId, cx: &App) -> Option<Note> {
-    match cx.try_global::<Jobs>()?.0.get(id)? {
-        Job::Running(..) => None,
-        Job::Done(n) => Some(n.clone()),
+    match cx.try_global::<Jobs>().and_then(|jobs| jobs.0.get(id)) {
+        Some(Job::Running(..)) => None,
+        Some(Job::Done(n)) => Some(n.clone()),
+        None => cx.try_global::<Unrefined>()?.0.get(id).map(|text| Note { text: text.clone(), about: About::Transcription }),
     }
 }
 
@@ -200,6 +216,7 @@ pub(super) fn start_transcription(lib: &Library, id: &MeetingId, cx: &mut App) {
     };
     let (locale, to) = languages(&meeting, &services);
     let stt = services.live.stt();
+    set_unrefined(id, None, cx);
     set_working(id, Work::Preparing, cx);
     let (lib, id) = (lib.clone(), id.clone());
     cx.spawn(async move |cx| {
@@ -335,8 +352,9 @@ pub(crate) trait Reviewer: Send + Sync {
     /// Installs what is missing, if it may `download`, and returns where it is, as
     /// `review_models::prepare`.
     fn prepare(&self, whisper: Option<Whisper>, download: bool, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String>;
-    /// Rewrites the transcript with `whisper`, or names its speakers, as `review::run`.
-    fn run(&self, lib: &Library, id: &MeetingId, root: &Path, whisper: Option<Whisper>, locale: &str, cancel: &Cancel) -> Result<(), String>;
+    /// Rewrites the transcript with `whisper`, or names its speakers, as `review::run`, which
+    /// also says what is returned.
+    fn run(&self, lib: &Library, id: &MeetingId, root: &Path, whisper: Option<Whisper>, locale: &str, cancel: &Cancel) -> Result<Option<String>, String>;
 }
 
 struct LocalReview;
@@ -345,7 +363,7 @@ impl Reviewer for LocalReview {
     fn prepare(&self, whisper: Option<Whisper>, download: bool, cancel: &Cancel, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, String> {
         super::review_models::prepare(whisper, download, cancel, progress)
     }
-    fn run(&self, lib: &Library, id: &MeetingId, root: &Path, whisper: Option<Whisper>, locale: &str, cancel: &Cancel) -> Result<(), String> {
+    fn run(&self, lib: &Library, id: &MeetingId, root: &Path, whisper: Option<Whisper>, locale: &str, cancel: &Cancel) -> Result<Option<String>, String> {
         // Tmee itself listens to the speakers it told apart (`crate::voiceprints`).
         let helper = std::env::current_exe().ok();
         super::review::run(lib, id, root, whisper, locale, helper.as_deref(), cancel)
@@ -430,13 +448,28 @@ fn review(lib: &Library, id: &MeetingId, work: Work, auto: Option<Auto>, cx: &mu
     let download = !(auto.is_some() && whisper.is_some());
     let done = {
         let (lib, id) = (lib.clone(), id.clone());
-        move |result: Result<(), String>, cancelled: bool, cx: &mut App| {
+        move |result: Result<Option<String>, String>, cancelled: bool, cx: &mut App| {
             let refined = whisper.is_some() && result.is_ok();
             set_downloading(&id, None, cx);
             // Whoever cancelled it knows why it stopped, and that a model is not here is no news
             // to whoever did not fetch it.
             let quiet = cancelled || (!download && result.as_ref().is_err_and(|e| e == NOT_INSTALLED));
-            let note = result.err().filter(|_| !quiet).map(|text| Note { text, about: About::Transcription });
+            let note = match result {
+                Ok(unrefined) => {
+                    // The names of the speakers change nothing about what was refined.
+                    if whisper.is_some() || work == Work::Restoring {
+                        set_unrefined(&id, unrefined, cx);
+                    }
+                    None
+                }
+                Err(_) if quiet => None,
+                // The speakers may follow.
+                Err(text) if auto.is_some() && whisper.is_some() => {
+                    set_unrefined(&id, Some(text), cx);
+                    None
+                }
+                Err(text) => Some(Note { text, about: About::Transcription }),
+            };
             finish_job(&id, note, cx);
             match auto {
                 // What was stopped is not followed by more of its kind.
@@ -450,7 +483,7 @@ fn review(lib: &Library, id: &MeetingId, work: Work, auto: Option<Auto>, cx: &mu
         set_working(&id, work, cx);
         let (db, key) = (lib.clone(), id.clone());
         cx.spawn(async move |cx| {
-            let result = cx.background_spawn(async move { db.restore_previous(&key).map_err(|e| e.to_string()) }).await;
+            let result = cx.background_spawn(async move { db.restore_previous(&key).map(|()| None).map_err(|e| e.to_string()) }).await;
             cx.update(|cx| done(result, false, cx));
         })
         .detach();
@@ -512,6 +545,8 @@ pub(crate) mod test_support {
         pub asked: Mutex<Vec<Option<Whisper>>>,
         /// Something of it is not installed yet.
         pub missing: bool,
+        /// What a refinement could not do.
+        pub unrefined: Option<String>,
         /// Whether each `prepare` was allowed to download.
         pub downloads: Mutex<Vec<bool>>,
     }
@@ -539,11 +574,11 @@ pub(crate) mod test_support {
             self.wait(1, cancel)?;
             self.broken.clone().map_or(Ok(PathBuf::new()), Err)
         }
-        fn run(&self, _: &Library, _: &MeetingId, _: &Path, whisper: Option<Whisper>, _: &str, cancel: &Cancel) -> Result<(), String> {
+        fn run(&self, _: &Library, _: &MeetingId, _: &Path, whisper: Option<Whisper>, _: &str, cancel: &Cancel) -> Result<Option<String>, String> {
             self.asked.lock().unwrap().push(whisper);
             self.wait(2, cancel)?;
             self.reviewed.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            Ok(self.unrefined.clone().filter(|_| whisper.is_some()))
         }
     }
 }
@@ -562,7 +597,7 @@ mod tests {
     use super::super::set_finishing;
     use super::super::summary_jobs::test_support::{answers, body, wait, with_ai};
     use super::test_support::FakeReview;
-    use super::{About, Note, Quitting, Whisper, Work, cancel, note, running, set_reviewer, start_review, stop_all};
+    use super::{About, Note, Quitting, Whisper, Work, cancel, clear_translation_note, finish_job, note, running, set_reviewer, start_review, stop_all};
     use crate::settings::Settings;
 
     struct T {
@@ -717,6 +752,33 @@ mod tests {
         t.settle(cx);
         assert_eq!(cx.update(|_, cx| note(&t.id, cx)), Some(Note { text: why.into(), about: About::Transcription }));
         assert_eq!((t.asked(), t.translators()), (vec![Some(Whisper::Turbo)], 0));
+    }
+
+    #[gpui_kit::test]
+    fn what_a_refinement_could_not_do_is_said_until_the_transcript_is_written_again(cx: &mut TestAppContext) {
+        let why = "Your microphone's audio could not be refined. Its part of the transcript was kept as it was.";
+        let (t, cx) = recorded(cx, 2, FakeReview { unrefined: Some(why.into()), ..quick() }, |s| {
+            s.refine_after_recording = Some(Whisper::Turbo);
+            s.identify_speakers = true;
+        });
+        t.save(cx);
+        t.settle(cx);
+        assert_eq!((t.asked().len(), t.translators()), (4, 1), "the speakers and the translation follow");
+        let told = Some(Note { text: why.into(), about: About::Transcription });
+        wait(cx, "the translation", |cx| cx.update(|_, cx| running(&t.id, cx)).is_none());
+        assert_eq!(cx.update(|_, cx| note(&t.id, cx)), told);
+        cx.update(|_, cx| clear_translation_note(&t.id, cx));
+        assert_eq!(cx.update(|_, cx| note(&t.id, cx)), told);
+
+        // There is no transcript from before to restore, so this one stays what it is.
+        cx.update(|_, cx| start_review(&t.lib, &t.id, Work::Restoring, cx));
+        wait(cx, "the end of it", |cx| cx.update(|_, cx| running(&t.id, cx)).is_none());
+        cx.update(|_, cx| finish_job(&t.id, None, cx));
+        assert_eq!(cx.update(|_, cx| note(&t.id, cx)), told);
+        t.lib.save_review(&t.id, &t.lib.segments(&t.id).unwrap(), &t.lib.segments(&t.id).unwrap()).unwrap();
+        cx.update(|_, cx| start_review(&t.lib, &t.id, Work::Restoring, cx));
+        wait(cx, "the end of it", |cx| cx.update(|_, cx| running(&t.id, cx)).is_none());
+        assert_eq!(cx.update(|_, cx| note(&t.id, cx)), None);
     }
 
     #[gpui_kit::test]

@@ -18,11 +18,12 @@ use tmee_model::live::Segment;
 use tmee_model::{MeetingId, TemplateId};
 use tmee_store::{Library, Summary, Template};
 
-use super::cited_text::{PlayFrom, cited_text};
+use super::cited_text::{Cited, PlayFrom, cited_text};
 use super::meeting_jobs::{Services, Work, is_finishing, running};
 use super::meeting_view::{ShowSide, Side, side_title};
 use super::started_at_label;
 use super::summary_jobs::{self, SummaryJobs, SummaryState};
+use super::transcript_list::SpeakerColors;
 use crate::ai::destination;
 use crate::l10n::tr;
 use crate::settings_window::{self, Tab};
@@ -42,6 +43,8 @@ pub(super) struct SummaryPanel {
     saving: bool,
     /// (start, text, speaker) of the transcript's sentences.
     sentences: HashSet<(i64, String, String)>,
+    /// The speakers' colors on the page.
+    pub(super) colors: SpeakerColors,
     _jobs: Subscription,
 }
 
@@ -78,6 +81,7 @@ impl SummaryPanel {
             has_transcript: false,
             saving: false,
             sentences: HashSet::new(),
+            colors: SpeakerColors::default(),
             _jobs,
         }
     }
@@ -264,7 +268,11 @@ impl SummaryPanel {
         cited_text(
             id,
             text,
-            move |n, cx| shown.upgrade()?.read(cx).summary()?.citations.iter().find(|c| c.n == n).map(Into::into),
+            move |n, cx| {
+                let panel = shown.upgrade()?;
+                let panel = panel.read(cx);
+                panel.summary()?.citations.iter().find(|c| c.n == n).map(|c| Cited::from(c).colored(&panel.colors))
+            },
             move |cited, cx| {
                 let _ = clicked.update(cx, |_, cx| cx.emit(PlayFrom(cited.start_ms)));
             },
