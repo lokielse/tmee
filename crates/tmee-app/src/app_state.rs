@@ -45,6 +45,7 @@ use tmee_store::{Folder, Library};
 use crate::ai::Ai;
 use crate::l10n::tr;
 use crate::settings::{AiSettings, CaptureTargetRef, Settings, StartView, Whisper};
+use crate::shortcut::Role;
 use crate::translation;
 
 #[derive(Debug, thiserror::Error)]
@@ -350,10 +351,10 @@ impl AppState {
         self.update(|s| s.start_view = view)
     }
 
-    /// The global start/stop shortcut as `shortcut::from_keystroke` writes it. The app registers
-    /// it once it sees the change.
-    pub fn set_hotkey(&mut self, spec: String) -> Result<()> {
-        self.update(|s| s.hotkey = spec)
+    /// The keys of a global shortcut as `shortcut::from_keystroke` writes them. The app registers
+    /// them once it sees the change.
+    pub fn set_shortcut(&mut self, role: Role, spec: String) -> Result<()> {
+        self.update(|s| role.save(s, spec))
     }
 
     pub fn set_captions_bounds(&mut self, bounds: Option<[f32; 4]>) -> Result<()> {

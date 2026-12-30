@@ -35,6 +35,7 @@ use crate::library_window::sync_theme;
 use crate::menu_action::MenuAction;
 use crate::menu_model::Lists;
 use crate::settings::AiSettings;
+use crate::shortcut::Role;
 use crate::updates::Updates;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,8 +100,8 @@ pub fn install(deps: Deps, cx: &mut App) {
 pub struct Now {
     /// A recording runs: what it started with waits for its end.
     pub recording: bool,
-    /// macOS did not let Tmee have the saved shortcut.
-    pub shortcut_unavailable: bool,
+    /// The saved shortcuts macOS did not let Tmee have, by role.
+    pub shortcuts_unavailable: [bool; 2],
 }
 
 impl Global for Now {}
@@ -234,8 +235,8 @@ pub struct SettingsView {
     actions: Sender<MenuAction>,
     tab: Tab,
     page: Page,
-    /// Takes every key press of the window while it waits for a new shortcut.
-    capture: Option<Subscription>,
+    /// Takes every key press of the window while it waits for the new keys of this shortcut.
+    capture: Option<(Role, Subscription)>,
     /// Why the last key press could not be the shortcut.
     shortcut_error: Option<&'static str>,
     user_name: Entity<InputState>,

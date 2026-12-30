@@ -18,7 +18,7 @@ pub use tmee_app::menu_action::MenuAction;
 pub use tmee_app::menu_model::Lists;
 use tmee_app::menu_model::{LangItem, folder_language_items, folder_language_note, language_items, translation_items};
 use tmee_app::settings::{CaptureTargetRef, Settings, StartView};
-use tmee_app::shortcut;
+use tmee_app::shortcut::{self, Role};
 use tmee_app::updates::Version;
 use tmee_capture::macos::speech::LanguageOption;
 use tmee_capture::macos::{CaptureTarget, InputDevice};
@@ -36,8 +36,8 @@ pub struct MenuModel {
     /// `AppState::user_language`: the saved one, else the OS's.
     pub user_language: String,
     pub captions_open: bool,
-    /// The global shortcut could not be registered.
-    pub hotkey_unavailable: bool,
+    /// The global shortcuts that could not be registered, by role.
+    pub shortcuts_unavailable: [bool; 2],
     pub screen_granted: bool,
     /// A newer Tmee than this one.
     pub update: Option<Version>,
@@ -183,8 +183,8 @@ impl MenuTarget {
             RecorderStatus::Paused { .. } => menu.addItem(&self.item(tr("Resume"), MenuAction::Resume, true, false)),
         }
         menu.addItem(&self.item(tr("Stop"), MenuAction::Stop, !idle, false));
-        if m.hotkey_unavailable {
-            menu.addItem(&self.note(&trf!("Shortcut {shortcut} unavailable", shortcut = shortcut::symbols(&m.settings.hotkey)), None));
+        for role in Role::ALL.into_iter().filter(|role| m.shortcuts_unavailable[*role as usize]) {
+            menu.addItem(&self.note(&trf!("Shortcut {shortcut} unavailable", shortcut = shortcut::symbols(role.saved(&m.settings))), None));
         }
         menu.addItem(&sep());
 

@@ -64,6 +64,7 @@ mod app {
     use tmee_app::menu_model::language_label;
     use tmee_app::settings::{Settings, default_settings_path};
     use tmee_app::settings_window;
+    use tmee_app::shortcut::{self, Role};
     use tmee_app::updates::{self, Checker};
     use tmee_capture::macos::notify::{self, NotifyAction, notify};
     use tmee_capture::macos::speech::{AppleSpeech, LangStatus, LanguageOption, speech_locales};
@@ -142,7 +143,7 @@ mod app {
                 settings: settings.clone(),
                 user_language: state.read(cx).user_language(),
                 captions_open: false,
-                hotkey_unavailable: false,
+                shortcuts_unavailable: [false; 2],
                 screen_granted: permissions::screen_capture_granted(),
                 update: None,
                 lib: lib.clone(),
@@ -200,7 +201,7 @@ mod app {
                 model,
                 actions,
                 hotkey: Hotkey::new(),
-                hotkey_wanted: None,
+                hotkey_wanted: [None, None],
                 lists,
                 refreshing: Arc::new(AtomicBool::new(false)),
                 recovery: Some(start_recovery(lib.clone())),
@@ -286,9 +287,9 @@ mod app {
         model: Rc<RefCell<MenuModel>>,
         actions: Receiver<MenuAction>,
         hotkey: Hotkey,
-        /// What `hotkey` was last asked to be: the saved shortcut, or none while the settings
-        /// window waits for a new one.
-        hotkey_wanted: Option<String>,
+        /// What `hotkey` was last asked to hold, by role: the saved shortcuts, or none while the
+        /// settings window waits for a new one.
+        hotkey_wanted: [Option<String>; 2],
         lists: Arc<Mutex<Lists>>,
         refreshing: Arc<AtomicBool>,
         /// `Some` until phase 1 of launch recovery is done; no recording may start before (it would
@@ -485,9 +486,12 @@ mod app {
                 self.handle(a, cx);
             }
             self.sync_hotkey(cx);
-            if self.hotkey.take_pressed() && self.quit_requested.is_none() {
-                let idle = self.state.read(cx).status() == RecorderStatus::Idle;
-                self.handle(if idle { MenuAction::Start } else { MenuAction::Stop }, cx);
+            for role in self.hotkey.take_pressed() {
+                // Each press meets what the one before it left.
+                let status = self.state.read(cx).status();
+                if let Some(action) = shortcut::pressed(role, status).filter(|_| self.quit_requested.is_none()) {
+                    self.handle(action, cx);
+                }
             }
 
             let events = self.state.update(cx, |s, _| s.poll());
@@ -535,7 +539,7 @@ mod app {
             m.captions_open = captions::is_open(cx);
             m.warnings = s.warnings().iter().map(warning_line).collect();
             m.update = self.updates.state().available;
-            let now = settings_window::Now { recording: status != RecorderStatus::Idle, shortcut_unavailable: m.hotkey_unavailable };
+            let now = settings_window::Now { recording: status != RecorderStatus::Idle, shortcuts_unavailable: m.shortcuts_unavailable };
             if m.settings != *s.settings() {
                 m.settings = s.settings().clone();
                 m.user_language = s.user_language();
@@ -561,20 +565,23 @@ mod app {
             }
         }
 
-        /// Registers the saved shortcut when it changed. There is none while the settings window
-        /// waits for a new one: pressing the old one must reach the window.
+        /// Registers the saved shortcuts when one changed. There are none while the settings
+        /// window waits for a new one: pressing an old one must reach the window.
         fn sync_hotkey(&mut self, cx: &App) {
-            let wanted = (!settings_window::capturing_shortcut(cx)).then(|| self.state.read(cx).settings().hotkey.clone());
+            let wanted = shortcut::wanted(self.state.read(cx).settings(), settings_window::capturing_shortcut(cx));
             if wanted == self.hotkey_wanted {
                 return;
             }
-            let set = self.hotkey.set(wanted.as_deref());
-            if let Err(e) = &set {
-                eprintln!("tmee: global shortcut unavailable: {e}");
-            }
-            // Without one on purpose, the last answer stands.
-            if wanted.is_some() {
-                self.model.borrow_mut().hotkey_unavailable = set.is_err();
+            let set = self.hotkey.set([wanted[0].as_deref(), wanted[1].as_deref()]);
+            for role in Role::ALL {
+                let (wanted, set) = (&wanted[role as usize], &set[role as usize]);
+                if let Err(e) = set {
+                    eprintln!("tmee: global shortcut unavailable: {e}");
+                }
+                // Without one on purpose, the last answer stands.
+                if wanted.is_some() {
+                    self.model.borrow_mut().shortcuts_unavailable[role as usize] = set.is_err();
+                }
             }
             self.hotkey_wanted = wanted;
         }
