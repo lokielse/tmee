@@ -7,7 +7,7 @@ use tmee_model::live::{Segment, SegmentId, Speaker};
 use tmee_model::{AudioPreset, MeetingId, TrackKind};
 use tmee_store::{Library, Voiceprint};
 
-use super::review_models::{CANCELLED, VOICE_LIBRARY, VOICE_MODEL, Whisper, run as run_program};
+use super::review_models::{CANCELLED, VOICE_LIBRARY, VOICE_MODEL, Whisper, run as run_program, run_heard};
 
 use crate::l10n::{Language, tr, tr_with, translate};
 
@@ -26,6 +26,26 @@ pub(super) fn default_speaker_names() -> Vec<&'static str> {
 }
 
 type Row<'a> = (i64, i64, &'a str);
+
+/// Whoever waits for a review: what stops it, and who is told how far it is.
+#[derive(Clone, Copy)]
+pub(crate) struct Watch<'a> {
+    pub cancel: &'a Cancel,
+    /// Gets how many percent of it are done, now and then and in order; never all of them.
+    pub percent: &'a (dyn Fn(u8) + Sync),
+}
+
+/// How much of a track's audio, `seconds` long, a program has dealt with when it prints `line`:
+/// from 0 to 1. The recognizer prints the sentences as it gets to them (`12.340 -- 15.600: …`);
+/// the other one says how far it is (`progress 43.10%`), and prints its result at the end.
+fn done(line: &str, seconds: f64, whisper: bool) -> Option<f64> {
+    let share = if whisper {
+        line.split_once(" -- ")?.1.split_once(": ")?.0.parse::<f64>().ok()? / seconds
+    } else {
+        line.strip_prefix("progress ")?.strip_suffix('%')?.trim().parse::<f64>().ok()? / 100.0
+    };
+    share.is_finite().then(|| share.clamp(0.0, 1.0))
+}
 
 fn parse(output: &str, offset: i64, whisper: bool) -> Result<Vec<Row<'_>>, String> {
     let timestamp = |s: &str| {
@@ -130,8 +150,11 @@ fn plain_header(wav: &Path) -> std::io::Result<()> {
 }
 
 /// What the model says about one track's audio: the speech as `whisper` hears it, else who speaks
-/// when. Cancelling ends the program that is running.
-fn infer(root: &Path, wav: &Path, whisper: Option<Whisper>, language: &str, cancel: &Cancel) -> Result<String, String> {
+/// when. Cancelling ends the program that is running. `heard` gets how much of the track is done,
+/// from 0 to 1.
+fn infer(root: &Path, wav: &Path, whisper: Option<Whisper>, language: &str, cancel: &Cancel, heard: &(dyn Fn(f64) + Sync)) -> Result<String, String> {
+    // As `decode` writes it: 16,000 samples a second, each of two bytes.
+    let seconds = std::fs::metadata(wav).map_or(0.0, |m| m.len() as f64 / 32_000.0);
     let bin = root.join("sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts/bin");
     let mut cmd = if let Some(model) = whisper {
         let mut cmd = Command::new(bin.join("sherpa-onnx-vad-with-offline-asr"));
@@ -146,7 +169,8 @@ fn infer(root: &Path, wav: &Path, whisper: Option<Whisper>, language: &str, canc
         cmd.args(["--segmentation.num-threads=4", "--embedding.num-threads=4"]);
         cmd
     };
-    run_program(cmd.current_dir(root).arg(wav), cancel, || {}).map_err(|_| failed(tr("Local processing failed. Check the recording and language."), cancel))
+    let line = |line: &str| done(line, seconds, whisper.is_some()).into_iter().for_each(heard);
+    run_heard(cmd.current_dir(root).arg(wav), cancel, || {}, &line).map_err(|_| failed(tr("Local processing failed. Check the recording and language."), cancel))
 }
 
 /// How much of a speaker's speech a voiceprint is made of at most,
@@ -225,7 +249,8 @@ fn voices<'a>(helper: &Path, root: &Path, wav: &Path, turns: &[Row<'a>], labels:
 /// they are told apart all the same.
 ///
 /// Returns what to tell the user when only a part of it could be done.
-pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whisper>, locale: &str, helper: Option<&Path>, cancel: &Cancel) -> Result<Option<String>, String> {
+pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whisper>, locale: &str, helper: Option<&Path>, watch: Watch<'_>) -> Result<Option<String>, String> {
+    let cancel = watch.cancel;
     let whisper = model.is_some();
     let meeting = lib.meeting(id).map_err(|e| e.to_string())?;
     let before = lib.segments(id).map_err(|e| e.to_string())?;
@@ -238,14 +263,16 @@ pub(super) fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whis
     let mut changed = false;
     let mut failure = None;
     let mut prints = Vec::new();
-    for track in lib.tracks(id).map_err(|e| e.to_string())? {
+    let mut tracks = lib.tracks(id).map_err(|e| e.to_string())?;
+    tracks.retain(|t| t.kind != TrackKind::Screen && (whisper || t.kind == target));
+    let of = tracks.len() as f64;
+    for (nth, track) in tracks.into_iter().enumerate() {
         let kind = track.kind;
-        if kind == TrackKind::Screen || (!whisper && kind != target) {
-            continue;
-        }
+        // The tracks are as long as the meeting, each of them. What is saved is not done before.
+        let heard = |share: f64| (watch.percent)(((nth as f64 + share) / of * 100.0).min(99.0) as u8);
         let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let wav = tmp.path().join("audio.wav");
-        let output = match decode(&lib.meeting_dir(id).join(track.file_name), &wav, cancel).and_then(|()| infer(root, &wav, model, locale, cancel)) {
+        let output = match decode(&lib.meeting_dir(id).join(track.file_name), &wav, cancel).and_then(|()| infer(root, &wav, model, locale, cancel, &heard)) {
             Ok(out) => out,
             Err(e) if whisper && !cancel.is_cancelled() => {
                 failure = Some((kind, e));
@@ -342,6 +369,37 @@ mod tests {
     use tmee_store::{NewMeeting, TrackRecord};
 
     use super::*;
+
+    fn run(lib: &Library, id: &MeetingId, root: &Path, model: Option<Whisper>, locale: &str, helper: Option<&Path>, cancel: &Cancel) -> Result<Option<String>, String> {
+        super::run(lib, id, root, model, locale, helper, Watch { cancel, percent: &|_| {} })
+    }
+
+    #[test]
+    fn a_review_says_how_far_it_is() {
+        assert_eq!(done("15.000 -- 30.000: at 3 -- 4: words", 120.0, true), Some(0.25));
+        assert_eq!(done("119.000 -- 121.000: the end", 120.0, true), Some(1.0));
+        assert_eq!(done("1.000 -- 2.000: words", 0.0, true), None);
+        assert_eq!(done("progress 43.10%", 120.0, false), Some(0.431));
+        for other in ["Started", "progress", "progress x%", "Duration : 600.000 s", ""] {
+            assert_eq!((done(other, 120.0, true), done(other, 120.0, false)), (None, None), "{other}");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (lib, id, root) = recorded(tmp.path());
+        let told = |model| {
+            let told = std::sync::Mutex::new(Vec::new());
+            super::run(&lib, &id, &root, model, "en-US", None, Watch { cancel: &Cancel::default(), percent: &|p| told.lock().unwrap().push(p) }).unwrap();
+            told.into_inner().unwrap()
+        };
+        let bin = root.join("sherpa-onnx-v2.0.4-osx-arm64-shared-no-tts/bin");
+        program(&bin.join("sherpa-onnx-offline-speaker-diarization"), "progress 0.50%\nprogress 50.00%\nprogress 100.00%\n0.000 -- 4.500 speaker_01", 0);
+        assert_eq!(told(None), [0, 50, 99]);
+        // Both of the tracks, one after the other; each is twenty seconds long.
+        program(&bin.join("sherpa-onnx-vad-with-offline-asr"), "1.000 -- 5.000: One\n6.000 -- 15.000: two", 0);
+        std::fs::copy(lib.meeting_dir(&id).join("system.wav"), lib.meeting_dir(&id).join("mic.wav")).unwrap();
+        lib.add_track(&id, TrackRecord { kind: TrackKind::Mic, file_name: "mic.wav".into(), start_offset_ms: 0, sample_rate: 16_000, channels: 1 }).unwrap();
+        assert_eq!(told(Some(Whisper::Small)), [12, 37, 62, 87]);
+    }
 
     #[test]
     fn a_speaker_nobody_named_has_a_name_in_every_language() {
@@ -634,7 +692,7 @@ fn voices_are_recognised_in_a_later_meeting() {
         std::fs::write(lib.meeting_dir(&id).join("system.wav"), wav).unwrap();
         lib.add_track(&id, TrackRecord { kind: TrackKind::System, file_name: "system.wav".into(), start_offset_ms: 0, sample_rate: 16_000, channels: 1 }).unwrap();
         lib.set_status(&id, tmee_model::MeetingStatus::Ready).unwrap();
-        run(&lib, &id, &root, None, "en-US", Some(&helper), &cancel).unwrap();
+        run(&lib, &id, &root, None, "en-US", Some(&helper), Watch { cancel: &cancel, percent: &|_| {} }).unwrap();
         id
     };
     let clusters = |id: &MeetingId| -> Vec<i64> { lib.segments(id).unwrap().into_iter().map(|s| s.speaker.expect("a speaker").cluster).collect() };
@@ -693,21 +751,21 @@ fn local_review_round_trip() {
     )
     .unwrap();
     lib.set_status(&id, tmee_model::MeetingStatus::Ready).unwrap();
-    run(&lib, &id, &root, Some(Whisper::Small), "en-US", None, &Cancel::default()).unwrap();
+    run(&lib, &id, &root, Some(Whisper::Small), "en-US", None, Watch { cancel: &Cancel::default(), percent: &|_| {} }).unwrap();
     assert_eq!(lib.segments(&id).unwrap().len(), 4);
     assert_eq!(lib.meeting(&id).unwrap().language.as_deref(), Some("en-US"));
     assert!(lib.search("Monday").unwrap()[0].start_ms >= 1200);
-    run(&lib, &id, &root, None, "en-US", None, &Cancel::default()).unwrap();
+    run(&lib, &id, &root, None, "en-US", None, Watch { cancel: &Cancel::default(), percent: &|_| {} }).unwrap();
     lib.rename_speaker(&id, 1, "Alice").unwrap();
     let lines = lib.segments(&id).unwrap();
     assert_eq!(
         lines.iter().map(|s| s.speaker.as_ref().unwrap().name.as_str()).collect::<Vec<_>>(),
         ["Alice", "Speaker 2", "Alice", "Speaker 2"]
     );
-    run(&lib, &id, &root, Some(Whisper::Small), "en-US", None, &Cancel::default()).unwrap();
+    run(&lib, &id, &root, Some(Whisper::Small), "en-US", None, Watch { cancel: &Cancel::default(), percent: &|_| {} }).unwrap();
     lib.restore_previous(&id).unwrap();
     assert_eq!(lib.segments(&id).unwrap(), lines);
     lib.rename_speaker(&id, 2, "Alice").unwrap();
-    run(&lib, &id, &root, Some(Whisper::Small), "en-US", None, &Cancel::default()).unwrap();
+    run(&lib, &id, &root, Some(Whisper::Small), "en-US", None, Watch { cancel: &Cancel::default(), percent: &|_| {} }).unwrap();
     assert_eq!(lib.segments(&id).unwrap()[1].speaker.as_ref().unwrap().cluster, 2);
 }

@@ -5,6 +5,7 @@
 //! on where it stopped the next time.
 
 use std::fs::{self, File};
+use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -333,19 +334,29 @@ impl Asset {
 
 /// Runs `command` to its end and returns what it printed. `tick` is called again and again while
 /// it runs. Cancelling kills it.
-pub(super) fn run(command: &mut Command, cancel: &Cancel, mut tick: impl FnMut()) -> Result<String, String> {
+pub(super) fn run(command: &mut Command, cancel: &Cancel, tick: impl FnMut()) -> Result<String, String> {
+    run_heard(command, cancel, tick, &|_| {})
+}
+
+/// As `run`, and `heard` gets each line the program prints as soon as it does, on either pipe.
+pub(super) fn run_heard(command: &mut Command, cancel: &Cancel, mut tick: impl FnMut(), heard: &(dyn Fn(&str) + Sync)) -> Result<String, String> {
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     let (out, err) = (child.stdout.take(), child.stderr.take());
     // Read while it runs: a program stops when nobody takes what it prints.
-    fn all(pipe: Option<impl std::io::Read>) -> Vec<u8> {
+    fn all(pipe: Option<impl std::io::Read>, heard: &(dyn Fn(&str) + Sync)) -> Vec<u8> {
         let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
+        if let Some(pipe) = pipe {
+            let mut pipe = BufReader::new(pipe);
+            let mut from = 0;
+            while pipe.read_until(b'\n', &mut bytes).is_ok_and(|n| n > 0) {
+                heard(String::from_utf8_lossy(&bytes[from..]).trim_end());
+                from = bytes.len();
+            }
         }
         bytes
     }
     std::thread::scope(|s| {
-        let (out, err) = (s.spawn(move || all(out)), s.spawn(move || all(err)));
+        let (out, err) = (s.spawn(move || all(out, heard)), s.spawn(move || all(err, heard)));
         let mut pause = Duration::from_millis(1);
         let status = loop {
             match child.try_wait() {
@@ -387,7 +398,7 @@ fn verify(path: &Path, expected: &str, cancel: &Cancel) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::io::Write as _;
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};

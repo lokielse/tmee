@@ -33,7 +33,7 @@ use tmee_store::{Library, Meeting};
 use super::export;
 use super::live_view::{LiveView, line_row};
 use super::meeting_jobs::{
-    About, Downloads, Finishing, Jobs, Note, Services, Work, can_cancel, clear_translation_note, downloading, is_finishing, note, running, start_transcription, start_translation,
+    About, AllReached, Finishing, Jobs, Note, Reached, Services, Work, can_cancel, clear_translation_note, is_finishing, note, reached, running, start_transcription, start_translation,
     wants_translation,
 };
 use super::review_models::{Progress, Whisper, first_run_mb, seems_installed};
@@ -515,7 +515,7 @@ impl MeetingView {
                 cx.observe_global::<Finishing>(|v, cx| v.reload(v.folder.clone(), cx)),
                 cx.observe_global::<Services>(|v, cx| v.reload(v.folder.clone(), cx)),
                 // Nothing of the meeting changes while something is downloaded for it.
-                cx.observe_global::<Downloads>(|_, cx| cx.notify()),
+                cx.observe_global::<AllReached>(|_, cx| cx.notify()),
             ],
         };
         v.reload(folder, cx);
@@ -644,7 +644,11 @@ impl MeetingView {
     /// What the job running for this meeting is doing, in words.
     fn working(&self, cx: &App) -> Option<String> {
         let work = running(&self.id, cx)?;
-        Some(downloading(&self.id, cx).map_or_else(|| work_label(work).into(), download_label))
+        Some(match reached(&self.id, cx) {
+            Some(Reached::Download(p)) => download_label(p),
+            Some(Reached::Percent(p)) => format!("{} {p}%", work_label(work)),
+            None => work_label(work).into(),
+        })
     }
 
     /// "Cancel" for a job that can be stopped: a download, a review.
@@ -1663,7 +1667,7 @@ mod tests {
     use super::super::meeting_jobs::{About, Note, Services, Work, languages, note, running, set_finishing, set_reviewer, start_review, stop_all};
     use super::super::review_models::{Progress, Whisper};
     use super::super::summary_jobs::test_support::wait;
-    use super::{MeetingView, PlayerState, Stretch, downloading, language_name, meta_line, recent_names, review_choices, skip, span, started_at_label, stretches, voice_choices};
+    use super::{MeetingView, PlayerState, Stretch, language_name, meta_line, reached, recent_names, review_choices, skip, span, started_at_label, stretches, voice_choices};
 
     fn a_meeting(language: Option<&str>, translate_to: Option<&str>) -> Meeting {
         Meeting {
@@ -2691,6 +2695,19 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_review_says_how_much_of_it_is_done(cx: &mut TestAppContext) {
+        let (_d, lib, id, review, view, cx) = reviewed(cx, FakeReview { allowed: 1.into(), percents: vec![0, 42], ..Default::default() });
+        for (work, label) in [(Work::Refining(Whisper::Turbo), "Refining with Whisper Turbo… 42%"), (Work::Separating, "Identifying speakers… 42%")] {
+            review.allowed.store(1, Ordering::SeqCst);
+            cx.update(|_, cx| start_review(&lib, &id, work, cx));
+            wait(cx, label, |cx| working(&view, cx).as_deref() == Some(label));
+            review.allowed.store(2, Ordering::SeqCst);
+            wait(cx, "the review ends", |cx| working(&view, cx).is_none());
+            assert_eq!(cx.update(|_, cx| reached(&id, cx)), None);
+        }
+    }
+
+    #[gpui_kit::test]
     fn a_review_uses_the_model_that_was_chosen(cx: &mut TestAppContext) {
         let (_d, lib, id, review, view, cx) = reviewed(cx, FakeReview { allowed: 1.into(), ..Default::default() });
         for (work, label, model) in [
@@ -2763,7 +2780,7 @@ mod tests {
             cx.simulate_click(cancel.center(), Default::default());
             wait(cx, "the job ends", |cx| working(&view, cx).is_none());
             assert_eq!(cx.update(|_, cx| note(&id, cx)), None, "they asked for it");
-            assert_eq!(cx.update(|_, cx| downloading(&id, cx)), None, "the next job does not start with this one's download");
+            assert_eq!(cx.update(|_, cx| reached(&id, cx)), None, "the next job does not start with this one's download");
         }
         assert_eq!(review.reviewed.load(Ordering::SeqCst), 0);
         assert_eq!(texts(&view, cx).len(), 2, "the transcript is as it was");
