@@ -225,6 +225,13 @@ impl AskPanel {
         input
     }
 
+    /// The user asked for the panel: the next thing they do is type, if there is anything to ask.
+    pub(super) fn focus_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_ask(cx) {
+            self.input(window, cx).focus_handle(cx).focus(window, cx);
+        }
+    }
+
     // ---- rendering ----
 
     fn render_header(&self, asked: Option<&Asked>, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {

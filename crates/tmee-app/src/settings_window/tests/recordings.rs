@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gpui_kit::{Modifiers, TestAppContext, VisualTestContext};
+use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, point, px, size};
 use tmee_model::MeetingStatus;
 use tmee_store::relocate::{Entry, Plan};
 
@@ -142,6 +142,36 @@ fn the_recordings_are_moved_from_the_general_tab(cx: &mut TestAppContext) {
     click("move-ok", cx);
     assert!(!shown("default-recordings", cx) && shown("recordings-left", cx));
     assert_eq!(Settings::load(&t.dir.path().join("settings.json")).media_left_at, Some(picked.join("Tmee")));
+}
+
+/// The question is below the setting, at the end of a list that is longer than a low window.
+#[gpui_kit::test]
+fn what_is_asked_about_a_move_comes_into_view(cx: &mut TestAppContext) {
+    let (t, view, cx) = window_at(cx, FakeAi::default(), Tab::General);
+    let picked = t.dir.path().canonicalize().unwrap().join("disk");
+    fs::create_dir(&picked).unwrap();
+    // As low as the button for the folder needs it, and no higher.
+    cx.simulate_resize(size(px(560.0), px(2000.0)));
+    cx.run_until_parked();
+    let change = cx.debug_bounds("change-recordings").unwrap();
+    cx.simulate_resize(size(px(560.0), change.bottom() + px(4.0)));
+    cx.run_until_parked();
+    let list = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| (v.scroll.bounds(), v.scroll.offset().y));
+    assert_eq!(list(cx).1, px(0.0));
+    pick_folder(Some(&picked), cx);
+    let (seen, at) = list(cx);
+    let confirm = cx.debug_bounds("move-confirm").unwrap();
+    assert!(confirm.bottom() <= seen.bottom() && confirm.top() >= seen.top(), "{confirm:?} in {seen:?}");
+    assert!(at < px(0.0));
+
+    // Once: the user may scroll away from it.
+    view.update(cx, |v, cx| {
+        v.scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    });
+    t.deps.mover.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(list(cx).1, px(0.0));
 }
 
 #[gpui_kit::test]

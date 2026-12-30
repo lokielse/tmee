@@ -10,8 +10,10 @@ mod providers;
 mod recordings;
 mod templates;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::mem::{Discriminant, discriminant};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
@@ -33,7 +35,7 @@ use self::templates::TemplateEditor;
 use crate::ai::Ai;
 use crate::app_state::AppState;
 use crate::l10n::{tr, tr_text};
-use crate::library_location::Mover;
+use crate::library_location::{Mover, Stage};
 use crate::library_window::sync_theme;
 use crate::mcp_setup::{self, Program};
 use crate::menu_action::MenuAction;
@@ -244,6 +246,11 @@ pub struct SettingsView {
     lists: Arc<Mutex<Lists>>,
     actions: Sender<MenuAction>,
     mover: Entity<Mover>,
+    /// Where a move is, as the list last knew it, and whether that is still to be brought into
+    /// view: it is asked and told below what is in sight.
+    stage: Discriminant<Stage>,
+    reveal: Rc<Cell<bool>>,
+    scroll: ScrollHandle,
     tab: Tab,
     page: Page,
     /// Takes every key press of the window while it waits for the new keys of this shortcut.
@@ -277,7 +284,14 @@ impl SettingsView {
                 }
             }),
             cx.observe(&state, |_, _, cx| cx.notify()),
-            cx.observe(&mover, |_, _, cx| cx.notify()),
+            cx.observe(&mover, |v, mover, cx| {
+                // Not for each step of the copy: the user may read something else meanwhile.
+                let stage = discriminant(mover.read(cx).stage());
+                if std::mem::replace(&mut v.stage, stage) != stage {
+                    v.reveal.set(true);
+                }
+                cx.notify();
+            }),
             cx.observe_global::<Now>(|_, cx| cx.notify()),
             cx.observe_global::<Updates>(|_, cx| cx.notify()),
             // In another app, the keys are not Tmee's to take.
@@ -288,6 +302,7 @@ impl SettingsView {
             }),
             window.observe_window_appearance(sync_theme),
         ];
+        let stage = discriminant(mover.read(cx).stage());
         let mut v = SettingsView {
             state,
             ai,
@@ -295,6 +310,9 @@ impl SettingsView {
             lists,
             actions,
             mover,
+            stage,
+            reveal: Rc::default(),
+            scroll: ScrollHandle::new(),
             tab,
             page: Page::List,
             capture: None,
@@ -717,7 +735,7 @@ impl Render for SettingsView {
                     .flex_col()
                     .child(div().flex().justify_center().py_2p5().border_b_1().border_color(cx.theme().border).child(tabs))
                     .child(
-                        div().id("settings-list").flex_1().min_h_0().overflow_y_scroll().px_5().py_4().child(list).when_some(self.error.clone(), |d, e| {
+                        div().id("settings-list").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).px_5().py_4().child(list).when_some(self.error.clone(), |d, e| {
                             d.child(div().pt_3().text_sm().text_color(cx.theme().danger).child(e))
                         }),
                     )
